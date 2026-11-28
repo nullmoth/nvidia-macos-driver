@@ -75,7 +75,7 @@ static inline void *nvmtl_buf_cpu(NVMTLBuffer *b) { nvmtl_buf_settle(b); if (b->
 @interface NVMTLFunction : NSObject <MTLFunction> { @public NSData *_spirv; NSString *_fname; NSString *_stage; NSString *_air; NSDictionary *_fc; NSArray *_embedded; unsigned char _bcHash[32]; BOOL _bcHashed;
   NSDictionary *_refl; NSDictionary *_airNames; NSArray *_arguments;
   NSArray *_staticSamplersCached; NSArray *_embeddedPlanCached;
-  id _lib; id _fcv; NSString *_specName; BOOL _needsLink; } @end
+  id _lib; id _fcv; NSString *_specName; BOOL _needsLink; uint8_t _embKindCached; } @end
 NSDictionary *nvmtl_function_reflection(NVMTLFunction *function);
 NSDictionary *nvmtl_air_names(NVMTLFunction *function);
 uint64_t nvmtl_resid_for_texture(id t);
@@ -265,7 +265,7 @@ uint32_t nvmtl_geoms_from_descriptor(id desc, nvmtl_geom *out, uint32_t max, int
 @end
 
 NSArray<NSDictionary *> *nvmtl_embedded_bindings(NVMTLFunction *function);
-void nvmtl_bind_embedded(NVMTLCommandBuffer *cb, uint32_t set, NVMTLFunction *fn, NVMTLBuffer *__strong const *bufAt, const NSUInteger *offAt);
+void nvmtl_bind_embedded(NVMTLCommandBuffer * __unsafe_unretained cb, uint32_t set, NVMTLFunction * __unsafe_unretained fn, NVMTLBuffer *__strong const *bufAt, const NSUInteger *offAt);
 void nvmtl_bind_embedded_enc(NVMTLCommandBuffer *cb, uint32_t set, NVMTLFunction *fn, NVMTLComputeCommandEncoder *e);
 // the NSArray form of one binding ({buffer, offset} or {buffer, offset, length, base}), for the few readers that want it
 static inline NSArray *nvmtl_bufat(NVMTLComputeCommandEncoder *e, NSUInteger i) {
@@ -301,9 +301,29 @@ id<MTLCounterSet> nvmtl_timestamp_counter_set(void);
 } @end
 void nvmtl_texture_desc_swizzle(NVMTLTexture *t, MTLTextureDescriptor *d);
 #include <os/lock.h>
-@interface NVMTLResSet : NSMutableSet { @public NSMutableSet *_s; os_unfair_lock _lk; const void *_mru[16]; unsigned _mruNext; }
+@interface NVMTLResSet : NSMutableSet { @public NSMutableSet *_s; os_unfair_lock _lk; const void *_mru[16]; unsigned _mruNext; const void *_fast[256]; }
 - (NVMTLResSet *)nvmtlTakeAll;
 @end
+static inline unsigned nvmtl_resset_fast_idx(const void *p) {
+    const uintptr_t x = (uintptr_t)p;
+    return (unsigned)(((x >> 4) ^ (x >> 12)) & 255u);
+}
+static inline void nvmtl_retain_resource(NVMTLCommandBuffer * __unsafe_unretained cb, __unsafe_unretained id resource) {
+    if (!resource || !cb) return;
+    NVMTLResSet * __unsafe_unretained rs = cb->_resources;
+    if (__builtin_expect(rs != nil, 1)) {
+        const void *p = (__bridge const void *)resource;
+        const unsigned idx = nvmtl_resset_fast_idx(p);
+        os_unfair_lock_lock(&rs->_lk);
+        const BOOL hit = (rs->_fast[idx] == p);
+        os_unfair_lock_unlock(&rs->_lk);
+        if (__builtin_expect(hit, 1)) return;
+        [rs addObject:resource];
+        return;
+    }
+    cb->_resources = rs = [NVMTLResSet new];
+    [rs addObject:resource];
+}
 @interface NVMTLFunction () { @public NSString *_label; } @end
 // machine code compiled ahead of time for this function (NVMTLSass.m), nil otherwise
 @interface NVMTLFunction () { @public id _sassKernel; } @end

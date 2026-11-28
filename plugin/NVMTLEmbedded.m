@@ -279,11 +279,19 @@ static void nvmtl_clear_embedded_slot(NVMTLCommandBuffer *cb, uint32_t set, uint
         nvmtl_vk_bind_storage_view(&cb->_c, set, slot, NULL);
     }
 }
-void nvmtl_bind_embedded(NVMTLCommandBuffer *cb, uint32_t set, NVMTLFunction *fn, NVMTLBuffer *__strong const *bufAt, const NSUInteger *offAt)
+void nvmtl_bind_embedded(NVMTLCommandBuffer * __unsafe_unretained cb, uint32_t set, NVMTLFunction * __unsafe_unretained fn, NVMTLBuffer *__strong const *bufAt, const NSUInteger *offAt)
 {
     if (!cb || !fn) return;
+    const uint8_t embKind = __atomic_load_n(&fn->_embKindCached, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(embKind == 1, 1)) {
+        nvmtl_vk_emb_empty_fast(&cb->_c, set);
+        return;
+    }
     NSArray<NSArray *> *statics = nvmtl_static_samplers_on() ? nvmtl_static_samplers(fn) : nil;
     NSArray<NVMTLEmbeddedPlan *> *embedded = nvmtl_embedded_plan(fn);
+    if (!embKind) {
+        __atomic_store_n(&fn->_embKindCached, (!statics.count && !embedded.count) ? 1 : 2, __ATOMIC_RELEASE);
+    }
     // give the app back any sampler slot an earlier shader parked its own sampler in and this one leaves alone
     uint32_t keep = 0;
     for (NSArray *pair in statics) { uint32_t i = [pair[0] unsignedIntValue]; if (i < 32) keep |= 1u << i; }

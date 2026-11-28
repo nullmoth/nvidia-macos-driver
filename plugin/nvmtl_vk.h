@@ -411,6 +411,7 @@ int nvmtl_vk_pipeline_create_vin(const void *vs, size_t vn, const void *fs, size
 int nvmtl_vk_cmd_vertex_inputs(nvk_cmdbuf *c, const nvk_pipeline *p, const uint32_t *vstride, uint32_t vset);
 int  nvmtl_vk_pipeline_create_ex2(const void *vs, size_t vn, const void *fs, size_t fn, uint32_t vkfmt, uint32_t depthfmt, nvk_pipeline *out);
 void nvmtl_vk_cmd_bind_pipeline(nvk_cmdbuf *c, nvk_pipeline *p);
+void nvmtl_vk_emb_empty_fast(nvk_cmdbuf *c, uint32_t set);
 int  nvmtl_vk_image_gen_mipmaps(nvk_queue *q, nvk_image *img);
 int  nvmtl_vk_image_view_create(nvk_image *img, int bgra, uint32_t baseLevel, uint32_t levelCount, void **out_view);
 void nvmtl_vk_image_view_destroy(void *view);

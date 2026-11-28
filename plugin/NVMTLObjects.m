@@ -365,8 +365,11 @@ static NSMutableSet *nvmtl_identity_set(NSUInteger cap) {
 // _mru: objects added lately, each in the set until it is removed (the set retains it, so its address cannot be reused
 // while it is listed). Encoders add the same few buffers, pipelines and samplers draw after draw (Apple's GL rebinds its
 // vertex, index and uniform buffers for every draw), and a hit skips the set's hash lookup.
-- (void)addObject:(id)o { if (!o) return; const void *p = (__bridge const void *)o; os_unfair_lock_lock(&_lk);
-    for (unsigned k = 0; k < 16; k++) if (_mru[k] == p) { os_unfair_lock_unlock(&_lk); return; }
+- (void)addObject:(id)o { if (!o) return; const void *p = (__bridge const void *)o;
+    const unsigned fidx = (unsigned)((((uintptr_t)p >> 4) ^ ((uintptr_t)p >> 12)) & 255u);
+    os_unfair_lock_lock(&_lk);
+    if (__builtin_expect(_fast[fidx] == p, 1)) { os_unfair_lock_unlock(&_lk); return; }
+    for (unsigned k = 0; k < 16; k++) if (_mru[k] == p) { _fast[fidx] = p; os_unfair_lock_unlock(&_lk); return; }
     // A malloc_size() test used to sit here, meant to catch a freed resource before -member: calls
     // -hash on it. It cannot: a freed object's block normally stays a valid block in the default zone,
     // so malloc_size returns its old size and the test passes - while a tagged pointer, or any object
@@ -376,18 +379,25 @@ static NSMutableSet *nvmtl_identity_set(NSUInteger cap) {
     id member = [_s member:o]; BOOL had = member != nil;
     if (!had) { [_s addObject:o]; member = o; }
     // An equal object need not be the object retained by NSMutableSet. Cache only the retained member's address.
-    _mru[_mruNext++ & 15] = (__bridge const void *)member;
+    const void *mp = (__bridge const void *)member;
+    _fast[(unsigned)((((uintptr_t)mp >> 4) ^ ((uintptr_t)mp >> 12)) & 255u)] = mp;
+    _mru[_mruNext++ & 15] = mp;
     os_unfair_lock_unlock(&_lk); if (!had) nvmtl_resref(o, 1); }
 - (void)removeObject:(id)o { if (!o) return; os_unfair_lock_lock(&_lk); id member = [_s member:o];
-    if (member) [_s removeObject:member];
-    for (unsigned k = 0; k < 16; k++) if (_mru[k] == (__bridge const void *)member) _mru[k] = NULL;
+    if (member) {
+        [_s removeObject:member];
+        const void *mp = (__bridge const void *)member;
+        const unsigned fidx = (unsigned)((((uintptr_t)mp >> 4) ^ ((uintptr_t)mp >> 12)) & 255u);
+        if (_fast[fidx] == mp) _fast[fidx] = NULL;
+        for (unsigned k = 0; k < 16; k++) if (_mru[k] == mp) _mru[k] = NULL;
+    }
     os_unfair_lock_unlock(&_lk); if (member) nvmtl_resref(member, -1); }
 // Clearing, copying and sealing never go through -allObjects. That array is autoreleased into the CALLER's pool, and
 // these run on the app's own commit thread: Geekbench 7 never drains that pool, so every resource a command buffer had
 // ever touched stayed alive, and Super Resolution filled VRAM with 9 MB MPS buffers until allocations were refused.
 // The sets below are owned (+1) and released at the end of scope.
 - (void)removeAllObjects { NSMutableSet *fresh = nvmtl_identity_set(0), *old;
-    os_unfair_lock_lock(&_lk); old = _s; _s = fresh; memset(_mru, 0, sizeof _mru); os_unfair_lock_unlock(&_lk);
+    os_unfair_lock_lock(&_lk); old = _s; _s = fresh; memset(_mru, 0, sizeof _mru); memset(_fast, 0, sizeof _fast); _mruNext = 0; os_unfair_lock_unlock(&_lk);
     for (id o in old) nvmtl_resref(o, -1); }
 - (id)copyWithZone:(NSZone *)z { atomic_fetch_add(&gRes2Tick, 1);
     NVMTLResSet *c = [NVMTLResSet new];
@@ -402,7 +412,7 @@ static NSMutableSet *nvmtl_identity_set(NSUInteger cap) {
 // new owner, so each resource's residency count is unchanged; the new set's -dealloc gives it back.
 - (NVMTLResSet *)nvmtlTakeAll { atomic_fetch_add(&gRes2Tick, 1);
     NVMTLResSet *taken = [NVMTLResSet new]; NSMutableSet *empty = taken->_s;
-    os_unfair_lock_lock(&_lk); taken->_s = _s; _s = empty; memset(_mru, 0, sizeof _mru); os_unfair_lock_unlock(&_lk);
+    os_unfair_lock_lock(&_lk); taken->_s = _s; _s = empty; memset(_mru, 0, sizeof _mru); memset(_fast, 0, sizeof _fast); _mruNext = 0; os_unfair_lock_unlock(&_lk);
     return taken; }
 - (void)dealloc { for (id o in _s) nvmtl_resref(o, -1); }
 @end
@@ -1159,7 +1169,6 @@ static void nvmtl_surf_dirty(NVMTLCommandBuffer *cb, NVMTLTexture *t) {
 // binding fell back to the dummy image and every write vanished: HDR photos decoded black. The kernel now writes a
 // storage twin of the same VkFormat in optimal tiling, filled from the texture when this encoder first binds it and
 // copied back after every dispatch (nvmtl_storage_twins_out), the IOSurface marked dirty as for a direct write.
-static void nvmtl_retain_resource(NVMTLCommandBuffer *cb, id resource);
 // The FNV-1a of a function's SPIR-V: what a per-kernel profile row, the pipeline key line and a fault-context dispatch
 // record all carry, so one hash joins the three. Computed once per function.
 uint32_t nvmtl_function_spv_fnv(id f)
@@ -3309,11 +3318,6 @@ static uint64_t nvmtl_resid_pipe(id o, uint64_t *slot) {
 @end
 
 #pragma mark - encoder
-static void nvmtl_retain_resource(NVMTLCommandBuffer *cb, id resource) {
-    if (!resource) return;
-    if (!cb->_resources) cb->_resources = [NVMTLResSet new];
-    [cb->_resources addObject:resource];
-}
 // An app that declares a HEAP is not required to declare the resources inside it: useHeap: says the
 // encoder may reach any of them indirectly, through an argument buffer or a bindless slot, and Metal
 // keeps the heap alive and resident for the command buffer's lifetime. Every useHeap:/useHeaps:
@@ -4229,7 +4233,7 @@ static NSDictionary *nvmtl_px_sig_to_dict(uint16_t mask, const nvmtl_px_sampler_
             const uint64_t h = nvmtl_pxkey_pack(buf, &len, _vSampMask, _vSampSig, _fSampMask, _fSampSig, norm ? 1 : 0);
             _pixelSamplerKey = nvmtl_pxkey_intern(buf, len, h);
         }
-        NSData *key=_pixelSamplerKey;
+        __unsafe_unretained NSData *key=_pixelSamplerKey;
         // The same pipeline with the same sampler values as this encoder's last draw: its choice stands, with no lock and no
         // lookup (ANGLE and GL renderers draw hundreds of times with one set). NVMTL_NO_SV_MEMO=1 looks it up every draw.
         static int svMemo = -1;
@@ -4303,8 +4307,7 @@ static NSDictionary *nvmtl_px_sig_to_dict(uint16_t mask, const nvmtl_px_sampler_
         if (!selected) return NO;
     }
     if (selected != _lastRetainedPs) {
-        if(!_cb->_resources)_cb->_resources=[NVMTLResSet new];
-        [_cb->_resources addObject:selected];
+        nvmtl_retain_resource(_cb, selected);
         _lastRetainedPs = selected;
     }
     if (selected->_p.fetch_copy && _begun && ![self nvmtlFetchCopy:&selected->_p]) return NO;

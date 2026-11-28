@@ -1816,7 +1816,7 @@ static uint64_t nvmtl_ic_idle_ns(void)
     static uint64_t v; static dispatch_once_t o;
     dispatch_once(&o, ^{
         const char *pn = getprogname();
-        const uint64_t def_ms = (pn && strcmp(pn, "WindowServer") == 0) ? 3000ull : 2000ull;
+        const uint64_t def_ms = (pn && strcmp(pn, "WindowServer") == 0) ? 10000ull : 2000ull;
         v = nvmtl_ic_env_u64("NVMTL_SURF_IMPORT_CACHE_IDLE_MS", def_ms) * 1000000ull;
     });
     return v;

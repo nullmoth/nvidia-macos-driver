@@ -1969,7 +1969,9 @@ static int memtype(uint32_t bits, VkMemoryPropertyFlags want)
 
 #define NVMTL_POOL_BLOCK (32u << 20)
 #define NVMTL_POOL_MAX   (4u << 20)
+#define NVMTL_WS_IMG_POOL_MAX (12u << 20)
 #define NVMTL_POOL_KEEP  2
+#define NVMTL_POOL_KEEP_WS 1
 static size_t g_bar1_bytes; static int g_bar1_off;
 static int bar1_on(void)
 {
@@ -4202,6 +4204,13 @@ void nvmtl_vk_emb_note(nvk_cmdbuf *c, uint32_t set, const void *fn, const uint64
     if (!t || set > 1) return;
     if (!fn || n > NVMTL_EMB_KEYMAX) { t->emb_fn[set] = NULL; return; }
     t->emb_fn[set] = fn; t->emb_gen[set] = t->texgen[set]; t->emb_n[set] = n; memcpy(t->emb_key[set], key, (size_t)n * 8);
+}
+void nvmtl_vk_emb_empty_fast(nvk_cmdbuf *c, uint32_t set)
+{
+    nvmtl_bindtable *t = c ? (nvmtl_bindtable *)c->table : NULL;
+    if (!t || set > 1) return;
+    if (t->park_mask[set]) nvmtl_vk_parked_samplers_keep(c, set, 0);
+    if (t->emb_fn[set]) t->emb_fn[set] = NULL;
 }
 int nvmtl_vk_bind_buffer_offset(nvk_cmdbuf *c, uint32_t set, uint32_t index, size_t offset)
 {
@@ -9580,9 +9589,9 @@ static int nvmtl_hp_share_on(void)
 }
 static void nvmtl_hp_expire(void)
 {
-    unsigned char gone[NVMTL_IC_SLOTS][NVMTL_IC_PAYLOAD];
+    unsigned char gone[64][NVMTL_IC_PAYLOAD];
     pthread_mutex_lock(&g_hp_lock);
-    const int n = nvmtl_ic_expire(&g_hp_ic, clock_gettime_nsec_np(CLOCK_UPTIME_RAW), 2000000000ull, 0, gone, NVMTL_IC_SLOTS);
+    const int n = nvmtl_ic_expire(&g_hp_ic, clock_gettime_nsec_np(CLOCK_UPTIME_RAW), 2000000000ull, 0, gone, 64);
     pthread_mutex_unlock(&g_hp_lock);
     for (int i = 0; i < n; i++) { nvk_buffer b; memcpy(&b, gone[i], sizeof b); nvmtl_vk_buffer_destroy(&b); }
 }
@@ -11860,8 +11869,11 @@ static void pool_buffer_release(nvk_buffer *b)
     pool_block_give(blk, b->poff, b->alloc);
     if (!blk->nlive) {
         pool_block **head = pool_head(blk->vram);
+        static int is_ws = -1;
+        if (is_ws < 0) { const char *me = getprogname(); is_ws = me && !strcmp(me, "WindowServer"); }
+        const uint32_t keep = (is_ws && blk->vram == 3) ? NVMTL_POOL_KEEP_WS : NVMTL_POOL_KEEP;
         uint32_t empties = 0; for (pool_block *p = *head; p; p = p->next) if (!p->nlive) empties++;
-        if (empties > NVMTL_POOL_KEEP) {
+        if (empties > keep) {
             pool_block **pp = head; while (*pp && *pp != blk) pp = &(*pp)->next;
             if (*pp) { *pp = blk->next; const size_t hs = blk->heap.size; const int v = blk->vram;
                 nvmtl_vk_heap_destroy(&blk->heap); free(blk->fr); free(blk); g_pool_blocks--;
@@ -12042,13 +12054,13 @@ static int private_pool_buffer_create(size_t size, nvk_buffer *out)
    usual way. */
 static int image_pool_bind(nvk_image *out)
 {
-    static int on = -1;
+    static int on = -1, is_ws = -1;
+    if (is_ws < 0) { const char *me = getprogname(); is_ws = me && !strcmp(me, "WindowServer"); }
     if (on < 0) {
         const char *e = getenv("NVMTL_IMAGE_POOL");
-        const char *me = getprogname();
-        const int is_ws = me && !strcmp(me, "WindowServer");
-        on = e && (e[0] == '2' || (e[0] == '1' && !is_ws));
-        if (on) nvlog("vk: optimal images of up to %u KB share %u MiB VRAM blocks (NVMTL_IMAGE_POOL=%s)", NVMTL_POOL_MAX >> 10, NVMTL_POOL_BLOCK >> 20, e);
+        on = e && (e[0] == '2' || (e[0] == '1' && !is_ws) || (!strcmp(e, "ws") && is_ws));
+        if (on) nvlog("vk: optimal images of up to %u KB share %u MiB VRAM blocks (NVMTL_IMAGE_POOL=%s)",
+                      (unsigned)((is_ws ? NVMTL_WS_IMG_POOL_MAX : NVMTL_POOL_MAX) >> 10), NVMTL_POOL_BLOCK >> 20, e);
     }
     if (!on) return -1;
     VkMemoryDedicatedRequirements dedicated = { VK_STRUCTURE_TYPE_MEMORY_DEDICATED_REQUIREMENTS };
@@ -12056,7 +12068,8 @@ static int image_pool_bind(nvk_image *out)
     VkImageMemoryRequirementsInfo2 info = { VK_STRUCTURE_TYPE_IMAGE_MEMORY_REQUIREMENTS_INFO_2, NULL, (VkImage)out->img };
     pvkGetImageMemoryRequirements2(g_dev, &info, &requirements);
     const VkMemoryRequirements *mr = &requirements.memoryRequirements;
-    if (dedicated.requiresDedicatedAllocation || mr->size > NVMTL_POOL_MAX) return -1;
+    const size_t img_max = is_ws ? NVMTL_WS_IMG_POOL_MAX : NVMTL_POOL_MAX;
+    if (dedicated.requiresDedicatedAllocation || mr->size > img_max) return -1;
     const size_t alignment = mr->alignment ? (size_t)mr->alignment : 1;
     if (mr->size > SIZE_MAX - (alignment - 1) || (size_t)mr->size + alignment - 1 > NVMTL_POOL_BLOCK) return -1;
     const size_t reserved = (size_t)mr->size + alignment - 1; size_t off = 0;

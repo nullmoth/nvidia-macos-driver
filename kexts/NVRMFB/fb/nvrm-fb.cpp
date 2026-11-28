@@ -4837,7 +4837,7 @@ static void vramFreeInit(void)
     if (!gVramFreeLock) gVramFreeLock = IOLockAlloc();
     if (gVramFreeLock && !gVramFreeWorker) {
         gVramFreeWorker = thread_call_allocate_with_options(
-            vramFreeWorkerRun, nullptr, THREAD_CALL_PRIORITY_LOW, THREAD_CALL_OPTIONS_ONCE);
+            vramFreeWorkerRun, nullptr, THREAD_CALL_PRIORITY_HIGH, THREAD_CALL_OPTIONS_ONCE);
     }
 }
 
