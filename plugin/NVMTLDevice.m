@@ -1837,7 +1837,7 @@ static size_t nvmtl_ic_budget_bytes(void)
         // nitro-perf v12: caching family-VRAM imports allocates 0 bytes of new VRAM (only GPU VA table entries).
         // WindowServer reaches ~400+ MiB, and Chromium/Electron/Firefox GPU helpers routinely hold 100-250 MiB of
         // active PDF/web IOSurface tiles — capping them at 64 MiB forced continuous ic-reap + re-import thrash.
-        const uint64_t def_mb = small_vram ? (is_ws ? 512 : 256) : (is_ws ? 768 : 384);
+        const uint64_t def_mb = small_vram ? (is_ws ? 640 : 256) : (is_ws ? 768 : 384);
         v = (size_t)(nvmtl_ic_env_u64("NVMTL_SURF_IMPORT_CACHE_BUDGET_MB", def_mb) << 20);
     });
     return v;

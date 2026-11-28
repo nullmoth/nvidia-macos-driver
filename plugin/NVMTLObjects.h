@@ -75,7 +75,8 @@ static inline void *nvmtl_buf_cpu(NVMTLBuffer *b) { nvmtl_buf_settle(b); if (b->
 @interface NVMTLFunction : NSObject <MTLFunction> { @public NSData *_spirv; NSString *_fname; NSString *_stage; NSString *_air; NSDictionary *_fc; NSArray *_embedded; unsigned char _bcHash[32]; BOOL _bcHashed;
   NSDictionary *_refl; NSDictionary *_airNames; NSArray *_arguments;
   NSArray *_staticSamplersCached; NSArray *_embeddedPlanCached;
-  id _lib; id _fcv; NSString *_specName; BOOL _needsLink; uint8_t _embKindCached; } @end
+  id _lib; id _fcv; NSString *_specName; BOOL _needsLink; uint8_t _embKindCached;
+  uint32_t _staticKeepMask; uint8_t _staticCount; uint8_t _staticSlots[16]; void *_staticSamps[16]; } @end
 NSDictionary *nvmtl_function_reflection(NVMTLFunction *function);
 NSDictionary *nvmtl_air_names(NVMTLFunction *function);
 uint64_t nvmtl_resid_for_texture(id t);
@@ -301,7 +302,7 @@ id<MTLCounterSet> nvmtl_timestamp_counter_set(void);
 } @end
 void nvmtl_texture_desc_swizzle(NVMTLTexture *t, MTLTextureDescriptor *d);
 #include <os/lock.h>
-@interface NVMTLResSet : NSMutableSet { @public NSMutableSet *_s; os_unfair_lock _lk; const void *_mru[16]; unsigned _mruNext; const void *_fast[256]; }
+@interface NVMTLResSet : NSMutableSet { @public NSMutableSet *_s; os_unfair_lock _lk; const void *_mru[16]; unsigned _mruNext; const void *_fast[256][2]; }
 - (NVMTLResSet *)nvmtlTakeAll;
 @end
 static inline unsigned nvmtl_resset_fast_idx(const void *p) {
@@ -315,7 +316,7 @@ static inline void nvmtl_retain_resource(NVMTLCommandBuffer * __unsafe_unretaine
         const void *p = (__bridge const void *)resource;
         const unsigned idx = nvmtl_resset_fast_idx(p);
         os_unfair_lock_lock(&rs->_lk);
-        const BOOL hit = (rs->_fast[idx] == p);
+        const BOOL hit = (rs->_fast[idx][0] == p || rs->_fast[idx][1] == p);
         os_unfair_lock_unlock(&rs->_lk);
         if (__builtin_expect(hit, 1)) return;
         [rs addObject:resource];
