@@ -4,16 +4,19 @@
 Pixel conversions are tested in tools/test_iop_10bit.c; here: the display's HDR block is read from a real CTA-861 layout, the
 scanout reply flag is the same bit on both sides, and the call sites are present: HDR timings advertised only for PQ
 displays, an HDR10 timing is a different mode from the SDR timing of the same raster, a 30-bit surface for the mode set,
-the infoframe/colorimetry/passthrough on every config with the gamma ramp off, and the accelerator's converter keyed on the
-reply flag. The control is the old driver: SDR only, an 8-bit surface, one copy loop."""
-import filecmp, pathlib, subprocess, tempfile
+the infoframe/colorimetry on every config with the gamma ramp and color passthrough off, and the accelerator's converter
+keyed on the reply flag. The control is the old driver: SDR only, an 8-bit surface, one copy loop.
+
+NVKMS refuses a head's postcomp passthrough unless its layer's precomp passthrough is on too (and refuses both on every
+display class but one), so asking for it made every HDR10 mode set fail. The passthrough arms must fail on that revision."""
+import filecmp, pathlib, re, subprocess, tempfile
 root = pathlib.Path(__file__).resolve().parents[1]
 fb = (root / 'kexts/NVRMFB/fb/nvrm-fb.cpp').read_text()
 acc = (root / 'kexts/NVRM/accel/nvrm-accel.cpp').read_text()
-for need in ['r.supportedDynamicRangeModes |= kIORangeDynamicRangeHDR10', 'if (hdrAllowed()) {',
+for need in ['r.supportedDynamicRangeModes |= kIORangeDynamicRangeHDR10', 'if (!grouped && hdrAllowed()) {',
              '(d.dynamicRange == kIODynamicRangeHDR10) == fHdrActive', 'NvKmsSurfaceMemoryFormatX2B10G10R10',
              'r->flags = fScan30 ? NVRM_VRAM_SCANOUT_30BIT : 0;', 'mode.hdrInfoFrame.eotf = NVKMS_INFOFRAME_EOTF_ST2084',
-             'mode.colorimetry = NVKMS_OUTPUT_COLORIMETRY_BT2100', 'mode.postcompColorPassthrough = NV_TRUE', 'nvrmHeadOlut(&head, nullptr)',
+             'mode.colorimetry = NVKMS_OUTPUT_COLORIMETRY_BT2100', 'nvrmHeadOlut(&head, nullptr)',
              'head.flags.hdrInfoFrameChanged = NV_TRUE', 'if (fScan30) return false;', 'PE_parse_boot_argn("nvfbhdr"', 'PE_parse_boot_argn("nvfb10bit"']:
     assert need in fb, 'missing in NVRMFB: ' + need
 for need in ['q.flags & NVRM_VRAM_SCANOUT_30BIT', 'nv_iop_l10r_to_x2b10g10r10(sp[x])', 'nv_iop_bgra_to_x2b10g10r10(sp[x])']:
@@ -51,6 +54,41 @@ int main() {
 
 }
 '''
+def code(source):
+    """The source without its line comments, so that a comment cannot satisfy or trip an arm."""
+    return re.sub(r'//[^\n]*', '', source)
+
+
+def submit_config(source):
+    start = source.index('NvBool NVRMNVDAFramebuffer::submitConfig(struct')
+    return source[start:source.index('\n}\n', start)]
+
+
+def passthrough_arms(source):
+    body = code(submit_config(source))
+    # everything NVKMS validates is set by the HDR branch; what it does not set stays zero from the caller's nvu_zero
+    return {'the HDR config leaves color passthrough off': not re.search(r'ColorPassthrough\s*=\s*(NV_TRUE|true|1|hdr)\b', body),
+            'the mode set marks no passthrough change': 'ColorPassthroughChanged' not in body}
+
+
+for name, ok in passthrough_arms(fb).items():
+    assert ok, name
+assert not re.search(r'p(re|ost)compColorPassthrough', code(fb)), 'passthrough is set outside submitConfig'
+
+# Negative control: the newest revision that still asked for passthrough must fail both arms.
+REL = 'kexts/NVRMFB/fb/nvrm-fb.cpp'
+log = subprocess.run(['git', '-C', str(root), 'log', '--format=%H', '-S', 'mode.postcompColorPassthrough = NV_TRUE', '--', REL],
+                     capture_output=True, text=True, check=True).stdout.split()
+assert log, 'no earlier revision of the passthrough line: the negative control needs a full-history clone'
+for rev in (log[0], log[0] + '^'):
+    old = subprocess.run(['git', '-C', str(root), 'show', f'{rev}:{REL}'], capture_output=True, text=True).stdout
+    if 'mode.postcompColorPassthrough = NV_TRUE' in old:
+        break
+else:
+    raise AssertionError('the negative control found no revision with the passthrough line')
+assert not any(passthrough_arms(old).values()), 'the old driver passed a passthrough arm'
+print('PASS: HDR10 config does not ask for color passthrough (the old driver does)')
+
 with tempfile.TemporaryDirectory() as d:
     d = pathlib.Path(d); (d/'t.cpp').write_text(fixture)
     subprocess.run(['clang++','-std=c++17','-Wall','-Werror',f'-I{root}/kexts/NVRMFB/fb',str(d/'t.cpp'),'-o',str(d/'t')],check=True)

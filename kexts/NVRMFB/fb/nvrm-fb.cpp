@@ -2261,7 +2261,10 @@ NvBool NVRMNVDAFramebuffer::submitConfig(struct NvKmsKapiRequestedModeSetConfig 
             mode.hdrInfoFrame.enabled = NV_TRUE;
             mode.hdrInfoFrame.eotf = NVKMS_INFOFRAME_EOTF_ST2084;
             mode.colorimetry = NVKMS_OUTPUT_COLORIMETRY_BT2100;
-            mode.postcompColorPassthrough = NV_TRUE;
+            // Keep color passthrough off. NVKMS supports it on one display class only and, even there, refuses the
+            // head's passthrough unless the layer's is on as well and no cursor is shown. The regular pipe carries PQ
+            // code values as they are: no layer HDR metadata means no output transfer function, the default output
+            // LUT is the identity, and full-range BT.2100 RGB needs no output matrix.
             mode.colorBpc = 10;
             nvrmHeadOlut(&head, nullptr);
             head.flags.olutChanged = modeset ? NV_TRUE : NV_FALSE;
@@ -2269,7 +2272,6 @@ NvBool NVRMNVDAFramebuffer::submitConfig(struct NvKmsKapiRequestedModeSetConfig 
         if (modeset) {
             head.flags.hdrInfoFrameChanged = NV_TRUE;
             head.flags.colorimetryChanged = NV_TRUE;
-            head.flags.postcompColorPassthroughChanged = NV_TRUE;
             head.flags.colorBpcChanged = NV_TRUE;
         }
     }
