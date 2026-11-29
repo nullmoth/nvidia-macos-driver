@@ -842,6 +842,11 @@ public:
     IOReturn registerForInterruptType(IOSelect type, IOFBInterruptProc proc, OSObject *target, void *ref, void **interruptRef) override;
     IOReturn unregisterInterrupt(void *interruptRef) override { return kIOReturnSuccess; }
     IOReturn setInterruptState(void *interruptRef, UInt32 state) override { return kIOReturnSuccess; }
+    // A 30-bit mode set before the accelerator's first frame scans out 8 bits until that frame (promoteScanout).
+    bool fScanWant30 = false, fAccelLive = false;
+    struct NvKmsKapiSurface *fRetiredSurf = nullptr;   // the 8-bit surface promoteScanout replaced
+    bool promoteScanout();
+    bool fSurHomeWant30 = false;   // fSurHome's share of the state above
 };
 OSDefineMetaClassAndStructors(NVRMNVDAFramebuffer, IOFramebuffer)
 struct nvrm_dpy_rec {
@@ -4001,7 +4006,10 @@ IOReturn NVRMNVDAFramebuffer::switchMode(IODisplayModeID id, const struct NvKmsK
     if (fSubmissionFaulted) return kIOReturnNotReady;
     if (!fKms || !fDev || !fMem || fConsoleAperture) return kIOReturnNotReady;
     if (hdr && !hdrAllowed()) return kIOReturnUnsupportedMode;
-    const bool tenBit = hdr || (fTenBitEnabled && !fDviModeValidation);
+    // Until the accelerator presents, macOS draws the boot screen straight into the scanout, in 8-bit BGRA. Scanned out
+    // as X2B10G10R10 its opaque black, 0xff000000, is blue 1008 of 1023: a full-screen blue boot.
+    const bool want30 = hdr || (fTenBitEnabled && !fDviModeValidation);
+    const bool tenBit = want30 && fAccelLive;
     NvU32 pitch = 0;
     if (!nvrmKmsRasterValid(w, h) || !nvrmKmsRasterValid(m.timings.hVisible, m.timings.vVisible) ||
         !nvrmCheckedPitch(w, fPitchAlign, &pitch)) return kIOReturnBadArgument;
@@ -4045,6 +4053,7 @@ IOReturn NVRMNVDAFramebuffer::switchMode(IODisplayModeID id, const struct NvKmsK
     struct NvKmsKapiSurface *old = fSurf;
     fHdrActive = hdr;
     fScan30 = tenBit;
+    fScanWant30 = want30 && !tenBit;
     fSurf = ns; fFrontSurf = ns; fMode = m; fW = w; fH = h; fPitch = pitch;
     fRasterW = m.timings.hVisible; fRasterH = m.timings.vVisible; fCurId = id; fModeSet = true; fModeSwitches++;
     fCurShownKnown = false;   // the mode set named no cursor
@@ -4057,6 +4066,7 @@ IOReturn NVRMNVDAFramebuffer::switchMode(IODisplayModeID id, const struct NvKmsK
     }
     publishCursorGeometry(nullptr);
     if (old && old != ns) fKms->destroySurface(fDev, old);
+    if (fRetiredSurf) { fKms->destroySurface(fDev, fRetiredSurf); fRetiredSurf = nullptr; }
     {
         const struct NvKmsKapiDisplayModeTimings &k5t = fMode.timings;
         UInt32 k5[13] = { 0x4b350001u, k5t.pixelClockHz, k5t.hVisible, k5t.hSyncStart, k5t.hSyncEnd, k5t.hTotal, k5t.vVisible, k5t.vSyncStart,
@@ -4797,6 +4807,31 @@ IOReturn NVRMNVDAFramebuffer::callPlatformFunction(const OSSymbol *functionName,
     return              vramRelease(r) ? kIOReturnSuccess : kIOReturnBadArgument;
 }
 
+// Moves the home scanout from 8 to 30 bits once the accelerator presents, when nothing draws 8-bit pixels into it any
+// more. Called with the head's primary gate held. A refusal leaves the head on its 8-bit scanout until the next mode set.
+bool NVRMNVDAFramebuffer::promoteScanout()
+{
+    if (!fKms || !fDev || !fMem || !fKva || !fSurf || !fModeSet || fHeadSlept || fConsoleAperture || fSurActive) return false;
+    fScanWant30 = false;
+    struct NvKmsKapiCreateSurfaceParams sp = {};
+    sp.planes[0].memory = fMem; sp.planes[0].offset = 0; sp.planes[0].pitch = fPitch;
+    sp.width = fW; sp.height = fH; sp.format = NvKmsSurfaceMemoryFormatX2B10G10R10;
+    struct NvKmsKapiSurface *ns = fKms->createSurface(fDev, &sp), *old = fSurf;
+    if (!ns) { FBLOG("30-bit scanout: createSurface FAILED, head %u stays 8-bit", fHead); return false; }
+    nvu_zero_wide(fKva, (size_t)fPitch * fH);   // black in both formats: the boot picture must not show through the switch
+    fSurf = ns;
+    int rc = -1;
+    const bool ok = flipToMemory(nullptr, 0, 0, 0, &rc, true, 0);
+    if (ok) { fScan30 = true; fRetiredSurf = old; }
+    else {
+        fSurf = old;
+        if (!fSubmissionFaulted) fKms->destroySurface(fDev, ns);
+        fScanWant30 = !fSubmissionFaulted && rc == (int)NV_KMS_FLIP_RESULT_IN_PROGRESS;
+    }
+    FBLOG("30-bit scanout at the first accelerated frame: head %u -> %u (rc %d)", fHead, (unsigned)ok, rc);
+    return ok;
+}
+
 bool NVRMNVDAFramebuffer::flipToMemory(struct NvKmsKapiMemory *mem, unsigned w, unsigned h,
                                    unsigned pitch, int *rcOut, bool pure, UInt64 cookie)
 {
@@ -4806,6 +4841,9 @@ bool NVRMNVDAFramebuffer::flipToMemory(struct NvKmsKapiMemory *mem, unsigned w, 
     NVRMHeadGate primary(startLock(), primaryGate(), !pure);
     if (!primary.valid() || OSAddAtomic(0, &fStopping) || fSubmissionFaulted || fHidden) return false;
     if (mem) {
+        fAccelLive = true;
+        // A promotion still owed (the previous flip is late) costs this frame its flip, like an accepted one.
+        if (fScanWant30 && !promoteScanout() && fScanWant30) return false;
         // Shared zero-copy surfaces carry BGRA. A 30-bit mode uses the
         // accelerator's checked conversion into the home scanout.
         if (fScan30) return false;
