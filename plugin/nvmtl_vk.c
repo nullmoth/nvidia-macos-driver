@@ -42,6 +42,7 @@
 #include "nvmtl_icb_record.h"
 #include "nvmtl_copy_compat.h"
 #include "nvmtl_sampler_state.h"
+#include "nvmtl_fetch_policy.h"
 static int g_sampler_anisotropy, g_sampler_mirror_clamp;
 static int g_scalar_layout;
 static uint32_t g_cbuf_limit, g_cbuf_dynamic_limit, g_cbuf_stage_limit;
@@ -8611,7 +8612,9 @@ static int nvmtl_fetch_split(nvk_cmdbuf *c, uint32_t count, uint32_t instances)
 {
     static int unordered = -1, maxTris = -1;
     if (unordered < 0) { const char *e = getenv("NVMTL_FETCH_UNORDERED"); unordered = e && e[0] == '1'; }
-    if (maxTris < 0) { const char *e = getenv("NVMTL_FETCH_SPLIT_MAX"); maxTris = e ? atoi(e) : 256; if (maxTris < 0) maxTris = 0; }
+    /* A game's full-screen blend is fine whole at 256 triangles; WindowServer's batched
+     * text-and-cursor draws are not. See nvmtl_fetch_policy.h. */
+    if (maxTris < 0) maxTris = nvmtl_fetch_split_cap(getprogname(), getenv);
     if (!c->fetch_draw || unordered) return 0;
     if (c->topo != 3) {
         static int said; if (said++ < 2) nvlog("vk: framebuffer fetch draw of MTLPrimitiveType %u is drawn whole - "

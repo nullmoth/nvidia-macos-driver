@@ -460,6 +460,10 @@ static int nvmtl_skip_empty_on(void) {
     NVMTLSubmissionPart *part = [NVMTLSubmissionPart new];
     part->commands = _c;
     memset(&_c, 0, sizeof(_c));
+    /* Metal's default primitive type for a render encoder is a triangle list. Without this,
+     * a fetch draw that relied on the default looked like a point list here and skipped the
+     * per-triangle ordering fix, leaving stale cursor edges on screen. */
+    _c.topo = 3;
     part->resources = [(NVMTLResSet *)_resources nvmtlTakeAll]; part->surfaces = [_surfDirty copy];
     part->scratch = [_scratch copy]; part->signalEvent = event; part->value = value;
     part->encoders = _nEnc - _nEncSealed; _nEncSealed = _nEnc;

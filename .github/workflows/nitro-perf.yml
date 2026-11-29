@@ -44,6 +44,7 @@ jobs:
             test_fb_highrefresh.py \
             test_flip_latch_counters.py \
             test_app_profile.c \
+            test_fetch_split_policy.c \
             test_sysctl_allowlist.py \
             test_tree_layout.py \
             test_import_cache.c \
