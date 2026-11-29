@@ -27,6 +27,8 @@ This backport set was built with Mesa 26.3.0. [Current Mesa pin](NVK-BASE-AND-HE
   external-display DDC/CI. `nvfb10bit=1` enables the 30-bit scanout copy path
   on non-DVI mode changes. `nvfbhdr=1` additionally advertises HDR10 to PQ
   displays and uses the PQ output mode when macOS selects an HDR10 timing.
+  Refresh rates the driver adds on the native raster get an HDR10 timing too on DisplayPort, when 10 bits per colour fit
+  four HBR2 lanes.
   The copy path accepts BGRA and l10r. HDR metadata and half-float scanout
   require separate qualification. `nvfbbpc`, `nvfbformat` and `nvfbrange`
   apply explicit output preferences at mode changes.

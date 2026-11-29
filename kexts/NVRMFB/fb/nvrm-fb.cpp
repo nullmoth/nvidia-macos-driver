@@ -570,6 +570,7 @@ class NVRMNVDAFramebuffer : public IOFramebuffer {
     int dtIndex(IODisplayModeID id) const;
     bool edidModeFor(const IODetailedTimingInformationV2 *d, struct NvKmsKapiDisplayMode *m);
     unsigned addKmsRefreshModes(unsigned n);
+    unsigned addHdrRefreshModes(unsigned n);
     void computeScanoutCaps(NvU32 pitchAlign);
     unsigned fEdidHits = 0;
     static void dtToKapi(const IODetailedTimingInformationV2 *d, struct NvKmsKapiDisplayMode *m);
@@ -775,7 +776,7 @@ public:
         if (!fNDT) {
             unsigned n = 0;
             if (fRotationEnabled && fModeSet && fCurId != kModeId && fCurDT.pixelClock) { fDT[0] = fCurDT; fDT[0].detailedTimingModeID = (UInt32)fCurId; n = 1; }
-            fNDT = addKmsRefreshModes(n);
+            fNDT = addHdrRefreshModes(addKmsRefreshModes(n));
         }
         return (listBootMode() ? 1 : 0) + fNDT; }
     IOReturn getDisplayModes(IODisplayModeID *allDisplayModes) override {
@@ -3990,6 +3991,38 @@ unsigned NVRMNVDAFramebuffer::addKmsRefreshModes(unsigned n)
     setProperty("NVRMRefreshModesAdded", (unsigned long long)added, 32);
     return n;
 }
+// macOS treats HDR as a mode of its own and makes the HDR10 twin only for the timings it parsed itself. The rates added
+// above came as SDR alone, so the HDR switch went away at 120 Hz on a panel that has it at 60. Give those on the native
+// raster a twin, as long as 10 bits fit four uncompressed HBR2 lanes (17.28 Gbit/s), and only on DisplayPort: macOS would
+// show a rate as selected even when the mode set is refused. The twin's ID is the mode's own with bit 7 of the copy byte set.
+unsigned NVRMNVDAFramebuffer::addHdrRefreshModes(unsigned n)
+{
+    if (!hdrAllowed() || gDpy[fIndex].hdaConnectorType != 0x400) return n;   // 0x400: DisplayPort
+    const unsigned cap = sizeof fDT / sizeof fDT[0], have = n;
+    for (unsigned i = 0; i < have && n < cap; i++) {
+        IODetailedTimingInformationV2 &d = fDT[i];
+        if ((d.detailedTimingModeID >> 16) != 1 || d.horizontalScaled || d.verticalScaled) continue;
+        const bool hdr = (d.detailedTimingModeID & 0x80u) != 0;
+        // A timing copied from the mode in use has that mode's range; the ID decides.
+        d.dynamicRange = hdr ? kIODynamicRangeHDR10 : kIODynamicRangeSDR;
+        if (!hdr && (d.horizontalActive != fBootW || d.verticalActive != fBootH || d.dscCompressedBitsPerPixel ||
+                     (NvU64)d.pixelClock * 30 > 17280000000ull)) continue;
+        IODetailedTimingInformationV2 t;
+        nvu_copy(&t, &d, sizeof t);   // a plain copy became a memmove import
+        t.detailedTimingModeID ^= 0x80u;
+        bool listed = false;
+        for (unsigned j = 0; j < n && !listed; j++) listed = fDT[j].detailedTimingModeID == t.detailedTimingModeID;
+        if (listed) continue;
+        t.dynamicRange = hdr ? kIODynamicRangeSDR : kIODynamicRangeHDR10;
+        t.pixelEncoding = kIOPixelEncodingRGB444;
+        t.bitsPerColorComponent = kIOBitsPerColorComponent10;
+        t.colorimetry = kIOColorimetryNativeRGB;
+        nvu_copy(&fDT[n++], &t, sizeof t);
+        FBLOG("fb%u %s twin of dt 0x%x: %ux%u pclk %llu as dt 0x%x", fIndex, hdr ? "SDR" : "HDR10", d.detailedTimingModeID,
+              d.horizontalActive, d.verticalActive, (unsigned long long)d.pixelClock, t.detailedTimingModeID);
+    }
+    return n;
+}
 int NVRMNVDAFramebuffer::dtIndex(IODisplayModeID id) const
 {
     for (unsigned i = 0; i < fNDT; i++) if ((IODisplayModeID)fDT[i].detailedTimingModeID == id) return (int)i;
@@ -4168,7 +4201,7 @@ IOReturn NVRMNVDAFramebuffer::setDetailedTimings(OSArray *array)
     }
     const unsigned fromMac = n;
     publishRotatedSizes();
-    n = addKmsRefreshModes(n);
+    n = addHdrRefreshModes(addKmsRefreshModes(n));
     unsigned fromKms = n - fromMac;
     fNDT = n;
     setProperty(kIOFBDetailedTimingsKey, array);
