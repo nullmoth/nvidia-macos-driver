@@ -718,6 +718,7 @@ pub extern "C" fn nvmtl_reflect_fc(
 }
 
 mod buffer_addresses;
+mod storage_offset;
 mod wide_loads;
 mod align_guard;
 mod table_ubo;
@@ -1268,5 +1269,27 @@ define internal void @_GLOBAL__sub_I_fc.metal() #3 section "air.static_init" {
         let (on, off) = (translate(&text, Some(1)).expect("boost = true"), translate(&text, Some(0)).expect("boost = false"));
         for m in [&on, &off] { spirv_tools::val::create(Some(spirv_tools::TargetEnv::Vulkan_1_2)).validate(m, None).expect("valid"); }
         assert_ne!(on, off, "the two constant values must give two different kernels");
+    }
+}
+
+
+#[no_mangle]
+pub unsafe extern "C" fn nvmtl_rebase_storage16(
+    data: *const u8, len: usize, out: *mut *mut u8, out_len: *mut usize, mask: *mut u32,
+) -> i32 {
+    if data.is_null() || out.is_null() || out_len.is_null() || mask.is_null() {
+        return -1;
+    }
+    match storage_offset::rebase(std::slice::from_raw_parts(data, len)) {
+        Ok(Some((res, bindings))) => {
+            let mut bytes = res.into_boxed_slice();
+            *out = bytes.as_mut_ptr();
+            *out_len = bytes.len();
+            *mask = bindings;
+            std::mem::forget(bytes);
+            0
+        }
+        Ok(None) => 1,
+        Err(_) => -1,
     }
 }

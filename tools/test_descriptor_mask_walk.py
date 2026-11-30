@@ -15,7 +15,7 @@ def section(start, end):
     first = source.index(start)
     return source[first:source.index(end, first)]
 
-snapshot = method(source, 'static VkDescriptorSet nvmtl_snapshot_set_md(nvk_cmdbuf *c, uint32_t which, uint32_t stex_hi, const uint64_t *mask, const uint64_t *tb,\n                                             VkDescriptorSet from, const uint64_t *copym, const VkDescriptorBufferInfo *uniform)\n{')
+snapshot = method(source, 'static VkDescriptorSet nvmtl_snapshot_set_md(nvk_cmdbuf *c, uint32_t which, uint32_t stex_hi, const uint64_t *mask, const uint64_t *tb,\n                                             VkDescriptorSet from, const uint64_t *copym, const VkDescriptorBufferInfo *uniform, uint32_t storage16_bias)\n{')
 # Allocation is unchanged. Exercise the complete descriptor construction and
 # update call with deterministic handles, capturing every pointed-to value.
 body = snapshot[snapshot.index('    VkWriteDescriptorSet w['):]
@@ -70,7 +70,7 @@ static void pvkUpdateDescriptorSets(VkDevice device,unsigned n,const VkWriteDesc
     }
 }
 static VkDescriptorSet snapshot(nvk_cmdbuf *c,unsigned which,unsigned stex_hi,const uint64_t *mask,const uint64_t *tb,
-                               VkDescriptorSet from,const uint64_t *copym,const VkDescriptorBufferInfo *uniform) {
+                               VkDescriptorSet from,const uint64_t *copym,const VkDescriptorBufferInfo *uniform, uint32_t storage16_bias) {
     VkDescriptorSet set=(VkDescriptorSet)0x16000;
 @@BODY@@
 static uint32_t rng=0x31f27;
@@ -97,10 +97,20 @@ int main(void) {
         const VkDescriptorBufferInfo *u=round%3?&uniform:NULL;
         VkDescriptorSet from=round%2?(VkDescriptorSet)0x18000:VK_NULL_HANDLE;
         cb.table=round%17?&table:NULL;
-        g_snap_walk=0;snapshot(&cb,stage,hi,m,tb,from,copies,u);result expected=current;
-        g_snap_walk=1;snapshot(&cb,stage,hi,m,tb,from,copies,u);
+        g_snap_walk=0;snapshot(&cb,stage,hi,m,tb,from,copies,u,round & 15);result expected=current;
+        g_snap_walk=1;snapshot(&cb,stage,hi,m,tb,from,copies,u,round & 15);
         assert(!memcmp(&expected,&current,sizeof current));
     }
+    cb.table = &table;
+    table.s[0][0] = (nvmtl_slot){.kind=NVMTL_SLOT_BUF,.h=(void *)0x20000,.off=18};
+    const uint64_t rebase_mask[4] = {1};
+    snapshot(&cb,0,0,rebase_mask,NULL,VK_NULL_HANDLE,NULL,NULL,1);
+    assert(current.count == 1 && current.w[0].h0 == 0x20000 && current.w[0].offset == 16);
+    snapshot(&cb,0,0,rebase_mask,NULL,VK_NULL_HANDLE,NULL,NULL,0);
+    assert(current.count == 1 && current.w[0].h0 == 0x10000);
+    table.s[0][0].off = 19;
+    snapshot(&cb,0,0,rebase_mask,NULL,VK_NULL_HANDLE,NULL,NULL,1);
+    assert(current.count == 1 && current.w[0].h0 == 0x10000);
     puts("PASS: 4000 full/sparse descriptor comparisons, stage/word boundaries, null/empty/dense masks, address tables, copies, dummies, texel/storage views and GL uniforms");
 }
 '''

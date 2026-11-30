@@ -1,5 +1,18 @@
 # Retained fork changes for upstream merges
 
+## 16-bit compute buffer offsets
+
+Preserve scalar 16-bit array accesses when the Metal binding starts between
+Vulkan's 16-byte storage descriptor boundaries. The descriptor uses the
+aligned base and the shader adds the element offset from the existing address
+table. Keep storage bounds checks enabled for these pipelines and include the
+affected binding mask in descriptor reuse decisions.
+
+On RTX 2060 SUPER / Tahoe 26.7.3, the native compute probe passed 64 offset
+combinations with unchanged bytes around the destination. The previous driver
+passed one. A recorded vector map workload and live panning and zooming in
+Chrome and Edge passed with ANGLE Metal and Graphite enabled.
+
 ## Display and translator build backports
 
 The 180-degree rotation path publishes scaling metadata while preserving the
