@@ -62,6 +62,14 @@ and source trees it expects and the environment variables that point at them.
 Rebuild both accelerators whenever `nvrm_vram_abi.h` or `nvrm_gpuva_abi.h` changes: an accelerator built against an
 older ABI loads, but the framebuffer driver refuses all its memory requests and the desktop stays black.
 
+For a replacement AIR LLVM runtime, build with `build/build_air_runtime.sh`
+using the pinned LLVM 21.1.8 source, matching CMake and third-party source
+directories, zstd headers, and the packaged zstd library. Pass the build
+output as `--air-runtime` to `build/stage_package.py`. Staging verifies the
+LLVM C exports, weak binding records, signatures, and zstd identity before
+sealing the Metal bundle. Run `tools/test_air_runtime.py` with `AIR_RUNTIME`
+set to the rebuilt dylib to exercise both LLVM load orders.
+
 ## Testing on real hardware
 
 - A bad kernel driver stops the Mac from starting. Before you install a build of your own, make sure you can get

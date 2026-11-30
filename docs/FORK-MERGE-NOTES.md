@@ -13,6 +13,13 @@ worker are separate changes. [Upstream DDC/CI fix](https://github.com/nullmoth/n
 Strictly verify the copied translator release build before accepting it as an
 input to packaging. [Upstream signature check](https://github.com/nullmoth/nvidia-macos-driver/pull/671)
 
+Use LLVM 21.1.8 with only the LLVM C API exported from the AIR runtime.
+The fork's earlier library crashed the isolated optimizer when Apple LLVM
+loaded first. The rebuilt library passed both load orders and the Metal
+render-feedback and sampler-array probes on RTX 2060 SUPER and Tahoe 26.7.3.
+Retain the packaged zstd dependency. Blender's other renderer and translator
+changes require separate qualification. [Upstream LLVM build](https://github.com/nullmoth/nvidia-macos-driver/pull/619)
+
 ## Upstream 3.1 selective integration
 
 Adapt the [boot guard fix](https://github.com/nullmoth/nvidia-macos-driver/commit/3b7f6c7e)

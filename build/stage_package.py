@@ -21,6 +21,8 @@ PLUGIN = Path("Library/GPUBundles/NVMTLDriver.bundle")
 RUNTIME = Path("Library/GPUBundles/nvmtl")
 TRANSLATOR = RUNTIME / "libnvmtl_translate.dylib"
 BUNDLED_TRANSLATOR = PLUGIN / "Contents/MacOS/libnvmtl_translate.dylib"
+AIR_RUNTIME = PLUGIN / "Contents/MacOS/air-runtime"
+AIR_RUNTIME_LICENSE = PLUGIN / "Contents/Resources/air-runtime/LLVM-LICENSE.txt"
 FRAMEBUFFER = Path("Library/Extensions/NVRMFB.kext")
 NVRM = Path("Library/Extensions/NVRM.kext")
 AGDC = Path("Library/Extensions/NVRMAGDC.kext")
@@ -245,6 +247,34 @@ def stage_video_runtime(root, video, files):
     conf.chmod(0o644)
     run("codesign", "--force", "--sign", "-", "--timestamp=none", root / PLUGIN)
     run("codesign", "--verify", "--strict", root / PLUGIN)
+
+
+def stage_air_runtime(root, build):
+    library = build / "air-runtime/libLLVM.dylib"
+    build_zstd = build / "air-runtime/libzstd.1.dylib"
+    inherited_zstd = root / AIR_RUNTIME / build_zstd.name
+    license_file = build / "LICENSE.txt"
+    regular(license_file)
+    runtime_dir = root / AIR_RUNTIME
+    require(runtime_dir.resolve() == runtime_dir, "AIR runtime directory uses a symlink")
+    for path in (library, build_zstd, inherited_zstd):
+        regular(path)
+        run("lipo", path, "-verify_arch", "x86_64")
+        run("codesign", "--verify", "--strict", path)
+    run(sys.executable, REPO / "build/check_air_runtime.py", library)
+    require("@loader_path/libzstd.1.dylib" in run("otool", "-L", library).stdout,
+            "AIR runtime lacks the packaged zstd dependency")
+    # The builder may re-sign its zstd copy. Keep the packaged dependency
+    # and require the same Mach-O build identity.
+    built_uuid = run("xcrun", "dwarfdump", "--uuid", build_zstd).stdout.split()[:3]
+    inherited_uuid = run("xcrun", "dwarfdump", "--uuid", inherited_zstd).stdout.split()[:3]
+    require(len(built_uuid) == 3 and built_uuid == inherited_uuid,
+            "AIR runtime zstd differs from the packaged dependency")
+    license_dir = (root / AIR_RUNTIME_LICENSE).parent
+    require(license_dir.resolve() == license_dir, "AIR runtime license directory uses a symlink")
+    license_dir.mkdir(parents=True, exist_ok=True)
+    replace_file(library, root / AIR_RUNTIME / library.name)
+    replace_file(license_file, root / AIR_RUNTIME_LICENSE)
 
 
 def validate_minecraft_runtime(root, checker):
@@ -477,6 +507,7 @@ def stage(args):
     if video:
         video = video.resolve(strict=True)
     video_files = validate_video_runtime(video) if video else ()
+    air_runtime = getattr(args, "air_runtime", None)
     inherited_video = not video and (base / VIDEO_RECORDS / "NVENC-BUILD.json").exists()
     if inherited_video:
         validate_video_runtime(base, inherited=True)
@@ -555,9 +586,11 @@ def stage(args):
                     "bundled translator link must point to the canonical nvmtl translator")
         elif bundled.exists():
             replace_file(work / TRANSLATOR, bundled)
+        if air_runtime is not None:
+            stage_air_runtime(work, air_runtime.resolve(strict=True))
         if video or inherited_video:
             stage_video_runtime(work, video, video_files)
-        elif air_dis is not None:
+        elif air_dis is not None or air_runtime is not None:
             run("codesign", "--force", "--sign", "-", "--timestamp=none", work / PLUGIN)
             run("codesign", "--verify", "--strict", work / PLUGIN)
         # install.sh chooses the OS variant. Refresh only replaced variants.
@@ -591,6 +624,7 @@ def main():
     parser.add_argument("--plugin", type=Path, help="NVMTLDriver executable (default: current-commit release output)")
     parser.add_argument("--translator", type=Path, help="libnvmtl_translate.dylib (default: out/translator Intel release)")
     parser.add_argument("--air-dis", type=Path, help="matched signed nvmtl-air-dis fallback; required by the 2.9 loader unless already in the base")
+    parser.add_argument("--air-runtime", type=Path, help="isolated LLVM build from build/build_air_runtime.sh")
     parser.add_argument("--nvrm", type=Path, help="optional complete rebuilt NVRM.kext with matching NVIDIA core and firmware")
     parser.add_argument("--framebuffer-plist", type=Path, help="NVRMFB Info.plist (default: this checkout's PR #131 plist)")
     parser.add_argument("--framebuffer", type=Path, help="optional complete rebuilt NVRMFB.kext; uses its plist unless overridden")
