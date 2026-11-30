@@ -1584,6 +1584,13 @@ IOReturn NVDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *txn)
         }
     }
     if (intelFrame.active() && intelFrame.finish(NMINTELFB_CPU_READY) != kIOReturnSuccess) return kIOReturnSuccess;
+    if (q.flags & NVRM_VRAM_SCANOUT_REPORT_FRAME) {
+        const OSSymbol *ready = OSSymbol::withCStringNoCopy(NVRM_VRAM_FN_FRAME_READY);
+        if (ready) {
+            fb->callPlatformFunction(ready, false, &q, nullptr, nullptr, nullptr);
+            ready->release();
+        }
+    }
     if (from10) OSAddAtomic64(1, &gCntIopL10r);
     OSAddAtomic64(1, fromRes ? &gCntIopSrcRes : &gCntIopSrcSurf);
     const SInt64 n = OSAddAtomic64(1, &gCntIopOk);
