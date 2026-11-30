@@ -22,7 +22,7 @@ retire = method(source, 'static void nvmtl_cmd_retire(')
 assert 'nvmtl_sets_put_locked(c->sets, c->nsets)' in retire and 'nvmtl_dcache_release_locked(c)' in retire
 assert 'pvkFreeDescriptorSets' not in retire
 # The allocator takes listed sets of its own layout first, and drains the other layout's list before a new pool.
-snap = method(source, 'static VkDescriptorSet nvmtl_snapshot_set_md(nvk_cmdbuf *c, uint32_t which, uint32_t stex_hi, const uint64_t *mask, const uint64_t *tb,\n                                             VkDescriptorSet from, const uint64_t *copym, const VkDescriptorBufferInfo *uniform)\n{')
+snap = method(source, 'static VkDescriptorSet nvmtl_snapshot_set_md(nvk_cmdbuf *c, uint32_t which, uint32_t stex_hi, const uint64_t *mask, const uint64_t *tb,\n                                             VkDescriptorSet from, const uint64_t *copym, const VkDescriptorBufferInfo *uniform, uint32_t storage16_bias)\n{')
 assert 'n = nvmtl_sets_take_locked(gl, n, got, gotpool);' in snap
 assert 'if (r != VK_SUCCESS && nvmtl_sets_drain_locked(!gl)) continue;' in snap
 assert snap.index('nvmtl_sets_take_locked') < snap.index('pvkAllocateDescriptorSets')

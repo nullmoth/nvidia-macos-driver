@@ -6436,7 +6436,15 @@ int nvmtl_vk_tg_reject(const uint32_t l[3], const uint32_t *t, const char *kerne
     }
     return 0;
 }
-static pthread_mutex_t g_var_lock = PTHREAD_MUTEX_INITIALIZER;
+// Variant creation and retirement for one pipeline share a lock. Spread
+// different pipelines across locks so their first dispatches can compile
+// concurrently, even when another recording is building a long variant.
+static os_unfair_lock *nvmtl_variant_lock(const nvk_pipeline *pipeline)
+{
+    static os_unfair_lock locks[8];
+    const uintptr_t address = (uintptr_t)pipeline;
+    return &locks[((address >> 5) ^ (address >> 13)) & 7];
+}
 static pthread_mutex_t g_ag_lock = PTHREAD_MUTEX_INITIALIZER;
 static nvk_pipeline *nvmtl_align_guard_pick(nvk_cmdbuf *c, nvk_pipeline *p)
 {
@@ -6469,7 +6477,8 @@ static VkPipeline nvmtl_compute_variant(nvk_pipeline *p, const uint32_t l[3])
     if (nvmtl_vk_tg_reject(l, NULL, "(variant)", p->lin)) return VK_NULL_HANDLE;
     if (!p->mod) return (VkPipeline)p->pipe;
     VkPipeline found = VK_NULL_HANDLE;
-    pthread_mutex_lock(&g_var_lock);
+    os_unfair_lock *variant_lock = nvmtl_variant_lock(p);
+    os_unfair_lock_lock(variant_lock);
     for (uint32_t i = 0; i < p->nvar; i++) if (!memcmp(p->var[i].l, l, sizeof p->var[i].l)) { found = (VkPipeline)p->var[i].pipe; break; }
     if (!found) {
         const uint32_t *wl = g_lim.maxComputeWorkGroupSize;
@@ -6492,10 +6501,14 @@ static VkPipeline nvmtl_compute_variant(nvk_pipeline *p, const uint32_t l[3])
                     if (cap > NVMTL_NVAR) nvlog("vk: cvar1 one kernel now has %u threadgroup-size variants (table grown to %u)", p->nvar, cap); }
             }
             if (p->nvar < p->capvar) { memcpy(p->var[p->nvar].l, l, sizeof p->var[p->nvar].l); p->var[p->nvar].pipe = found; p->nvar++; }
-            else { static int said; if (!said++) nvlog("vk: one kernel was dispatched with more than %u threadgroup sizes — variants now leak", p->capvar); }
+            else {
+                static _Atomic unsigned said;
+                if (!atomic_fetch_add_explicit(&said, 1, memory_order_relaxed))
+                    nvlog("vk: one kernel was dispatched with more than %u threadgroup sizes — variants now leak", p->capvar);
+            }
         }
     }
-    pthread_mutex_unlock(&g_var_lock);
+    os_unfair_lock_unlock(variant_lock);
     return found;
 }
 
@@ -12579,10 +12592,11 @@ void nvmtl_vk_pipeline_destroy(nvk_pipeline *p)
     nvk_pipeline *uniform = p->gl_uniform_alt; p->gl_uniform_alt = NULL;
     if (uniform) { nvmtl_vk_pipeline_destroy(uniform); free(uniform); }
     VkPipeline seen[64]; uint32_t nseen = 0;
-    pthread_mutex_lock(&g_var_lock);
+    os_unfair_lock *variant_lock = nvmtl_variant_lock(p);
+    os_unfair_lock_lock(variant_lock);
     for (uint32_t i = 0; i < p->nvar; i++) nvmtl_destroy_pipe_once(seen, &nseen, 64, (VkPipeline)p->var[i].pipe);
     free(p->var); p->var = NULL; p->nvar = p->capvar = 0;
-    pthread_mutex_unlock(&g_var_lock);
+    os_unfair_lock_unlock(variant_lock);
     nvmtl_destroy_pipe_once(seen, &nseen, 64, (VkPipeline)p->pipe);
     pthread_mutex_lock(&g_ag_lock);
     nvk_pipeline *safe = (nvk_pipeline *)p->ag_safe; p->ag_safe = NULL;
