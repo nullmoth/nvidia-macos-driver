@@ -382,6 +382,7 @@ static bool nvmtl_skip_codec_in_ui(const char *me)
             "loginwindow", "CursorUIViewService", "CoreServicesUIAgent",
             "ViewBridgeAuxiliary", "systemuiserver", "TextInputMenuAgent",
             "AccessibilityVisualsAgent", "UniversalAccessAuthWarn", "screencaptureui",
+            "screencapture",
             "appkit.xpc.openAndSavePanelService", "OSDUIHelper", "talagent",
             "universalaccessd", "UserEventAgent", "sharingd", "studentd",
             "SecurityPrivacyExtension", "PowerPreferences", NULL

@@ -372,8 +372,9 @@ void *NV_API_CALL os_map_kernel_space(NvU64 start, NvU64 size, NvU32 mode)
         }
         nv_pm_foreign(start, size, mode, __builtin_return_address(0));
     }
-    IOMemoryDescriptor *md = IOMemoryDescriptor::withPhysicalAddress((IOPhysicalAddress)start, (IOByteCount)size, kIODirectionInOut);
-    if (!md) { kprintf("NVRM-xnu:   withPhysicalAddress FAILED\n"); }
+    IOMemoryDescriptor *md = IOMemoryDescriptor::withAddressRange((mach_vm_address_t)start, (mach_vm_size_t)size,
+        kIODirectionInOut | kIOMemoryMapperNone | nv_xnu_desc_cache(mode), TASK_NULL);
+    if (!md) { kprintf("NVRM-xnu:   withAddressRange FAILED\n"); }
     IOMemoryMap *map = md ? md->map(cache) : NULL;
     if (md && !map) { kprintf("NVRM-xnu:   md->map(cache=0x%x) FAILED\n", (unsigned)cache); md->release(); md = NULL; }
     void *va = map ? (void *)map->getVirtualAddress() : NULL;

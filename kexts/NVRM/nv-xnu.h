@@ -8,6 +8,7 @@
 
 #include <IOKit/IOLib.h>
 #include <IOKit/IOLocks.h>
+#include <IOKit/IOMapTypes.h>
 // IOPCIDevice (with its setBusMasterEnable) is marked deprecated in favour of PCIDriverKit, which runs in user space and
 // cannot replace a kernel extension's PCI access; that deprecation is ignored from here on in this kext's sources.
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
@@ -54,3 +55,12 @@ struct NvXnuPmUse {
     explicit NvXnuPmUse(bool use = true) : counted(use ? nv_xnu_pm_enter() : 0) {}
     ~NvXnuPmUse() { nv_xnu_pm_exit(counted); }
 };
+// XNU sets physical descriptor cache mode at creation (kIOMemoryBufferCacheShift = 28) and leaves
+// unmanaged BAR descriptors uncached when kIOMapWriteCombineCache is supplied only at map time.
+static inline IOOptionBits nv_xnu_desc_cache(NvU32 caching)
+{
+    const IOOptionBits kCacheShift = 28;
+    if (caching == NV_MEMORY_WRITECOMBINED) return (IOOptionBits)kIOWriteCombineCache << kCacheShift;
+    if (caching == NV_MEMORY_UNCACHED) return (IOOptionBits)kIOInhibitCache << kCacheShift;
+    return 0;
+}
