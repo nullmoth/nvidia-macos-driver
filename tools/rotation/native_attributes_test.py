@@ -80,6 +80,10 @@ int main(){
  first.fRasterW=2560;first.fRasterH=1440;first.publishRotatedSizes();assert(first.fRotationPublishedSizes->getCount()==2);
  turn(first,0);assert(!first.fRotationPublishedSizes&&!attrs(d1)->getObject("scale-resolutions"));
  assert(attrs(d1)->getObject("other-setting"));
+ turn(first,kIOScaleRotate180);
+ assert(first.fRotationPublishedSizes && attrs(d1)->getObject("scale-resolutions")==first.fRotationPublishedSizes);
+ turn(first,0);
+ assert(!first.fRotationPublishedSizes && !attrs(d1)->getObject("scale-resolutions"));
  // A pre-existing user override survives both entering rotation and restoring Standard.
  auto *user=OSArray::withCapacity(1);auto *token=new OSNumber(7);user->setObject(token);token->release();
  attrs(d2)->setObject("scale-resolutions",user);

@@ -3669,7 +3669,7 @@ void NVRMNVDAFramebuffer::publishRotatedSizes(bool force)
         if (force) FBLOG("fb%u: the display nub has no attributes from WindowServer yet", fIndex);
         return;
     }
-    const bool want = (fTransform & kIOScaleSwapAxes) && fBootW && fBootH;
+    const bool want = (fTransform & kIOScaleRotateFlags) && fBootW && fBootH;
     OSObject *existing = attrs->getObject("scale-resolutions");
     // Display overrides belong to the user/WindowServer. Only replace or remove
     // an array this instance published; never erase a pre-existing scale list.
@@ -4304,7 +4304,7 @@ IOReturn NVRMNVDAFramebuffer::getInformationForDisplayMode(IODisplayModeID mode,
 IOReturn NVRMNVDAFramebuffer::getTimingInfoForDisplayMode(IODisplayModeID mode, IOTimingInformation *info)
 {
     if (!info) return kIOReturnUnsupportedMode;
-    const bool swapped = fRotationEnabled && (fTransform & kIOScaleSwapAxes) != 0;
+    const bool rotated = fRotationEnabled && (fTransform & kIOScaleRotateFlags) != 0;
     if (mode != kModeId) {
         const bool grouped = inSurroundMode(mode);
         int i = grouped ? -1 : dtIndex(mode);
@@ -4318,7 +4318,7 @@ IOReturn NVRMNVDAFramebuffer::getTimingInfoForDisplayMode(IODisplayModeID mode, 
             const unsigned hz = total ? (unsigned)((d.pixelClock + total / 2) / total) : 0;
             d.verticalBlankingExtension = nvrmVrrBlankExtension((unsigned)vTotal, hz, fVrrMinHz, fVrrMaxHz);
         }
-        if (!grouped && swapped && !(d.detailedTimingModeID & 0x80000000u) && !d.horizontalScaled && !d.verticalScaled) {
+        if (!grouped && rotated && !(d.detailedTimingModeID & 0x80000000u) && !d.horizontalScaled && !d.verticalScaled) {
             d.horizontalScaled = d.horizontalActive; d.verticalScaled = d.verticalActive;
         }
         info->flags = kIODetailedTimingValid | ((d.horizontalScaled && d.verticalScaled) ? kIOScalingInfoValid : 0);
@@ -4340,7 +4340,7 @@ IOReturn NVRMNVDAFramebuffer::getTimingInfoForDisplayMode(IODisplayModeID mode, 
             d.horizontalSyncConfig = t.flags.hSyncPos ? 1 : 0; d.verticalSyncConfig = t.flags.vSyncPos ? 1 : 0;
             d.detailedTimingModeID = (UInt32)kModeId;
             info->flags = kIODetailedTimingValid;
-            if (swapped) { d.horizontalScaled = d.horizontalActive; d.verticalScaled = d.verticalActive; info->flags |= kIOScalingInfoValid; }
+            if (rotated) { d.horizontalScaled = d.horizontalActive; d.verticalScaled = d.verticalActive; info->flags |= kIOScalingInfoValid; }
             nvu_copy(&info->detailedInfo.v2, &d, sizeof d);
             FBLOG("getTimingInfoForDisplayMode(%d) -> detailed %ux%u pclk %u Hz total %ux%u (%u mHz)", (int)mode,
                   t.hVisible, t.vVisible, t.pixelClockHz, t.hTotal, t.vTotal, t.refreshRate);
@@ -5336,12 +5336,14 @@ void NVRMNVDAFramebuffer::publishDdcBus()
     fDdcOn = false;
     if (fInternal || !PE_parse_boot_argn("nvrmfbddc", &on, sizeof on) || on != 1) return;
     OSArray *buses = OSArray::withCapacity(1);
-    OSDictionary *bus = OSDictionary::withCapacity(3);
+    OSDictionary *bus = OSDictionary::withCapacity(4);
+    // IOGraphics starts the interface only when this framebuffer publishes a bus ID.
+    OSNumber *id = OSNumber::withNumber((UInt64)0, 32);
     OSNumber *type = OSNumber::withNumber((UInt64)kIOI2CBusTypeI2C, 32);
     OSNumber *tx = OSNumber::withNumber((UInt64)((1u << kIOI2CNoTransactionType) | (1u << kIOI2CSimpleTransactionType) |
                                                  (1u << kIOI2CDDCciReplyTransactionType)), 32);
     OSNumber *flags = OSNumber::withNumber((UInt64)0, 32);
-    if (buses && bus && type && tx && flags) {
+    if (buses && bus && id && type && tx && flags && bus->setObject(kIOI2CInterfaceIDKey, id)) {
         bus->setObject(kIOI2CBusTypeKey, type); bus->setObject(kIOI2CTransactionTypesKey, tx);
         bus->setObject(kIOI2CSupportedCommFlagsKey, flags);
         buses->setObject(bus);
@@ -5349,7 +5351,7 @@ void NVRMNVDAFramebuffer::publishDdcBus()
         fDdcOn = true;
         FBLOG("fb%u: DDC/CI bus published (nvrmfbddc=1)", fIndex);
     }
-    OSSafeReleaseNULL(flags); OSSafeReleaseNULL(tx); OSSafeReleaseNULL(type); OSSafeReleaseNULL(bus); OSSafeReleaseNULL(buses);
+    OSSafeReleaseNULL(flags); OSSafeReleaseNULL(tx); OSSafeReleaseNULL(type); OSSafeReleaseNULL(id); OSSafeReleaseNULL(bus); OSSafeReleaseNULL(buses);
 }
 // IOFramebufferI2CInterface::startIO refuses a request while !isPowered() (pendingPowerState == 0). This class replaces
 // setPowerState, which is what sets it in the family, so it stayed 0 and every request was answered "offline" before it

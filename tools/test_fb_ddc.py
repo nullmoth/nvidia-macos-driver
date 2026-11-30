@@ -11,6 +11,10 @@ rm = (root / 'kexts/NVRM/nvrm_ddc.cpp').read_text()
 hook = (root / 'kexts/NVRM/NVRM.cpp').read_text()
 assert filecmp.cmp(root / 'kexts/NVRMFB/nvrm_ddc_abi.h', root / 'kexts/NVRM/nvrm_ddc_abi.h', shallow=False), 'the two copies of the DDC ABI header differ'
 assert 'IOReturn NVRMNVDAFramebuffer::doI2CRequest(' in fb and 'kIOFBI2CInterfaceInfoKey' in fb, 'the framebuffer no longer publishes an I2C bus'
+bus_start = fb.index('void NVRMNVDAFramebuffer::publishDdcBus()')
+bus = fb[bus_start:fb.index('\n}\n', bus_start)]
+assert 'OSNumber *id = OSNumber::withNumber((UInt64)0, 32)' in bus
+assert bus.index('bus->setObject(kIOI2CInterfaceIDKey, id)') < bus.index('setProperty(kIOFBI2CInterfaceInfoKey')
 assert 'PE_parse_boot_argn("nvrmfbddc"' in fb and 'PE_parse_boot_argn("nvrmfbddc"' in rm, 'DDC must be opt-in on both kexts'
 assert fb.index('publishDdcBus();') < fb.index('if (!super::start(provider))'), 'the bus must be published before super::start'
 assert 'isEqualTo(NVRM_DDC_FN)' in hook and 'nvrm_ddc_transfer' in hook, 'NVRM does not answer NVRMDdcTransfer'

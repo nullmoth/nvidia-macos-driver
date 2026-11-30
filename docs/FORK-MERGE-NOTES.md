@@ -1,5 +1,18 @@
 # Retained fork changes for upstream merges
 
+## Display and translator build backports
+
+The 180-degree rotation path publishes scaling metadata while preserving the
+native raster dimensions, existing display overrides and the Surround
+exclusion. [Upstream rotation fix](https://github.com/nullmoth/nvidia-macos-driver/pull/681)
+
+The opt-in DDC/CI path publishes bus ID 0 per external framebuffer so IOGraphics
+can instantiate the interface. The native brightness slider and its retry
+worker are separate changes. [Upstream DDC/CI fix](https://github.com/nullmoth/nvidia-macos-driver/commit/190dcc18)
+
+Strictly verify the copied translator release build before accepting it as an
+input to packaging. [Upstream signature check](https://github.com/nullmoth/nvidia-macos-driver/pull/671)
+
 ## Upstream 3.1 selective integration
 
 Adapt the [boot guard fix](https://github.com/nullmoth/nvidia-macos-driver/commit/3b7f6c7e)
