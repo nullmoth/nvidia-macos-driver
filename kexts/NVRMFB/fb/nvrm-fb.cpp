@@ -837,7 +837,11 @@ public:
     bool hasDDCConnect(IOIndex) override { return !fDpyLost && !fHidden && fEdidSize >= 128; }
     IOReturn doI2CRequest(UInt32 bus, struct IOI2CBusTiming *timing, struct IOI2CRequest *request) override;
     bool fDdcOn = false;
+    bool fDdcInFlight = false;
+    UInt64 fDdcGeneration = 1;
+    void invalidateDdc() { __atomic_add_fetch(&fDdcGeneration, 1, __ATOMIC_RELEASE); }
     void publishDdcBus();
+    IOReturn ddcRequest(UInt32 bus, struct IOI2CRequest &request);
     IOReturn ddcTransfer(unsigned op, unsigned addr7, unsigned char *data, unsigned len);
     IOReturn ddcPowerGated(void *on, void *, void *, void *);
     void ddcSetPowered(bool on);
@@ -1950,11 +1954,13 @@ void NVRMNVDAFramebuffer::hotplugFire(thread_call_param_t, thread_call_param_t)
                     if (!fb->fDpyLost) {
                         FBLOG("hot-plug: display 0x%x went away (fb %u)", handles[i], fb->fIndex);
                         fb->fDpyLost = true;
+                        fb->invalidateDdc();
                         fb->fEdidSize = 0;
                         fb->clearDisplayAudioProperties();
                         if (nnotify < sizeof notify / sizeof notify[0]) { fb->retain(); notify[nnotify++] = fb; }
                     }
                 } else if (fb->fDpyLost || swapped) {
+                    fb->invalidateDdc();
                     if (fb->fDpyLost && kdpy >= 0) {
                         const struct nvrm_dpy_rec *r = &gDpy[kdpy];
                         fb->takeEdid(r->edid, r->edidSize);
@@ -1998,6 +2004,7 @@ void NVRMNVDAFramebuffer::hotplugFire(thread_call_param_t, thread_call_param_t)
             FBLOG("hot-plug: known display 0x%x omitted from NVKMS list and confirmed disconnected (fb %u)",
                   gDpy[k].handle, fb->fIndex);
             fb->fDpyLost = true;
+            fb->invalidateDdc();
             fb->fEdidSize = 0;
             fb->clearDisplayAudioProperties();
             if (nnotify < sizeof notify / sizeof notify[0]) { fb->retain(); notify[nnotify++] = fb; }
@@ -4748,6 +4755,7 @@ IOReturn NVRMNVDAFramebuffer::callPlatformFunction(const OSSymbol *functionName,
     bool isAlloc = functionName && functionName->isEqualTo(NVRM_VRAM_FN_ALLOC);
     bool isFree  = functionName && functionName->isEqualTo(NVRM_VRAM_FN_FREE);
     if (functionName && functionName->isEqualTo("NVRMGpuPower")) {   // from NVRM: 0 standby, 1 resumed, 2 lost
+        invalidateDdc();
         const uintptr_t st = (uintptr_t)param1;
         if (st == 0) {
             if (fModeSet && fSurf) fHeadSlept = true;   // nvKmsSuspend shuts every head down
@@ -5402,7 +5410,9 @@ void NVRMNVDAFramebuffer::publishDdcBus()
 // and pendingPowerChange is left alone so no power work starts.
 IOReturn NVRMNVDAFramebuffer::ddcPowerGated(void *on, void *, void *, void *)
 {
-    pendingPowerState = on ? 1 : 0;
+    const UInt32 state = on ? 1 : 0;
+    if (pendingPowerState != state) invalidateDdc();
+    pendingPowerState = state;
     return kIOReturnSuccess;
 }
 void NVRMNVDAFramebuffer::ddcSetPowered(bool on)
@@ -5435,45 +5445,66 @@ IOReturn NVRMNVDAFramebuffer::ddcTransfer(unsigned op, unsigned addr7, unsigned 
     fn->release();
     return r;
 }
+IOReturn NVRMNVDAFramebuffer::ddcRequest(UInt32 bus, struct IOI2CRequest &rq)
+{
+    if (!fDdcOn || fInternal || bus != 0) return kIOReturnUnsupported;
+    if (rq.commFlags & kIOI2CUseSubAddressCommFlag) return kIOReturnUnsupportedMode;
+
+    const bool send = rq.sendTransactionType != kIOI2CNoTransactionType && rq.sendBytes;
+    const bool reply = rq.replyTransactionType != kIOI2CNoTransactionType && rq.replyBytes;
+    const bool sendTypeOk = rq.sendTransactionType == kIOI2CSimpleTransactionType;
+    const bool replyTypeOk = rq.replyTransactionType == kIOI2CSimpleTransactionType ||
+                             rq.replyTransactionType == kIOI2CDDCciReplyTransactionType;
+    if ((!send && !reply) || (send && !sendTypeOk) || (reply && !replyTypeOk)) return kIOReturnUnsupportedMode;
+    if ((send && (rq.sendBytes > kNvrmDdcMax || !rq.sendBuffer)) || (reply && !rq.replyBuffer)) return kIOReturnBadArgument;
+
+    const unsigned sendAddress = send ? nvrmDdcAddr7(rq.sendAddress, false) : 0;
+    const unsigned replyAddress = reply ? nvrmDdcAddr7(rq.replyAddress ? rq.replyAddress : (rq.sendAddress | 1), true) : 0;
+    if ((send && (!sendAddress || !nvrmDdcWriteLenAllowed(sendAddress, rq.sendBytes))) ||
+        (reply && !replyAddress)) return kIOReturnBadArgument;
+
+    UInt64 generation = 0;
+    auto transfer = [this, &generation](unsigned op, unsigned address, uintptr_t buffer, unsigned len) -> IOReturn {
+        // Keep the sink stable only while accessing RM. The monitor's reply wait must leave the flip gate free.
+        NVRMDisplayGate display;
+        if (!display.valid() || OSAddAtomic(0, &fStopping) || !rmGpuReady()) return kIOReturnNotReady;
+        const UInt64 current = __atomic_load_n(&fDdcGeneration, __ATOMIC_ACQUIRE);
+        if (generation && generation != current) return kIOReturnNoDevice;
+        if (fDpyLost || !fKms) return kIOReturnUnsupported;
+        generation = current;
+        const IOReturn result = ddcTransfer(op, address, (unsigned char *)buffer, len);
+        return result == kIOReturnSuccess || result == kIOReturnBadArgument ? result : kIOReturnNoDevice;
+    };
+
+    if (send) {
+        const IOReturn result = transfer(kNvrmDdcWrite, sendAddress, (uintptr_t)rq.sendBuffer, rq.sendBytes);
+        if (result != kIOReturnSuccess || !reply) return result;
+        uint64_t ns = 0;
+        absolutetime_to_nanoseconds(rq.minReplyDelay, &ns);
+        IOSleep(nvrmDdcReplyDelayMs(ns));
+    }
+
+    const unsigned want = rq.replyBytes > kNvrmDdcMax ? kNvrmDdcMax : rq.replyBytes;
+    const IOReturn result = transfer(kNvrmDdcRead, replyAddress, (uintptr_t)rq.replyBuffer, want);
+    if (result == kIOReturnSuccess) {
+        rq.replyBytes = rq.replyTransactionType == kIOI2CDDCciReplyTransactionType
+            ? nvrmDdcReplyLength((const unsigned char *)(uintptr_t)rq.replyBuffer, want) : want;
+    }
+    return result;
+}
 IOReturn NVRMNVDAFramebuffer::doI2CRequest(UInt32 bus, struct IOI2CBusTiming *, struct IOI2CRequest *rq)
 {
     if (!rq) return kIOReturnBadArgument;
-    IOReturn res = kIOReturnSuccess;
-    {
-        NVRMDisplayGate display;
-        if (!display.valid() || OSAddAtomic(0, &fStopping) || !rmGpuReady()) res = kIOReturnNotReady;
-        else if (!fDdcOn || fInternal || bus != 0 || fDpyLost || !fKms) res = kIOReturnUnsupported;
-        else if (rq->commFlags & kIOI2CUseSubAddressCommFlag) res = kIOReturnUnsupportedMode;
-        else {
-            const bool send = rq->sendTransactionType != kIOI2CNoTransactionType && rq->sendBytes;
-            const bool reply = rq->replyTransactionType != kIOI2CNoTransactionType && rq->replyBytes;
-            const bool simpleSend = rq->sendTransactionType == kIOI2CSimpleTransactionType;
-            const bool okReply = rq->replyTransactionType == kIOI2CSimpleTransactionType || rq->replyTransactionType == kIOI2CDDCciReplyTransactionType;
-            if ((send && !simpleSend) || (reply && !okReply) || (!send && !reply)) res = kIOReturnUnsupportedMode;
-            else if ((send && (rq->sendBytes > kNvrmDdcMax || !rq->sendBuffer)) || (reply && !rq->replyBuffer)) res = kIOReturnBadArgument;
-            else {
-                if (send) {
-                    const unsigned a = nvrmDdcAddr7(rq->sendAddress, false);
-                    res = (a && nvrmDdcWriteLenAllowed(a, rq->sendBytes)) ? ddcTransfer(kNvrmDdcWrite, a, (unsigned char *)(uintptr_t)rq->sendBuffer, rq->sendBytes) : kIOReturnBadArgument;
-                    if (res != kIOReturnSuccess && res != kIOReturnBadArgument) res = kIOReturnNoDevice;
-                }
-                if (res == kIOReturnSuccess && reply) {
-                    const unsigned a = nvrmDdcAddr7(rq->replyAddress ? rq->replyAddress : rq->sendAddress | 1, true);
-                    uint64_t ns = 0; absolutetime_to_nanoseconds(rq->minReplyDelay, &ns);
-                    if (send) IOSleep(nvrmDdcReplyDelayMs(ns));
-                    unsigned want = rq->replyBytes > kNvrmDdcMax ? kNvrmDdcMax : rq->replyBytes;
-                    res = a ? ddcTransfer(kNvrmDdcRead, a, (unsigned char *)(uintptr_t)rq->replyBuffer, want) : kIOReturnBadArgument;
-                    if (res == kIOReturnSuccess)
-                        rq->replyBytes = rq->replyTransactionType == kIOI2CDDCciReplyTransactionType
-                            ? nvrmDdcReplyLength((const unsigned char *)(uintptr_t)rq->replyBuffer, want) : want;
-                    else if (res != kIOReturnBadArgument) res = kIOReturnNoDevice;
-                }
-            }
-        }
+    IOReturn result = kIOReturnBusy;
+    // Serialize a write and its reply per framebuffer, including the interval with the display gate released.
+    if (!__atomic_exchange_n(&fDdcInFlight, true, __ATOMIC_ACQUIRE)) {
+        result = ddcRequest(bus, *rq);
+        __atomic_store_n(&fDdcInFlight, false, __ATOMIC_RELEASE);
     }
-    rq->result = res;
+    // IOGraphics completes a request itself when doI2CRequest returns an error.
+    rq->result = result;
     if (rq->completion) (*rq->completion)(rq);
-    return res == kIOReturnSuccess ? kIOReturnSuccess : res;
+    return kIOReturnSuccess;
 }
 IOReturn NVRMNVDAFramebuffer::getDDCBlock(IOIndex, UInt32 blockNumber, IOSelect blockType, IOOptionBits, UInt8 *data, IOByteCount *length)
 {

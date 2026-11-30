@@ -30,6 +30,7 @@ missing = hotplug[hotplug.index('for (int k = 0; k < gNDpy; k++'):]
 missing = missing[:missing.index('const unsigned displayCount')]
 assert 'if (!kms->getDynamicDisplayInfo(gDev, dd) || dd->connected) continue;' in missing
 assert 'fb->fDpyLost = true;' in missing and 'fb->fEdidSize = 0;' in missing and 'fb->clearDisplayAudioProperties();' in missing
+assert hotplug.count('fb->invalidateDdc();') == 3, 'disconnect, missing display and replacement must invalidate DDC replies'
 unlocked = hotplug.index('IORecursiveLockUnlock(sl);', hotplug.index('const unsigned displayCount'))
 assert unlocked < hotplug.index('notify[f]->notifyConnectionChanged(500);')
 assert unlocked < hotplug.index('fb->reflip()')
