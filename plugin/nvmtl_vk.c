@@ -3058,7 +3058,8 @@ typedef struct { nvmtl_slot s[2][NVMTL_NBIND];
                  uint64_t hzdirty[2][(NVMTL_NBIND + 63) / 64];
                  uint64_t hzbound[2][(NVMTL_NBIND + 63) / 64];   /* slots holding a tracked resource */
                  uint32_t hzseen[2][NVMTL_NBIND];   /* region<<1|write the slot was last collected in */
-                 uint32_t hzany; } nvmtl_bindtable;   /* some dirty bit is set */
+                 uint32_t hzany;   /* some dirty bit is set */
+                 nvmtl_host_copy_bindings host_copies; } nvmtl_bindtable;
 // The model asks for the reads a barrier's destination must cover and for an image's access layout; this layer keeps
 // the whole read mask and the optimized layouts.
 static inline VkAccessFlags nvmtl_dst_reads(void) { return VK_ACCESS_MEMORY_READ_BIT; }
@@ -4654,6 +4655,32 @@ static VkDescriptorSet nvmtl_snapshot_set_c(nvk_cmdbuf *c, uint32_t which, const
     memcpy(t->lastw[which], m, sizeof m);
     nvmtl_enc78_count(E78C_SETNEW, 1);
     return s;
+}
+
+void nvmtl_vk_get_host_copy_bindings(const nvk_cmdbuf *c, unsigned encoders, nvmtl_host_copy_bindings *out)
+{
+    if (!encoders || encoders != c->compute_encoders || c->host_copy_untracked || c->direct_sass) return;
+    const nvmtl_bindtable *table = c->table;
+    if (table && table->host_copies.count) *out = table->host_copies;
+}
+
+__attribute__((cold, noinline))
+void nvmtl_vk_note_host_copy_binding(nvk_cmdbuf *c, const void *handle, uint32_t index)
+{
+    nvmtl_bindtable *table = c->table;
+    if (c->host_copy_untracked || !table) return;
+    nvmtl_host_copy_bindings *access = &table->host_copies;
+    unsigned i = 0;
+    while (i < access->count && access->buffers[i] != handle) i++;
+    if (i == access->count) {
+        if (i == NVMTL_HOST_COPY_TRACK_LIMIT) {
+            c->host_copy_untracked = 1;
+            return;
+        }
+        access->buffers[access->count++] = handle;
+    }
+    // A later rebind cannot remove an earlier possible write.
+    access->slots[i] |= 1u << index;
 }
 
 int nvmtl_vk_bind_buffer(nvk_cmdbuf *c, uint32_t set, uint32_t index, nvk_buffer *b, size_t offset)
@@ -6334,6 +6361,66 @@ static int nvmtl_heap_binding_refused(const void *p, size_t n, const char *what)
           "(NVMTL_NO_HEAP_STORAGE / NVMTL_NO_ARGBUF_SAMPLERS) - it would read a garbage descriptor", what, hi, g_heap_nbind);
     return 1;
 }
+// Inspect the module before address lowering gives its ordinary descriptors
+// physical pointers. A module that already addresses memory indirectly or
+// writes storage images cannot use descriptor bindings to account for writes.
+__attribute__((noinline))
+static uint32_t nvmtl_spirv_compute_readonly(const void *code, size_t size)
+{
+    const uint32_t *w = code;
+    const size_t words = size / sizeof *w;
+    if (!w || size % sizeof *w || words < 5 || w[0] != 0x07230203u || !w[3] || w[3] > (1u << 20)) return 0;
+
+    // The low bits hold a binding number plus one. Only explicit NonWritable
+    // decorations on storage buffer variables in set 0 prove read-only use.
+    enum { SLOT = 63, READONLY = 64, SET0 = 128 };
+    uint8_t *annotations = calloc(w[3], 1);
+    if (!annotations) return 0;
+    uint32_t readonly = 0, seen = 0, result = 0;
+    bool logical = false;
+    for (size_t i = 5; i < words; ) {
+        const uint32_t count = w[i] >> 16, op = w[i] & 0xffffu;
+        if (!count || count > words - i) break;
+        if (op == 14) { // OpMemoryModel
+            if (count != 3 || w[i + 1] != 0) break;
+            logical = true;
+        } else if (op == 25) { // OpTypeImage, with Sampled=1 for sampled-only views
+            if (count < 9 || w[i + 7] != 1) break;
+        } else if (op == 71) { // OpDecorate
+            if (count < 3 || w[i + 1] >= w[3]) break;
+            uint8_t *a = &annotations[w[i + 1]];
+            if (w[i + 2] == 24 && count == 3) *a |= READONLY;
+            else if (w[i + 2] == 33 && count == 4 && w[i + 3] < NVMTL_NBUF)
+                *a = (*a & ~SLOT) | (uint8_t)(w[i + 3] + 1);
+            else if (w[i + 2] == 34) {
+                if (count != 4 || w[i + 3] != 0) break;
+                *a |= SET0;
+            }
+        } else if (op == 74 || op == 75 || op == 332) { // group or ID decorations
+            break;
+        } else if (op == 59) { // OpVariable
+            if (count < 4 || w[i + 2] >= w[3]) break;
+            const uint8_t a = annotations[w[i + 2]];
+            const unsigned slot = a & SLOT;
+            const bool storage = w[i + 3] == 12; // StorageBuffer
+            if (storage && !slot) break;
+            if (slot) {
+                if (!(a & SET0)) break;
+                const uint32_t bit = 1u << (slot - 1);
+                if (storage && (a & READONLY) && !(seen & bit)) readonly |= bit;
+                else readonly &= ~bit;
+                seen |= bit;
+            }
+        } else if (op == 54) { // OpFunction: all global declarations have been seen
+            if (logical) result = readonly;
+            break;
+        }
+        i += count;
+    }
+    free(annotations);
+    return result;
+}
+
 // Every compute pipeline is created here: a kernel's own module (fresh translation or shader-cache hit), a sampler or
 // threadgroup-memory variant re-translated at dispatch, a mesh stage's kernel, and the align guard's SAFE rebuild, which
 // starts again from the module kept below. The threadgroup-size variants are built later from the shader module made
@@ -6382,6 +6469,7 @@ static int nvmtl_vk_compute_pipeline_create_g_lifetime_body(const void *cs, size
     if (!g_heapSet && nvmtl_spirv_uses_set(cs, n / 4, 2)) {
         nvlog("vk: compute pipeline REFUSED - the kernel indexes the bindless heap (set 2) and this device has none"); return -1; }
     memset(out, 0, sizeof *out);
+    out->compute_readonly_slots = nvmtl_spirv_compute_readonly(ag_src, ag_srcn);
     out->storage16_bias = storage16_bias;
     if (!(flags & 1) && ag[0]) {
         if (!(out->ag_src = malloc(ag_srcn))) { nvlog("align guard: out of memory keeping a module's source - pipeline REFUSED"); return -1; }
@@ -6612,6 +6700,7 @@ int nvmtl_vk_cmd_dispatch_sass(nvk_cmdbuf *c,
     }
 
     // The native hook bypasses Vulkan binding calls. Even a failed hook may have changed backend state.
+    c->host_copy_untracked = 1;
     nvmtl_compute_bindings_invalidate(c);
     int rc = hook(c->cb, sass, sass_len, regs, smem, barriers, params, nparams, tg, grid);
     if (rc) { nvlog("sass dispatch: NVK refused it, rc=%d", rc); return -8; }
@@ -7453,6 +7542,7 @@ static void nvmtl_igw_report(const nvk_cmdbuf *c, FILE *f)
 }
 void nvmtl_vk_cmd_dispatch_indirect_tg(nvk_cmdbuf *c, nvk_pipeline *p, nvk_buffer *b, size_t off, const uint32_t tgIn[3])
 {
+    c->host_copy_untracked = 1;
     uint32_t tg[3], g[3] = { 0, 0, 0 };
     for (int d = 0; d < 3; d++) { if (!tgIn[d]) return; tg[d] = tgIn[d]; }
     if (!(p = nvmtl_align_guard_pick(c, p))) { c->skipped++; return; }
@@ -7477,6 +7567,7 @@ void nvmtl_vk_cmd_dispatch_indirect_tg(nvk_cmdbuf *c, nvk_pipeline *p, nvk_buffe
 }
 void nvmtl_vk_cmd_dispatch(nvk_cmdbuf *c, nvk_pipeline *p, uint32_t gx, uint32_t gy, uint32_t gz)
 {
+    c->host_copy_untracked = 1;
     nvmtl_bind_compute_pipeline(c, (VkPipeline)p->pipe);
     VkDescriptorSet s[3] = { p->storage16_bias ? nvmtl_snapshot_set_c(c, 0, p) : nvmtl_snapshot_set_t(c, 0, p->stex_hi[0], p->tbany ? p->tbm[0] : NULL),
                              nvmtl_snapshot_set_t(c, 1, p->stex_hi[1], p->tbany ? p->tbm[1] : NULL), g_heapSet };
@@ -10051,6 +10142,7 @@ void nvmtl_vk_cmd_draw_indexed_indirect(nvk_cmdbuf *c, nvk_buffer *idx, size_t i
 }
 void nvmtl_vk_cmd_dispatch_indirect(nvk_cmdbuf *c, nvk_pipeline *p, nvk_buffer *b, size_t off)
 {
+    c->host_copy_untracked = 1;
     nvmtl_bind_compute_pipeline(c, (VkPipeline)p->pipe);
     if (c->nobind) return;
     nvmtl_fx_note_dispatch(c, p);

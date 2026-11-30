@@ -8,7 +8,7 @@ import tempfile
 root = pathlib.Path(__file__).resolve().parents[1]
 events = (root / 'plugin/NVMTLEventSync.m').read_text()
 start = events.index('static NSArray<NVMTLBuffer *> *nvmtl_submission_copies(')
-prepare_start = events.index('static void nvmtl_prepare_submission_copies(', start)
+prepare_start = events.index('static uint32_t nvmtl_submission_readonly_slots(', start)
 helper = events[start:prepare_start]
 prepare = events[prepare_start:events.index('- (BOOL)nvmtlSubmitAhead', prepare_start)]
 ahead = events[events.index('- (BOOL)nvmtlSubmitAhead'):events.index('static void nvmtl_gsub_ahead_pass1(void);')]
@@ -17,8 +17,13 @@ ws = events[events.index('static const void *const nvmtl_ws_marks_key'):events.i
 removed_start = events.index('static NSError *nvmtl_device_removed_error(void)')
 removed_error = events[removed_start:events.index('\n}\n', removed_start) + 3]
 objects = (root / 'plugin/NVMTLObjects.m').read_text()
+shared_copy_start = objects.index('static inline BOOL nvmtl_shared_host_copy(')
+shared_copy = objects[shared_copy_start:objects.index('\n}', shared_copy_start) + 2]
 start = objects.index('static os_unfair_lock gSwcLock = OS_UNFAIR_LOCK_INIT;')   # the shared-VRAM working copy and the sync routines that use it
 sync = objects[start:]
+vk_header = (root / 'plugin/nvmtl_vk.h').read_text()
+access = vk_header[vk_header.index('enum { NVMTL_HOST_COPY_TRACK_LIMIT'):
+                   vk_header.index('} nvmtl_host_copy_bindings;') + len('} nvmtl_host_copy_bindings;')]
 fixture = r'''
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
@@ -27,9 +32,10 @@ fixture = r'''
 #include <string.h>
 #include <os/lock.h>
 #include "nvmtl_shared_wc.h"
-typedef struct { void *map; size_t size; } Buffer;
+typedef struct { void *map; size_t size; void *buf; } Buffer;
 @interface NVMTLBuffer : NSObject { @public
-    void *_hostPtr; size_t _hostLen; Buffer _b, _shadow; unsigned _syncOut, _zshadow; void *_swc;
+    void *_hostPtr; size_t _hostLen; Buffer _b, _shadow; unsigned _syncOut, _zshadow; void *_swc; BOOL _texSeen;
+    MTLStorageMode _storage;
 } @end
 @implementation NVMTLBuffer @end
 @interface NVMTLTexture : NSObject { @public
@@ -121,6 +127,8 @@ submission_fixture = r"""
 #import <IOSurface/IOSurface.h>
 #include <stdatomic.h>
 #include <time.h>
+@interface NVMTLComputePipelineState : NSObject { @public struct { uint32_t compute_readonly_slots; } _p; } @end
+@implementation NVMTLComputePipelineState @end
 typedef struct { void *cb; } Commands;
 typedef struct { int unused; } nvmtl_inflight;
 @interface NVMTLSubmissionPart : NSObject { @public
@@ -129,6 +137,7 @@ typedef struct { int unused; } nvmtl_inflight;
     BOOL waitFolded, aheadEmpty, claimed; int aheadFailed; unsigned encoders;
     nvmtl_inflight *inflight;
     NSArray<NVMTLBuffer *> *copyInputs; BOOL copyInputsPrepared, hasHostCopies;
+    nvmtl_host_copy_bindings copyBindings;
 } @end
 @implementation NVMTLSubmissionPart @end
 @interface NVMTLTexture (Publication)
@@ -259,6 +268,32 @@ int main(void) { @autoreleasepool {
         assert(![cb nvmtlSubmitAhead]); assert([cb nvmtlAdvancePart]);
         assert(cb->_cbError && downloads==2 && event->signals==2 && !atomic_load(&gsub_inflight));
     }
+    // A read-only compute part still uploads and only eligible shared buffers
+    // elide copyback. A write through another slot, a texture alias, unknown
+    // access or multiple pipelines restores the copy before signaling.
+    b->_storage=MTLStorageModeShared;
+    b->_b.buf=gpu;
+    submitResult=0;
+    NVMTLComputePipelineState *pipeline=[NVMTLComputePipelineState new];
+    pipeline->_p.compute_readonly_slots=1;
+    NVMTLComputePipelineState *second=[NVMTLComputePipelineState new];
+    second->_p.compute_readonly_slots=1;
+    for (unsigned mode=0; mode<6; mode++) {
+        memset(cpu,23,16); expectedPixel=23; writtenPixel=57;
+        event->expected=mode ? 57 : 23;
+        cb=makeCommand(mode==5 ? [NSSet setWithObjects:b,pipeline,second,nil] :
+                                 [NSSet setWithObjects:b,pipeline,nil],event);
+        NVMTLSubmissionPart *part=cb->_parts[0];
+        part->copyBindings=(nvmtl_host_copy_bindings){.buffers={b->_b.buf},.slots={1},.count=1};
+        if (mode==1) part->copyBindings.slots[0]=3;
+        if (mode==2) b->_texSeen=YES;
+        if (mode==3) part->copyBindings.count=0;
+        if (mode==4) part->copyBindings.buffers[0]=cpu;
+        const unsigned uploadsBefore=uploads, downloadsBefore=downloads, signalsBefore=event->signals;
+        assert([cb nvmtlAdvancePart] && !cb->_cbError && cb->_executionDone);
+        assert(uploads==uploadsBefore+1 && downloads==downloadsBefore+(mode!=0) && event->signals==signalsBefore+1);
+        b->_texSeen=NO;
+    }
     // A commit still putting its kernel marks in is not submitted ahead: the GPU would start a write that no mark holds.
     submitResult=0; expectedPixel=gpu[0]; writtenPixel=gpu[0];
     {
@@ -380,7 +415,7 @@ with tempfile.TemporaryDirectory() as directory:
                     '-framework', 'Metal', str(path / 'test.m'), '-o', str(path / 'test')], check=True)
     subprocess.run([str(path / 'test')], check=True)
 
-    (path / 'submission.m').write_text(fixture + helper + sync + removed_error +
+    (path / 'submission.m').write_text(fixture + access + '\n' + shared_copy + '\n' + helper + sync + removed_error +
                                       submission_fixture.replace('/*WS*/', ws) + prepare + ahead + advance + submission_checks)
     subprocess.run(['clang', '-fobjc-arc', '-I', str(root / 'plugin'), '-framework', 'Foundation', '-framework', 'IOSurface',
                     '-framework', 'Metal', str(path / 'submission.m'), '-o', str(path / 'submission')], check=True)

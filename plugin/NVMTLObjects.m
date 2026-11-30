@@ -78,6 +78,9 @@ static MTLDataType nvmtl_air_fc_type(NSString *t) {
 static void nvmtl_buffer_sync_in(NVMTLBuffer *b);
 @class NVMTLCommandBuffer;
 static void nvmtl_buffer_sync_out(NVMTLBuffer *b);
+static inline BOOL nvmtl_shared_host_copy(NVMTLBuffer *buffer) {
+    return buffer->_hostPtr && buffer->_storage == MTLStorageModeShared && !buffer->_shadow.map;
+}
 static void nvbt(const char *tag, int *count, int max) {
     if (*count >= max) return; (*count)++;
     extern const char *nvmtl_log_path(void);
@@ -668,7 +671,7 @@ static Class gNVMTLBufClass;
 static BOOL nvmtl_res3_movable(NVMTLBuffer *b) {
     if (!gNVMTLBufClass) gNVMTLBufClass = [NVMTLBuffer class];
     return object_getClass(b) == gNVMTLBufClass && b->_storage == MTLStorageModePrivate && b->_b.sparse && b->_b.buf && b->_b.mem
-        && !b->_b.map && !b->_heap && !b->_subHeap && !b->_hostPtr && !b->_shadow.buf && !b->_texSeen && !b->_nbpk && !b->_subPlaced
+        && !b->_b.map && !b->_heap && !b->_subHeap && !b->_hostPtr && !b->_shadow.buf && !__atomic_load_n(&b->_texSeen, __ATOMIC_ACQUIRE) && !b->_nbpk && !b->_subPlaced
         && !b->_b.pool && !b->_b.placed && !b->_b.imported && !b->_b.bar1 && !b->_b.moff;
 }
 static void nvmtl_res3_note_use(NVMTLBuffer *b) {
@@ -1018,7 +1021,7 @@ static NVMTLTexture *nvmtl_texbuf_make(NVMTLBuffer *b, MTLTextureDescriptor *d, 
     t->_i.w = (uint32_t)d.width; t->_i.h = 1; t->_i.fmt = vkf; t->_i.bpp = bpp; t->_i.mtl_type = 9; t->_i.mips = 1; t->_i.layers = 1; t->_i.samples = 1;
     t->_q = nvmtl_device_queue(); t->_fmt = d.pixelFormat; t->_mips = 1; t->_usage = d.usage; t->_stex = NO;
     t->_backBuf = b; t->_backOff = offset; t->_backBPR = range;
-    b->_texSeen = YES;
+    __atomic_store_n(&b->_texSeen, YES, __ATOMIC_RELEASE);
     nvlog("texture buffer: %lu texels fmt %lu (VkFormat %u, %s) at offset %lu -> %p", (unsigned long)d.width, (unsigned long)d.pixelFormat, vkf,
           st ? "read/write" : "read", (unsigned long)offset, (__bridge void *)t);
     return t;
@@ -1071,7 +1074,7 @@ static NVMTLTexture *nvmtl_texbuf_make(NVMTLBuffer *b, MTLTextureDescriptor *d, 
     t->_stex = t->_i.storage == 1;
     t->_ropt |= (MTLResourceOptions)d.storageMode << MTLResourceStorageModeShift;
     t->_usage = d.usage;
-    _texSeen = YES;
+    __atomic_store_n(&_texSeen, YES, __ATOMIC_RELEASE);
     t->_backBuf = self; t->_backOff = offset; t->_backBPR = bpr;
     t->_bparkable = !noRecycle; memcpy(t->_pkey, bkey, sizeof bkey);
     atomic_fetch_add(brec ? &gBTRecycled : &gBTNew, 1); nvmtl_buftex_census(brec ? "recycled" : "new");
@@ -6667,9 +6670,10 @@ static void nvmtl_stride_dropped(NSUInteger st) { static BOOL said; if (!said &&
 - (NVMTLComputePipelineState *)nvmtlSamplerPipeline {
     if (!_ps) return nil;
     NVMTLComputePipelineState *selected = _ps;
-    if ((_samplers.count || _tgLen.count) && _e78VarSel && _e78VarFor == _ps && nvmtl_enc78_on(NVMTL_E78_H5)) {
+    const BOOL needsVariant = _samplers.count || _tgLen.count;
+    if (needsVariant && _e78VarSel && _e78VarFor == _ps && nvmtl_enc78_on(NVMTL_E78_H5)) {
         selected = _e78VarSel; nvmtl_enc78_count(E78C_VARHIT, 1);
-    } else if (_samplers.count || _tgLen.count) {
+    } else if (needsVariant) {
         if (!_e78Key || !nvmtl_enc78_on(NVMTL_E78_H5))
             _e78Key = [NSJSONSerialization dataWithJSONObject:@{@"s": _samplers ?: @{}, @"tg": _tgLen ?: @{}} options:NSJSONWritingSortedKeys error:NULL];
         NSData *key = _e78Key;
@@ -6705,7 +6709,9 @@ static void nvmtl_stride_dropped(NSUInteger st) { static BOOL said; if (!said &&
         }
         _e78VarFor = _ps; _e78VarSel = selected;
     }
-    nvmtl_retain_resource(_cb, selected);
+    // The setter already retained the base state. Only a selected variant or
+    // an internal convolution pipeline assigned directly needs another hold.
+    if (selected != _ps || _nvcIn) nvmtl_retain_resource(_cb, selected);
     nvmtl_bind_embedded_enc(_cb, NVMTL_SET_VERTEX, _ps->_function, self);
     return selected;
 }
@@ -6721,6 +6727,7 @@ static int nvmtl_zprobe_on(void);
 - (void)setBuffer:(id<MTLBuffer>)b offset:(NSUInteger)off atIndex:(NSUInteger)i {
     NVMTLBuffer *nb = (NVMTLBuffer *)b;
     if (nb && (off & 15) && nvmtl_misaligned_copy_on() && nb->_b.map && nb->_b.size > off) {
+        _cb->_c.host_copy_untracked = 1;
         size_t n = nb->_b.size - off; if (n > ((size_t)4 << 20)) n = (size_t)4 << 20;
         static int said; if (!said++) nvlog("compute setBuffer: slot %lu at offset %lu is not 16-aligned - bound as a %lu-byte copy (NVMTL_MISALIGNED_BUFFER_COPY)", (unsigned long)i, (unsigned long)off, (unsigned long)n);
         NSData *orig = [NSData dataWithBytes:(const uint8_t *)nb->_b.map + off length:n];
@@ -6762,7 +6769,10 @@ static int nvmtl_zprobe_on(void);
     // the same buffer at the same index of this encoder is already held by the command buffer's set
     if (i >= NVMTL_NBUFAT || _baObj[i] != (id)nb) [_cb->_resources addObject:nb];
     if (i < NVMTL_NBUFAT) { _baObj[i] = nb; _baOff[i] = off; _baN[i] = 2; }
-    if (nvmtl_hz_bind_buffer(&_cb->_c, nvmtl_hz_untracked_buf(nb), NVMTL_SET_VERTEX, (uint32_t)i, &nb->_b, off)) nvlog("compute setBuffer: bind FAILED");
+    if (nvmtl_hz_bind_buffer(&_cb->_c, nvmtl_hz_untracked_buf(nb), NVMTL_SET_VERTEX, (uint32_t)i, &nb->_b, off))
+        nvlog("compute setBuffer: bind FAILED");
+    else if (i < NVMTL_NBUFAT && nvmtl_shared_host_copy(nb))
+        nvmtl_vk_note_host_copy_binding(&_cb->_c, nb->_b.buf, (uint32_t)i);
     if (nvmtl_zprobe_on()) {
         static const char *ZH = "0123456789abcdef";
         char hx[96]; size_t hn = 0;
@@ -6967,7 +6977,10 @@ static void nvmtl_compute_dispatch_diagnostics(NVMTLCommandBuffer *cb, NVMTLFunc
         int ran = nvmtl_sass_dispatch(self, grid, tg, 0, !_ps->_sassOnly);
         if (ran) { if (ran > 0 && _cb->_stTwins.count) nvmtl_storage_twins_out(_cb); return; }
     }
-    if (!_nvcIn && nvmtl_nvconv_try(self, grid, tg)) return;
+    if (!_nvcIn && nvmtl_nvconv_try(self, grid, tg)) {
+        _cb->_c.host_copy_untracked = 1;
+        return;
+    }
     NVMTLComputePipelineState *selected = [self nvmtlSamplerPipeline];
     if (!selected) { nvlog("dispatch with no valid compute sampler pipeline"); return; }
     uint32_t l[3] = { (uint32_t)tg.width, (uint32_t)tg.height, (uint32_t)tg.depth };
@@ -7089,6 +7102,7 @@ static void nvmtl_compute_dispatch_diagnostics(NVMTLCommandBuffer *cb, NVMTLFunc
 - (void)executeCommandsInBuffer:(id<MTLIndirectCommandBuffer>)icb withRange:(NSRange)r {
     NVMTLIndirectCommandBuffer *b = (NVMTLIndirectCommandBuffer *)icb;
     if (!b) { nvlog("compute executeCommandsInBuffer: nil"); return; }
+    _cb->_c.host_copy_untracked = 1;
     NSUInteger n = 0;
     for (NSUInteger i = r.location; i < r.location + r.length && i < b->_cmds.count; i++) {
         NVMTLIndirectCommand *c = b->_cmds[i];
@@ -7103,6 +7117,7 @@ static void nvmtl_compute_dispatch_diagnostics(NVMTLCommandBuffer *cb, NVMTLFunc
 }
 - (void)executeCommandsInBuffer:(id<MTLIndirectCommandBuffer>)icb indirectBuffer:(id<MTLBuffer>)ib indirectBufferOffset:(NSUInteger)ioff {
     NVMTLIndirectCommandBuffer *b = (NVMTLIndirectCommandBuffer *)icb; NVMTLBuffer *rb = (NVMTLBuffer *)ib;
+    _cb->_c.host_copy_untracked = 1;
     const uint32_t slots = b ? nvmtl_icb_slots(b->_cmds.count) : 0;
     if (!b || !rb || !slots || ioff + 8 > rb.length || (ioff & 3)) { nvlog("compute executeCommandsInBuffer:indirectBuffer: unusable arguments (icb %p, buffer %p, %u slot(s), offset %lu) - nothing runs", b, rb, slots, (unsigned long)ioff); return; }
     NVMTLBuffer *sc = nvmtl_icb_scratch(slots);
@@ -7195,6 +7210,7 @@ static void nvmtl_compute_dispatch_diagnostics(NVMTLCommandBuffer *cb, NVMTLFunc
     return YES;
 }
 - (void)useResource:(id<MTLResource>)r usage:(MTLResourceUsage)u {
+    _cb->_c.host_copy_untracked = 1;
     nvmtl_retain_resource(_cb, r);
     nvmtl_hz_use(_cb, r, u);
     if ([(id)r isKindOfClass:[NVMTLTexture class]]) {
@@ -7206,7 +7222,10 @@ static void nvmtl_compute_dispatch_diagnostics(NVMTLCommandBuffer *cb, NVMTLFunc
     }
 }
 - (void)useResources:(const id<MTLResource> __unsafe_unretained [])r count:(NSUInteger)n usage:(MTLResourceUsage)u { for (NSUInteger i=0;i<n;i++) [self useResource:r[i] usage:u]; }
-- (void)useHeap:(id<MTLHeap>)h { nvmtl_use_heap(_cb, h); }
+- (void)useHeap:(id<MTLHeap>)h {
+    _cb->_c.host_copy_untracked = 1;
+    nvmtl_use_heap(_cb, h);
+}
 - (void)sampleCountersInBuffer:(id)sb atSampleIndex:(NSUInteger)i withBarrier:(BOOL)b { nvmtl_sample_counter(_cb, sb, i, self, b); }
 - (void)memoryBarrierWithScope:(MTLBarrierScope)scope {
     if (nvmtl_g79_on(NVMTL_G79_BAR)) { _g79Bar = YES; nvmtl_g79_count(G79C_BARLAZY); } else { nvmtl_vk_barrier_site(NVMTL_BARS_FENCE_API); nvmtl_vk_cmd_barrier(&_cb->_c); } }
@@ -7855,6 +7874,8 @@ static void nvmtl_late_present(void) {
 }
 - (id<MTLComputeCommandEncoder>)computeCommandEncoder {
     if (_recordingUnavailable) return nil;
+    if (_c.compute_encoders == UINT16_MAX) _c.host_copy_untracked = 1;
+    else _c.compute_encoders++;
     NVMTLComputeCommandEncoder *e = [NVMTLComputeCommandEncoder new]; e->_cb = self; _nEnc++; return e;
 }
 - (id<MTLComputeCommandEncoder>)computeCommandEncoderWithDispatchType:(MTLDispatchType)t {

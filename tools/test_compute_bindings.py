@@ -22,6 +22,7 @@ def function(start):
         j += 1
     return source[i:j]
 dispatch = '\n'.join(function(name) for name in (
+    'void nvmtl_vk_get_host_copy_bindings(', 'void nvmtl_vk_note_host_copy_binding(',
     'void nvmtl_vk_cmd_dispatch_threads(', 'void nvmtl_vk_cmd_dispatch_indirect_tg(',
     'void nvmtl_vk_cmd_dispatch(', 'void nvmtl_vk_cmd_dispatch_indirect(',
     'int nvmtl_vk_cmd_sum_occlusion(', 'int nvmtl_vk_cmd_convert_instances('))
@@ -32,12 +33,15 @@ assert sass.index('nvmtl_compute_bindings_invalidate(c)') < sass.index('int rc =
 assert 'memset(out, 0, sizeof *out)' in function('int nvmtl_vk_cmd_begin(')
 fixture = r'''
 #include <assert.h>
+#include <stdbool.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <stdatomic.h>
 #include <mach/mach.h>
 #include <vulkan/vulkan.h>
 #include "nvmtl_vk.h"
+#define NVMTL_NBUF 32
 #define NVMTL_DISPATCH_PC_BYTES 48
 #define nvlog(...) ((void)0)
 // Upstream tracing hooks are outside this binding-state fixture.
@@ -57,6 +61,7 @@ static unsigned fail_conversion_init;
 static unsigned pipeline_calls, set_calls, dispatch_calls, push_calls, barrier_calls;
 static unsigned ubo=1, fail_snapshot;
 static unsigned variant_calls, fail_variant;
+typedef struct { nvmtl_host_copy_bindings host_copies; } nvmtl_bindtable;
 static VkPipeline bound_pipeline;
 static VkDescriptorSet snapshots[2]={(VkDescriptorSet)10,(VkDescriptorSet)20};
 static uint32_t snapshot_offsets[2]={0,256};
@@ -92,8 +97,56 @@ static void pvkCmdDispatch(VkCommandBuffer cb,unsigned x,unsigned y,unsigned z) 
 static void pvkCmdDispatchIndirect(VkCommandBuffer cb,VkBuffer b,VkDeviceSize off) {
     assert(bound_pipeline && b); dispatch_calls++;
 }
-''' + helpers + '\n' + dispatch + r'''
+''' + function('static uint32_t nvmtl_spirv_compute_readonly(') + '\n' + helpers + '\n' + dispatch + r'''
+static void check_copy_access(void) {
+    #define INS(op, words) ((words << 16) | op)
+    uint32_t spv[] = {
+        0x07230203u, 0x00010400u, 0, 8, 0,
+        INS(14, 3), 0, 1, // Logical GLSL450
+        INS(71, 4), 3, 34, 0, INS(71, 4), 3, 33, 0,
+        INS(71, 3), 3, 24, // binding zero is NonWritable
+        INS(71, 4), 4, 34, 0, INS(71, 4), 4, 33, 1,
+        INS(59, 4), 2, 3, 12, INS(59, 4), 2, 4, 12,
+        INS(54, 5), 1, 5, 0, 6,
+    };
+    #undef INS
+    assert(nvmtl_spirv_compute_readonly(spv,sizeof spv)==1);
+    spv[26]=0; // a second, writable variable on the same binding
+    assert(!nvmtl_spirv_compute_readonly(spv,sizeof spv));
+    spv[26]=1;
+    spv[6]=5348; // PhysicalStorageBuffer64
+    assert(!nvmtl_spirv_compute_readonly(spv,sizeof spv));
+    spv[6]=0;
+    spv[22]=2; // set 2 is the bindless heap
+    assert(!nvmtl_spirv_compute_readonly(spv,sizeof spv));
+    assert(!nvmtl_spirv_compute_readonly(spv,sizeof spv-1));
+
+    const void *input=(void *)4096, *output=(void *)8192;
+    nvmtl_bindtable table={0};
+    nvk_cmdbuf c={.table=&table,.compute_encoders=1};
+    nvmtl_vk_note_host_copy_binding(&c,input,0);
+    nvmtl_vk_note_host_copy_binding(&c,output,1);
+    nvmtl_vk_note_host_copy_binding(&c,input,1); // also bound for writing
+    nvmtl_vk_note_host_copy_binding(&c,input,0); // rebind cannot lose a previous use
+    nvmtl_host_copy_bindings sealed={0};
+    nvmtl_vk_get_host_copy_bindings(&c,1,&sealed);
+    assert(sealed.count==2 && sealed.buffers[0]==input && sealed.slots[0]==3 &&
+           sealed.buffers[1]==output && sealed.slots[1]==2);
+    sealed=(nvmtl_host_copy_bindings){0};
+    nvmtl_vk_get_host_copy_bindings(&c,2,&sealed); // mixed encoders
+    assert(!sealed.count);
+    c.direct_sass=1;
+    nvmtl_vk_get_host_copy_bindings(&c,1,&sealed);
+    assert(!sealed.count);
+    c.direct_sass=0;
+    for (unsigned i=2; i<=NVMTL_HOST_COPY_TRACK_LIMIT; i++)
+        nvmtl_vk_note_host_copy_binding(&c,(void *)(uintptr_t)(12288+16*i),0);
+    nvmtl_vk_get_host_copy_bindings(&c,1,&sealed);
+    assert(c.host_copy_untracked && !sealed.count);
+    puts("PASS: copyback uses explicit descriptor access and keeps writes across aliases and rebinds");
+}
 int main(void) {
+    check_copy_access();
     nvk_cmdbuf c={0}; nvk_pipeline p={.pipe=(void *)50,.layout=(void *)40};
     nvk_buffer buffer={.buf=(void *)4096,.size=4096};
     const uint32_t threads[3]={64,1,1}, tg[3]={32,1,1}, tail[3]={65,1,1};
