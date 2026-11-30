@@ -367,6 +367,7 @@ static bool nvmtl_skip_codec_in_ui(const char *me)
     if (getenv("NVMTL_FORCE_CODECS")) return false;
     if (nvmtl_is_decode_service(me)) return false;
     if (me && strncmp(me, "VTEncoderXPCService", 19) == 0) return false;
+    if (me && (!strcmp(me, "screencapture") || !strcmp(me, "screencaptureui"))) return true;
     CFBundleRef main = CFBundleGetMainBundle();
     CFStringRef ident = main ? CFBundleGetIdentifier(main) : NULL;
     char bid[256] = "";

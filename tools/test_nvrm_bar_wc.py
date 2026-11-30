@@ -36,8 +36,9 @@ arm("os_map_kernel_space sets nv_xnu_desc_cache on BAR descriptors",
     and "withPhysicalAddress(" not in mapfn)
 
 ui_skip = dev.split("static bool nvmtl_skip_codec_in_ui(", 1)[1].split("\n}\n", 1)[0]
-arm("NVMTLDevice skips codec registration in com.apple.screencapture",
-    '"screencapture"' in ui_skip and '"screencaptureui"' in ui_skip)
+pre_bundle = ui_skip.split("CFBundleGetMainBundle()", 1)[0]
+arm("NVMTLDevice skips codec registration in screencapture by process name before bundle lookup",
+    '"screencapture"' in pre_bundle and '"screencaptureui"' in ui_skip)
 
 print(f"{fails} failed")
 sys.exit(1 if fails else 0)
