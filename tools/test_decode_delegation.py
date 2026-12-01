@@ -42,6 +42,7 @@ body = ''.join(function(s) for s in ('static bool nvmtl_is_sandboxed(void)',
                                    'static bool nvmtl_is_chromium_gpu_process(void)',
                                    'static int nvmtl_gecko_decoder_process_type(void)',
                                    'static bool nvmtl_is_gecko_decoder_process(void)',
+                                   'static bool nvmtl_sandboxed_app_opted_in(const char *me)',
                                    'static bool nvmtl_can_register_decoder(const char *me)'))
 bridge = r'''
 typedef uint32_t io_service_t, io_connect_t;
