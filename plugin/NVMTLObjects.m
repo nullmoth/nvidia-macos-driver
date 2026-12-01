@@ -4687,15 +4687,31 @@ static NVMTLBuffer *nvmtl_bytes_ring(NVMTLCommandBuffer *cb, NSUInteger len, siz
 }
 - (void)setVertexBytes:(const void *)b length:(NSUInteger)l atIndex:(NSUInteger)i { [self nvmtlBindBytes:b length:l atIndex:i set:NVMTL_SET_VERTEX]; }
 - (void)setFragmentBytes:(const void *)b length:(NSUInteger)l atIndex:(NSUInteger)i { [self nvmtlBindBytes:b length:l atIndex:i set:NVMTL_SET_FRAGMENT]; }
+static inline nvk_image *nvmtl_tex_fast_nvi(NVMTLTexture * __unsafe_unretained nt, NVMTLTexture * __unsafe_unretained *rootOut) {
+    NVMTLTexture * __unsafe_unretained rt = nt->_parent ? nt->_parent : nt;
+    while (rt->_parent) rt = rt->_parent;
+    if (rootOut) *rootOut = rt;
+    return &rt->_i;
+}
+static inline void *nvmtl_tex_fast_sampleview(NVMTLTexture * __unsafe_unretained nt, nvk_image *img) {
+    if (nt->_swzView) return nt->_swzView;
+    const uint32_t fmt = img->fmt;
+    if (fmt != VK_FORMAT_D16_UNORM_S8_UINT && fmt != VK_FORMAT_D24_UNORM_S8_UINT && fmt != VK_FORMAT_D32_SFLOAT_S8_UINT)
+        return nt->_ownView ? nt->_ownView : img->view;
+    return [nt nvsampleview];
+}
 - (void)setVertexTexture:(id<MTLTexture>)t atIndex:(NSUInteger)i {
     NVMTLTexture * __unsafe_unretained nt = (__bridge NVMTLTexture *)(__bridge void *)t;
     if (!nt) { nvlog("setVertexTexture: nil at index %lu", (unsigned long)i); return; }
     nvmtl_retain_resource(_cb, nt);
-    nvmtl_surface_in_for_cb(_cb, nt);
-    if (nt->_tbView) nvmtl_hz_bind_texel(&_cb->_c, [nt nvi], nvmtl_hz_untracked_tex(nt), NVMTL_SET_VERTEX, (uint32_t)i, nt->_tbView, nt->_tbStorage);
+    NVMTLTexture * __unsafe_unretained rt = nil;
+    nvk_image *img = nvmtl_tex_fast_nvi(nt, &rt);
+    if (rt->_surf) nvmtl_surface_in_for_cb(_cb, nt);
+    const int ut = nvmtl_hz_untracked_tex(nt);
+    if (nt->_tbView) nvmtl_hz_bind_texel(&_cb->_c, img, ut, NVMTL_SET_VERTEX, (uint32_t)i, nt->_tbView, nt->_tbStorage);
     else {
-    if (nvmtl_hz_bind_texture(&_cb->_c, [nt nvi], nvmtl_hz_untracked_tex(nt), NVMTL_SET_VERTEX, (uint32_t)i, [nt nvsampleview])) nvlog("setVertexTexture: bind FAILED");
-    nvmtl_hz_bind_storage(&_cb->_c, [nt nvi], nvmtl_hz_untracked_tex(nt), NVMTL_SET_VERTEX, (uint32_t)i, nt->_stex ? [nt nvview] : NULL);
+        if (nvmtl_hz_bind_texture(&_cb->_c, img, ut, NVMTL_SET_VERTEX, (uint32_t)i, nvmtl_tex_fast_sampleview(nt, img))) nvlog("setVertexTexture: bind FAILED");
+        nvmtl_hz_bind_storage(&_cb->_c, img, ut, NVMTL_SET_VERTEX, (uint32_t)i, nt->_stex ? [nt nvview] : NULL);
     }
 }
 - (void)setFragmentSamplerState:(id<MTLSamplerState>)s atIndex:(NSUInteger)i {
@@ -4740,28 +4756,33 @@ static NVMTLBuffer *nvmtl_bytes_ring(NVMTLCommandBuffer *cb, NSUInteger len, siz
     NVMTLTexture * __unsafe_unretained nt = (__bridge NVMTLTexture *)(__bridge void *)t;
     if (!nt) { nvlog("setFragmentTexture: nil at index %lu", (unsigned long)i); return; }
     nvmtl_retain_resource(_cb, nt);
-    nvmtl_surface_cpu_dump(nt->_parent ? nt->_parent : nt);
-    nvmtl_surface_in_for_cb(_cb, nt);
-    { NVMTLTexture * __unsafe_unretained rt = nt->_parent ? nt->_parent : nt; nvtrace("FTEX[%lu] %ux%u surf %u view %d", (unsigned long)i, [nt nvi]->w, [nt nvi]->h,
-        rt->_surf ? (unsigned)IOSurfaceGetID(rt->_surf) : 0u, nt->_parent != nil); }
-    if (nt->_tbView) nvmtl_hz_bind_texel(&_cb->_c, [nt nvi], nvmtl_hz_untracked_tex(nt), NVMTL_SET_FRAGMENT, (uint32_t)i, nt->_tbView, nt->_tbStorage);
-    else {
-    if (nvmtl_hz_bind_texture(&_cb->_c, [nt nvi], nvmtl_hz_untracked_tex(nt), NVMTL_SET_FRAGMENT, (uint32_t)i, [nt nvsampleview])) nvlog("setFragmentTexture: bind FAILED");
-    nvmtl_hz_bind_storage(&_cb->_c, [nt nvi], nvmtl_hz_untracked_tex(nt), NVMTL_SET_FRAGMENT, (uint32_t)i, nt->_stex ? [nt nvview] : NULL);
-    if (!nt->_stex && (nt.usage & MTLTextureUsageShaderWrite)) {
-        // a fragment shader writing a texture that has no storage view writes the dummy: say which texture, once per shape
-        // OpenGL rebinds every texture before each draw, and its textures carry ShaderWrite: this runs thousands of times
-        // a frame, so the shape is a packed integer in a small table, with no string or object made per bind.
-        static uint64_t seen[64]; static int nseen; static os_unfair_lock sl = OS_UNFAIR_LOCK_INIT;
-        const uint64_t k = ((uint64_t)nt.pixelFormat << 40) ^ ((uint64_t)nt.usage << 8) ^ (uint64_t)nt.textureType ^ 0x8000000000000000ull;
-        BOOL fresh = YES;
-        os_unfair_lock_lock(&sl);
-        for (int q = 0; q < nseen; q++) if (seen[q] == k) { fresh = NO; break; }
-        if (fresh && nseen < 64) seen[nseen++] = k; else if (fresh) fresh = NO;   // a full table says nothing more
-        os_unfair_lock_unlock(&sl);
-        if (fresh) nvlog("setFragmentTexture: texture %lu is ShaderWrite but has no storage view (pixelFormat %lu, usage 0x%lx, type %lu, image storage %u) - a fragment write to it goes to the dummy",
-                         (unsigned long)i, (unsigned long)nt.pixelFormat, (unsigned long)nt.usage, (unsigned long)nt.textureType, [nt nvi]->storage);
+    NVMTLTexture * __unsafe_unretained rt = nil;
+    nvk_image *img = nvmtl_tex_fast_nvi(nt, &rt);
+    if (rt->_surf) {
+        nvmtl_surface_cpu_dump(rt);
+        nvmtl_surface_in_for_cb(_cb, nt);
     }
+    nvtrace("FTEX[%lu] %ux%u surf %u view %d", (unsigned long)i, img->w, img->h,
+            rt->_surf ? (unsigned)IOSurfaceGetID(rt->_surf) : 0u, nt->_parent != nil);
+    const int ut = nvmtl_hz_untracked_tex(nt);
+    if (nt->_tbView) nvmtl_hz_bind_texel(&_cb->_c, img, ut, NVMTL_SET_FRAGMENT, (uint32_t)i, nt->_tbView, nt->_tbStorage);
+    else {
+        if (nvmtl_hz_bind_texture(&_cb->_c, img, ut, NVMTL_SET_FRAGMENT, (uint32_t)i, nvmtl_tex_fast_sampleview(nt, img))) nvlog("setFragmentTexture: bind FAILED");
+        nvmtl_hz_bind_storage(&_cb->_c, img, ut, NVMTL_SET_FRAGMENT, (uint32_t)i, nt->_stex ? [nt nvview] : NULL);
+        if (!nt->_stex && (((nt->_usage ? nt->_usage : rt->_usage) & MTLTextureUsageShaderWrite) != 0)) {
+            // a fragment shader writing a texture that has no storage view writes the dummy: say which texture, once per shape
+            // OpenGL rebinds every texture before each draw, and its textures carry ShaderWrite: this runs thousands of times
+            // a frame, so the shape is a packed integer in a small table, with no string or object made per bind.
+            static uint64_t seen[64]; static int nseen; static os_unfair_lock sl = OS_UNFAIR_LOCK_INIT;
+            const uint64_t k = ((uint64_t)nt.pixelFormat << 40) ^ ((uint64_t)nt.usage << 8) ^ (uint64_t)nt.textureType ^ 0x8000000000000000ull;
+            BOOL fresh = YES;
+            os_unfair_lock_lock(&sl);
+            for (int q = 0; q < nseen; q++) if (seen[q] == k) { fresh = NO; break; }
+            if (fresh && nseen < 64) seen[nseen++] = k; else if (fresh) fresh = NO;   // a full table says nothing more
+            os_unfair_lock_unlock(&sl);
+            if (fresh) nvlog("setFragmentTexture: texture %lu is ShaderWrite but has no storage view (pixelFormat %lu, usage 0x%lx, type %lu, image storage %u) - a fragment write to it goes to the dummy",
+                             (unsigned long)i, (unsigned long)nt.pixelFormat, (unsigned long)nt.usage, (unsigned long)nt.textureType, img->storage);
+        }
     }
 }
 - (void)drawPrimitives:(MTLPrimitiveType)type vertexStart:(NSUInteger)start vertexCount:(NSUInteger)count

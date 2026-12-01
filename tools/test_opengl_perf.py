@@ -29,6 +29,7 @@ fixture = r'''
 #include <mach/mach.h>
 #include <vulkan/vulkan.h>
 #include "nvmtl_vk.h"
+#include "nvmtl_dset_cache.h"
 ''' + macros + r'''
 #define NVMTL_E78_HAS(m,i) (!(m) || (((m)[(i)>>6] >> ((i)&63)) & 1))
 #define NVMTL_TABLES_PER_PAGE 256
@@ -40,10 +41,12 @@ typedef struct {
     uint8_t dirty[2]; VkDescriptorSet last[2]; unsigned last_idx[2]; uint32_t last_hi[2];
     uint64_t lastw[2][4], chg[2][4], lasttb[2][4]; uint32_t lastdyn[2]; void *lasttab[2];
     uint32_t lastgl[2]; VkBuffer lastubuf[2]; VkDeviceSize lasturange[2];
+    nvmtl_dcache_stage dcache16[2];
 } nvmtl_bindtable;
 typedef struct { nvk_buffer buffer; } nvmtl_address_page;
-static int enabled=1, dynamic=1, snapshots, allocations, copies;
+static int enabled=1, dynamic=1, dcache_on=1, snapshots, allocations, copies;
 static int nvmtl_enc78_on(int flag) { return enabled; }
+static int nvmtl_dset_cache_on(void) { return dcache_on; }
 static int nvmtl_table_ubo(void) { return dynamic; }
 static int nvmtl_dirty_only_on(void) { return 1; }
 static void nvmtl_enc78_count(int key, int count) {}
@@ -108,10 +111,12 @@ int main(void) {
     p.tbany=0;
     VkDescriptorSet image=nvmtl_snapshot_set_c(&c,0,&p); assert(image!=texel && allocations==4);
     // Image/sampler changes and direct buffer descriptors cannot take the offset-only path.
+    table.s[0][NVMTL_NBUF]=(nvmtl_slot){.kind=NVMTL_SLOT_TEX,.h=(void *)0x550000};
     table.dirty[0]=1; table.chg[0][0]=1ull<<NVMTL_NBUF;
     VkDescriptorSet changed=nvmtl_snapshot_set_c(&c,0,&p); assert(changed!=image && allocations==5);
     p.bmask[0] |= 1;
     VkDescriptorSet direct=nvmtl_snapshot_set_c(&c,0,&p); assert(direct!=changed && allocations==6);
+    table.s[0][0]=(nvmtl_slot){.kind=NVMTL_SLOT_BUF,.h=(void *)0x660000,.off=256,.size=4096};
     table.dirty[0]=1; table.chg[0][0]=1;
     assert(nvmtl_snapshot_set_c(&c,0,&p)!=direct && allocations==7);
     // A descriptor from a retired/recycled slot must not be returned as live.
@@ -137,10 +142,23 @@ int main(void) {
     nvmtl_snapshot_set_c(&c,0,&p); assert(allocations==13);
     p.gl_uniform_layout=0;
     nvmtl_snapshot_set_c(&c,0,&p); assert(allocations==14);
+    // Cycling 8 distinct textures across 40 draws reuses all 8 descriptor sets via dcache16.
+    int before_cycle = allocations;
+    VkDescriptorSet cycle_sets[8] = {0};
+    for (unsigned round = 0; round < 5; round++) {
+        for (unsigned k = 0; k < 8; k++) {
+            table.s[0][NVMTL_NBUF]=(nvmtl_slot){.kind=NVMTL_SLOT_TEX,.h=(void *)(uintptr_t)(0x800000u + k * 0x100u)};
+            table.dirty[0]=1; table.chg[0][0]=1ull<<NVMTL_NBUF;
+            VkDescriptorSet ds = nvmtl_snapshot_set_c(&c,0,&p);
+            if (round == 0) cycle_sets[k] = ds;
+            else assert(ds == cycle_sets[k]);
+        }
+    }
+    assert(allocations == before_cycle + 8);
     // A handle that cannot be a live object is not handed on (the dummy is bound instead).
     nvmtl_slot bad={.kind=NVMTL_SLOT_BUF,.h=(void *)0xa3,.size=65536};
     assert(nvmtl_slot_checked(&bad,0,7)==NULL && nvmtl_slot_checked(&table.s[0][7],0,7)==&table.s[0][7]);
-    puts("PASS: unchanged/offset-only reuse, table-page rollover, texel/image masks, direct buffers, recycled sets, growing masks, opt-out");
+    puts("PASS: unchanged/offset-only reuse, table-page rollover, texel/image masks, direct buffers, recycled sets, growing masks, dcache16 cycle, opt-out");
 }
 '''
 

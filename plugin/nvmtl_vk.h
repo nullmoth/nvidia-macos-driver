@@ -27,7 +27,8 @@ typedef struct { void *img; void *mem; void *view; uint32_t w, h; size_t alloc; 
                  size_t hz_off, hz_len;   /* placed: the image's byte range of mem, for the hazard model (0 = all of mem) */
                  void *sparse;   /* a sparse image (NVMTL_SPARSE_TEXTURES=1): its nvmtl_vk_sparse_info, freed with the image */
                  uint8_t hz_ut;   /* hazard model: 0 not yet known, 1 tracked, 2 untracked (Metal hazardTrackingMode) */
-                 uint8_t a8; } nvk_image;   /* pixel format swizzle tag (nvmtl_a8_mapping) for recycle key match */
+                 uint8_t a8;      /* pixel format swizzle tag (nvmtl_a8_mapping) for recycle key match */
+                 uint32_t bl_slot; } nvk_image;   /* nitro-perf v16: cached bindless heap slot for img->view (0 = unresolved) */
 #define NVMTL_NVAR 16
 #define NVMTL_NVAR_MAX 4096
 #define NVMTL_NCOL 8
@@ -348,6 +349,7 @@ int  nvmtl_vk_image_create_mips(uint32_t w, uint32_t h, int bgra, uint32_t mips,
 int  nvmtl_vk_image_create_ex(uint32_t w, uint32_t h, uint32_t vkfmt, uint32_t bpp, int a8, uint32_t mips, nvk_image *out);
 int  nvmtl_vk_image_create_ex2(uint32_t w, uint32_t h, uint32_t vkfmt, uint32_t bpp, int a8, uint32_t mips, int storage, nvk_image *out);
 int  nvmtl_vk_format_is_storage(uint32_t vkfmt);
+int  nvmtl_vk_bind_texture_view_im(nvk_cmdbuf *c, uint32_t set, uint32_t index, void *view, nvk_image *im);
 int  nvmtl_vk_bind_storage_view(nvk_cmdbuf *c, uint32_t set, uint32_t index, void *view);
 uint32_t nvmtl_vk_bindless_put(void *view);
 void nvmtl_vk_bindless_put_storage(uint32_t slot, void *view);

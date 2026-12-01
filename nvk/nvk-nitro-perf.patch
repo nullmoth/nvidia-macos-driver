@@ -28,3 +28,167 @@
        nvkmd_nvrm_wait_backoff(waited_ns);
        return;
     }
+--- a/src/nouveau/vulkan/nvkmd/nvrm/nvkmd_nvrm.h
++++ b/src/nouveau/vulkan/nvkmd/nvrm/nvkmd_nvrm.h
+@@ -51,6 +51,12 @@
+    bool boostActive;
+    uint64_t boostAcCheckNs;
+    int boostAcCached;
++   /* nitro-perf v16: async worker moves PERF_BOOST GSP RPC + power-source sysctl off nvk_queue_submit. */
++   pthread_mutex_t boostLock;
++   pthread_cond_t boostCond;
++   pthread_t boostThread;
++   int boostWorkerInit;
++   int boostReq;
+ 
+    uint32_t numClasses;
+    uint32_t *classList;
+--- a/src/nouveau/vulkan/nvkmd/nvrm/nvkmd_nvrm_pdev.c
++++ b/src/nouveau/vulkan/nvkmd/nvrm/nvkmd_nvrm_pdev.c
+@@ -20,6 +20,7 @@
+ #include <sys/sysctl.h>
+ 
+ static bool nvkmd_nvrm_on_battery(struct nvkmd_nvrm_pdev *pdev, uint64_t now);
++static void *nvkmd_nvrm_boost_worker(void *arg);
+ 
+ #include "class/cl0080.h" // NV01_DEVICE_0
+ #include "class/cl2080.h" // NV20_SUBDEVICE_0
+@@ -750,6 +751,24 @@
+    pdev->sync_types[1] = NULL;
+    pdev->base.sync_types = pdev->sync_types;
+ 
++   {
++      const char *ba = nvmtl_cfg_getenv("NVRM_BOOST_ASYNC");
++      if (pdev->boostMode != NVKMD_NVRM_BOOST_OFF && !(ba && ba[0] == '0')) {
++         if (pthread_mutex_init(&pdev->boostLock, NULL) == 0) {
++            if (pthread_cond_init(&pdev->boostCond, NULL) == 0) {
++               if (pthread_create(&pdev->boostThread, NULL, nvkmd_nvrm_boost_worker, pdev) == 0) {
++                  pdev->boostWorkerInit = 1;
++               } else {
++                  pthread_cond_destroy(&pdev->boostCond);
++                  pthread_mutex_destroy(&pdev->boostLock);
++               }
++            } else {
++               pthread_mutex_destroy(&pdev->boostLock);
++            }
++         }
++      }
++   }
++
+    *pdev_out = &pdev->base;
+ 
+    return VK_SUCCESS;
+@@ -816,8 +835,8 @@
+ /* How long one lease lasts, and how often a busy process renews it. The lease outlives the renewal interval, so
+  * it never lapses while submissions keep coming; a process that stops submitting falls out of boost within
+  * NVKMD_NVRM_BOOST_LEASE_S seconds and the GPU can drop to its idle state. */
+-#define NVKMD_NVRM_BOOST_LEASE_S   3
+-#define NVKMD_NVRM_BOOST_RENEW_NS  1000000000ull
++#define NVKMD_NVRM_BOOST_LEASE_S   4
++#define NVKMD_NVRM_BOOST_RENEW_NS  1500000000ull
+ 
+ static bool
+ nvkmd_nvrm_on_battery(struct nvkmd_nvrm_pdev *pdev, uint64_t now)
+@@ -854,14 +873,13 @@
+    return cached == 1;
+ }
+ 
+-void
+-nvkmd_nvrm_boost_burst(struct nvkmd_nvrm_pdev *pdev)
++static void
++nvkmd_nvrm_boost_apply(struct nvkmd_nvrm_pdev *pdev, uint64_t now)
+ {
+    const int mode = __atomic_load_n(&pdev->boostMode, __ATOMIC_RELAXED);
+    if (mode != NVKMD_NVRM_BOOST_BURST && mode != NVKMD_NVRM_BOOST_HOLD)
+       return;
+ 
+-   const uint64_t now = os_time_get_nano();
+    if (nvkmd_nvrm_on_battery(pdev, now)) {
+       if (__atomic_exchange_n(&pdev->boostActive, false, __ATOMIC_RELAXED)) {
+          struct NvRmApi rm;
+@@ -898,14 +916,6 @@
+       return;
+    }
+ 
+-   uint64_t due = __atomic_load_n(&pdev->boostRenewNs, __ATOMIC_RELAXED);
+-   if (now < due)
+-      return;
+-   /* One thread wins the renewal; the others see the new deadline and go on. */
+-   if (!__atomic_compare_exchange_n(&pdev->boostRenewNs, &due, now + NVKMD_NVRM_BOOST_RENEW_NS, false,
+-                                    __ATOMIC_RELAXED, __ATOMIC_RELAXED))
+-      return;
+-
+    struct NvRmApi rm;
+    nvkmd_nvrm_dev_api_ctl(pdev, &rm);
+    NV2080_CTRL_PERF_BOOST_PARAMS bp = {
+@@ -923,11 +933,70 @@
+    }
+ }
+ 
++static void *
++nvkmd_nvrm_boost_worker(void *arg)
++{
++   struct nvkmd_nvrm_pdev *pdev = (struct nvkmd_nvrm_pdev *)arg;
++   for (;;) {
++      pthread_mutex_lock(&pdev->boostLock);
++      while (pdev->boostReq == 0)
++         pthread_cond_wait(&pdev->boostCond, &pdev->boostLock);
++      const int req = pdev->boostReq;
++      if (req == 2) {
++         pthread_mutex_unlock(&pdev->boostLock);
++         return NULL;
++      }
++      pdev->boostReq = 0;
++      pthread_mutex_unlock(&pdev->boostLock);
++      nvkmd_nvrm_boost_apply(pdev, os_time_get_nano());
++   }
++}
++
++void
++nvkmd_nvrm_boost_burst(struct nvkmd_nvrm_pdev *pdev)
++{
++   const int mode = __atomic_load_n(&pdev->boostMode, __ATOMIC_RELAXED);
++   if (mode != NVKMD_NVRM_BOOST_BURST && mode != NVKMD_NVRM_BOOST_HOLD)
++      return;
++
++   const uint64_t now = os_time_get_nano();
++   uint64_t due = __atomic_load_n(&pdev->boostRenewNs, __ATOMIC_RELAXED);
++   if (now < due)
++      return;
++   /* One thread wins the renewal; the others see the new deadline and go on. */
++   if (!__atomic_compare_exchange_n(&pdev->boostRenewNs, &due, now + NVKMD_NVRM_BOOST_RENEW_NS, false,
++                                    __ATOMIC_RELAXED, __ATOMIC_RELAXED))
++      return;
++
++   if (pdev->boostWorkerInit == 1) {
++      pthread_mutex_lock(&pdev->boostLock);
++      if (pdev->boostReq == 0) {
++         pdev->boostReq = 1;
++         pthread_cond_signal(&pdev->boostCond);
++      }
++      pthread_mutex_unlock(&pdev->boostLock);
++      return;
++   }
++
++   nvkmd_nvrm_boost_apply(pdev, now);
++}
++
+ static void
+ nvkmd_nvrm_pdev_destroy(struct nvkmd_pdev *_pdev)
+ {
+    struct nvkmd_nvrm_pdev *pdev = nvkmd_nvrm_pdev(_pdev);
+ 
++   if (pdev->boostWorkerInit == 1) {
++      pthread_mutex_lock(&pdev->boostLock);
++      pdev->boostReq = 2;
++      pthread_cond_signal(&pdev->boostCond);
++      pthread_mutex_unlock(&pdev->boostLock);
++      pthread_join(pdev->boostThread, NULL);
++      pthread_cond_destroy(&pdev->boostCond);
++      pthread_mutex_destroy(&pdev->boostLock);
++      pdev->boostWorkerInit = 0;
++   }
++
+    if (pdev->ctlFd >= 0 && pdev->hClient != 0) {
+ 	   struct NvRmApi rm;
+ 	   nvkmd_nvrm_dev_api_ctl(pdev, &rm);

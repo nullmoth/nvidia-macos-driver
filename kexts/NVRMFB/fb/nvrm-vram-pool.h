@@ -15,9 +15,9 @@
 #ifndef NVRM_VRAM_POOL_H
 #define NVRM_VRAM_POOL_H
 
-#define NVRM_VRAM_POOL_MAX_SLOTS    512
-#define NVRM_VRAM_POOL_MAX_BYTES_4G (256ull * 1024ull * 1024ull)
-#define NVRM_VRAM_POOL_MAX_BYTES    (384ull * 1024ull * 1024ull)
+#define NVRM_VRAM_POOL_MAX_SLOTS    768
+#define NVRM_VRAM_POOL_MAX_BYTES_4G (384ull * 1024ull * 1024ull)
+#define NVRM_VRAM_POOL_MAX_BYTES    (512ull * 1024ull * 1024ull)
 #define NVRM_VRAM_POOL_MAX_ENTRY    (32ull * 1024ull * 1024ull)
 #define NVRM_VRAM_POOL_COOLDOWN_NS  (10ull * 1000ull * 1000ull)
 #define NVRM_VRAM_FREE_Q_CAP        512u

@@ -403,7 +403,14 @@ static unsigned long long nvmtl_spvcache_rearm_bytes(void) {
     return rearm;
 }
 
-static void nvmtl_spvcache_trim_now(const char *dirc) {
+static void nvmtl_cache_stamp_touch(const char *path) {
+    if (!path) return;
+    if (utimes(path, NULL) == 0) return;
+    int fd = open(path, O_WRONLY | O_CREAT | O_NOFOLLOW, 0644);
+    if (fd >= 0) close(fd);
+}
+
+static void nvmtl_spvcache_trim_now_ex(const char *dirc, BOOL startupOnly) {
     unsigned long long cap = 2048ull * 1024 * 1024;
     const char *e = getenv("NVMTL_SPVCACHE_MAX_MB");
     if (e) { unsigned long long v = strtoull(e, NULL, 10); if (!v) { nvlog("spvcache: trim disabled by NVMTL_SPVCACHE_MAX_MB=0"); return; } cap = v * 1024ull * 1024; }
@@ -411,6 +418,17 @@ static void nvmtl_spvcache_trim_now(const char *dirc) {
     { const char *t = getenv("NVMTL_SPVCACHE_TARGET_PCT");
       if (t) { unsigned long long v = strtoull(t, NULL, 10); if (v >= 10 && v <= 99) pct = v; } }
     unsigned long long target = cap / 100 * pct;
+
+    /* nitro-perf v16: skip redundant startup readdir/stat storm when another process trimmed within 10 minutes. */
+    char stamp[PATH_MAX];
+    const BOOL haveStamp = snprintf(stamp, sizeof stamp, "%s/.trimmed", dirc) < (int)sizeof stamp;
+    if (startupOnly && haveStamp) {
+        struct stat sst;
+        if (stat(stamp, &sst) == 0) {
+            const time_t now = time(NULL);
+            if (now >= sst.st_mtime && (now - sst.st_mtime) < 600) return;
+        }
+    }
 
     DIR *dh = opendir(dirc);
     if (!dh) { nvlog("spvcache: trim CANNOT READ %s: %s - cache NOT bounded this process", dirc, strerror(errno)); return; }
@@ -438,7 +456,9 @@ static void nvmtl_spvcache_trim_now(const char *dirc) {
     if (total <= cap) {
         nvlog("spvcache: %llu.%llu MiB in %lu files (%lu unreadable), under the %llu MiB cap - nothing trimmed",
               total >> 20, ((total & 0xFFFFFull) * 10) >> 20, (unsigned long)n, skipped, cap >> 20);
-        free(ents); return;
+        free(ents);
+        if (haveStamp) nvmtl_cache_stamp_touch(stamp);
+        return;
     }
     qsort(ents, n, sizeof *ents, nvmtl_spvent_older);
     unsigned long long need = total - target;
@@ -472,13 +492,20 @@ static void nvmtl_spvcache_trim_now(const char *dirc) {
           failed, failed ? strerror(last) : "none",
           remain >> 20, ((remain & 0xFFFFFull) * 10) >> 20, target >> 20,
           freed >= need ? "" : " - SHORT, TARGET NOT REACHED");
+    if (haveStamp) nvmtl_cache_stamp_touch(stamp);
+}
+
+static void nvmtl_spvcache_trim_now(const char *dirc) {
+    nvmtl_spvcache_trim_now_ex(dirc, NO);
 }
 
 static void nvmtl_spvcache_trim_async(NSString *dir) {
     unsigned long long rearm = nvmtl_spvcache_rearm_bytes();
-    if (!atomic_load_explicit(&gSpvTrimArmed, memory_order_relaxed) &&
-        (rearm == 0 || atomic_load_explicit(&gSpvAdded, memory_order_relaxed) < rearm)) return;
+    const BOOL armed = atomic_load_explicit(&gSpvTrimArmed, memory_order_relaxed) != 0;
+    const unsigned long long added = atomic_load_explicit(&gSpvAdded, memory_order_relaxed);
+    if (!armed && (rearm == 0 || added < rearm)) return;
     if (atomic_exchange(&gSpvTrimRunning, 1)) return;
+    const BOOL startupOnly = armed && (rearm == 0 || added < rearm);
     atomic_store(&gSpvTrimArmed, 0);
     atomic_store(&gSpvAdded, 0);
     NSString *dirCopy = [dir copy];
@@ -486,7 +513,7 @@ static void nvmtl_spvcache_trim_async(NSString *dir) {
       locale_t nvPrevLocale = uselocale(LC_C_LOCALE);
       @try {
         char dirc[PATH_MAX];
-        if ([dirCopy getFileSystemRepresentation:dirc maxLength:sizeof dirc]) nvmtl_spvcache_trim_now(dirc);
+        if ([dirCopy getFileSystemRepresentation:dirc maxLength:sizeof dirc]) nvmtl_spvcache_trim_now_ex(dirc, startupOnly);
         else nvlog("spvcache: trim ABANDONED - no fs representation for the cache directory");
       } @catch (NSException *x) {
         nvlog("spvcache: trim ABANDONED for this process - %s: %s (patch_fsrep.py)",
@@ -616,6 +643,10 @@ static void nvmtl_spvcache_drop_stale(const char *dirc) {
         nvlog("spvcache: stale-tag sweep SKIPPED - the translator has no cache tag yet; nothing was deleted");
         return;
     }
+    /* nitro-perf v16: per-build stamp skips redundant O(N) readdir sweeps on every launched process. */
+    char stamp[1200];
+    const BOOL haveStamp = snprintf(stamp, sizeof stamp, "%s/.swept.%s", dirc, gXlateBuildTag) < (int)sizeof stamp;
+    if (haveStamp && access(stamp, F_OK) == 0) return;
     // Every process shares this folder unless it names its own cache, and each process's modes (canonical pointers,
     // argument-buffer samplers, an application profile's translator switches) give its entries a different tag. Only
     // entries from another translator BUILD are stale; an entry of the same build in another mode belongs to a process
@@ -632,6 +663,13 @@ static void nvmtl_spvcache_drop_stale(const char *dirc) {
     const struct dirent *de;
     while ((de = readdir(eh)) != NULL) {
         const size_t n = strlen(de->d_name);
+        if (strncmp(de->d_name, ".swept.", 7) == 0) {
+            if (strcmp(de->d_name + 7, gXlateBuildTag) != 0) {
+                char oldStamp[1200];
+                if (snprintf(oldStamp, sizeof oldStamp, "%s/%s", dirc, de->d_name) < (int)sizeof oldStamp) (void)unlink(oldStamp);
+            }
+            continue;
+        }
         if (n < 7 || strcmp(de->d_name + n - 7, ".c3.spv") != 0) continue;   /* not one of ours */
         if (nvmtl_spvcache_same_build(de->d_name, gXlateBuildTag)) { kept++; continue; }
         char full[1200];
@@ -641,12 +679,16 @@ static void nvmtl_spvcache_drop_stale(const char *dirc) {
         if (unlink(full) == 0) { gone++; freed += sz; } else failed++;
     }
     closedir(eh);
+    if (haveStamp && !failed) nvmtl_cache_stamp_touch(stamp);
     if (gone || failed)
         nvlog("spvcache: dropped %lu entries / %llu MiB left by earlier drivers (%lu of build %s kept, %lu could not be removed)",
               gone, freed >> 20, kept, gXlateBuildTag, failed);
 }
 static void nvmtl_aircache_drop_stale_idx(const char *dirc) {
     if (!dirc || !strcmp(gXlateBuildTag, "untagged")) return;
+    char stamp[1200];
+    const BOOL haveStamp = snprintf(stamp, sizeof stamp, "%s/.swept-idx.%s", dirc, gXlateBuildTag) < (int)sizeof stamp;
+    if (haveStamp && access(stamp, F_OK) == 0) return;
     DIR *eh = opendir(dirc);
     if (!eh) return;
     const size_t bn = strlen(gXlateBuildTag);
@@ -654,6 +696,13 @@ static void nvmtl_aircache_drop_stale_idx(const char *dirc) {
     const struct dirent *de;
     while ((de = readdir(eh)) != NULL) {
         const size_t n = strlen(de->d_name);
+        if (strncmp(de->d_name, ".swept-idx.", 11) == 0) {
+            if (strcmp(de->d_name + 11, gXlateBuildTag) != 0) {
+                char oldStamp[1200];
+                if (snprintf(oldStamp, sizeof oldStamp, "%s/%s", dirc, de->d_name) < (int)sizeof oldStamp) (void)unlink(oldStamp);
+            }
+            continue;
+        }
         if (n < 12 || strncmp(de->d_name, "idx2-", 5) != 0 || strcmp(de->d_name + n - 6, ".plist") != 0) continue;
         BOOL same = NO;
         for (const char *at = strstr(de->d_name, gXlateBuildTag); at; at = strstr(at + 1, gXlateBuildTag))
@@ -664,6 +713,7 @@ static void nvmtl_aircache_drop_stale_idx(const char *dirc) {
         if (unlink(full) == 0) gone++; else failed++;
     }
     closedir(eh);
+    if (haveStamp && !failed) nvmtl_cache_stamp_touch(stamp);
     if (gone || failed)
         nvlog("aircache: dropped %lu stale idx2-*.plist entries (%lu of build %s kept, %lu failed)", gone, kept, gXlateBuildTag, failed);
 }

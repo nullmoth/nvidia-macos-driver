@@ -429,9 +429,14 @@ static void nvmtl_hz_slot_bound(nvk_cmdbuf *c, nvmtl_bindtable *t, uint32_t set,
 // untracked: Metal does not order this resource between encoders (its hazardTrackingMode, or CPU-written constants
 // such as the setBytes ring that no GPU command writes); the slot adds nothing to the model.
 int nvmtl_hz_bind_texture(nvk_cmdbuf *c, const nvk_image *im, int untracked, uint32_t set, uint32_t index, void *view)
-{ nvmtl_hz_pend_res(c, im, 2, untracked != 0); int r = nvmtl_vk_bind_texture_view(c, set, index, view); nvmtl_hz_pend_clear(c); return r; }
+{ nvmtl_hz_pend_res(c, im, 2, untracked != 0); int r = nvmtl_vk_bind_texture_view_im(c, set, index, view, (nvk_image *)im); nvmtl_hz_pend_clear(c); return r; }
 int nvmtl_hz_bind_storage(nvk_cmdbuf *c, const nvk_image *im, int untracked, uint32_t set, uint32_t index, void *view)
-{ nvmtl_hz_pend_res(c, im, 2, untracked != 0); int r = nvmtl_vk_bind_storage_view(c, set, index, view); nvmtl_hz_pend_clear(c); return r; }
+{
+    if (!view && set < 2 && index < NVMTL_NSTEX && !c->fx.nstor &&
+        (!c->table || ((const nvmtl_bindtable *)c->table)->s[set][NVMTL_STEX_BASE + index].kind == NVMTL_SLOT_NONE))
+        return 0;
+    nvmtl_hz_pend_res(c, im, 2, untracked != 0); int r = nvmtl_vk_bind_storage_view(c, set, index, view); nvmtl_hz_pend_clear(c); return r;
+}
 int nvmtl_hz_bind_texel(nvk_cmdbuf *c, const nvk_image *im, int untracked, uint32_t set, uint32_t index, void *view, int storage)
 { nvmtl_hz_pend_res(c, im, 2, untracked != 0); int r = nvmtl_vk_bind_texel_view(c, set, index, view, storage); nvmtl_hz_pend_clear(c); return r; }
 // nvmtl_vk_bind_buffer itself names the buffer (any caller); this only says whether it is untracked.

@@ -70,6 +70,9 @@ jobs:
             test_fc_spec_plugin.py \
             test_vram_park_hold.py \
             test_vram_pool.c \
+            test_dset_cache.c \
+            test_nvrm_boost_async.py \
+            test_cache_stamps.py \
             test_stream_uncached.py \
             test_security_hardening.py \
             test_warn_ceiling.py

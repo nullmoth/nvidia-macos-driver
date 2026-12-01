@@ -144,8 +144,56 @@ static BOOL nvmtl_ws_pageoff_skip_on(void) {
 }
 // What one WindowServer command buffer holds: the surfaces it marked pending in the kernel, and the textures whose shared
 // VRAM its commit marked newest. early is fixed at commit (nvmtl_ws_surface_wait): the marks are released part by part.
-@interface NVMTLSurfaceHolds : NSObject { @public NSMutableSet *ids; NSSet *dirtied; NSMutableDictionary<NSNumber *, NSNumber *> *commitSeeds; uint32_t commitPoGen; BOOL early; } @end
+// nitro-perf v16: inline small-buffer storage (<=16 textures/seeds) avoids 4+ NSMutableDictionary/NSMutableSet/NSNumber
+// allocations on every WindowServer frame while preserving unbounded overflow containers for large commits.
+#define NVMTL_WS_HOLDS_INLINE 16u
+@interface NVMTLSurfaceHolds : NSObject {
+    @public
+    NSMutableSet *ids;
+    NSMutableSet *dirtiedOverflow;
+    NSMutableDictionary<NSNumber *, NSNumber *> *commitSeedsOverflow;
+    void *dirtiedInline[NVMTL_WS_HOLDS_INLINE];
+    uint64_t seedKeysInline[NVMTL_WS_HOLDS_INLINE];
+    uint32_t seedValsInline[NVMTL_WS_HOLDS_INLINE];
+    uint32_t commitPoGen;
+    uint8_t nDirtiedInline, nSeedsInline;
+    BOOL early;
+} @end
 @implementation NVMTLSurfaceHolds @end
+static inline void nvmtl_ws_holds_add_dirtied(NVMTLSurfaceHolds *h, NVMTLTexture *t) {
+    void *p = (__bridge void *)t;
+    for (uint8_t i = 0; i < h->nDirtiedInline; i++) if (h->dirtiedInline[i] == p) return;
+    if (h->nDirtiedInline < NVMTL_WS_HOLDS_INLINE) { h->dirtiedInline[h->nDirtiedInline++] = p; return; }
+    if (!h->dirtiedOverflow) h->dirtiedOverflow = [NSMutableSet new];
+    [h->dirtiedOverflow addObject:t];
+}
+static inline BOOL nvmtl_ws_holds_is_dirtied(NVMTLSurfaceHolds *h, NVMTLTexture *t) {
+    void *p = (__bridge void *)t;
+    for (uint8_t i = 0; i < h->nDirtiedInline; i++) if (h->dirtiedInline[i] == p) return YES;
+    return h->dirtiedOverflow ? [h->dirtiedOverflow containsObject:t] : NO;
+}
+static inline void nvmtl_ws_holds_set_seed(NVMTLSurfaceHolds *h, uint64_t key, uint32_t seed) {
+    for (uint8_t i = 0; i < h->nSeedsInline; i++) if (h->seedKeysInline[i] == key) return;
+    if (h->nSeedsInline < NVMTL_WS_HOLDS_INLINE) {
+        h->seedKeysInline[h->nSeedsInline] = key;
+        h->seedValsInline[h->nSeedsInline] = seed;
+        h->nSeedsInline++;
+        return;
+    }
+    if (!h->commitSeedsOverflow) h->commitSeedsOverflow = [NSMutableDictionary new];
+    NSNumber *k = @(key);
+    if (!h->commitSeedsOverflow[k]) h->commitSeedsOverflow[k] = @(seed);
+}
+static inline BOOL nvmtl_ws_holds_get_seed(NVMTLSurfaceHolds *h, uint64_t key, uint32_t *seedOut) {
+    for (uint8_t i = 0; i < h->nSeedsInline; i++) {
+        if (h->seedKeysInline[i] == key) { *seedOut = h->seedValsInline[i]; return YES; }
+    }
+    if (h->commitSeedsOverflow) {
+        NSNumber *v = h->commitSeedsOverflow[@(key)];
+        if (v) { *seedOut = v.unsignedIntValue; return YES; }
+    }
+    return NO;
+}
 // A texture whose part has landed while its surface is still held, published by the holder that releases it last.
 // dirtied: the commit marked its VRAM newest, so publication is bookkeeping only (nvmtlSurfaceOutDirtied:).
 @interface NVMTLDeferredPublication : NSObject { @public NVMTLTexture *texture; BOOL dirtied, hasCommitSnap; uint32_t commitPoGen, commitSeed; __weak NVMTLCommandBuffer *owner; } @end
@@ -255,7 +303,11 @@ static void nvmtl_ws_mark_pending(NVMTLCommandBuffer *cb) {
     if (!ids) return;
     NVMTLSurfaceHolds *holds = [NVMTLSurfaceHolds new];
     holds->ids = ids; holds->early = nvmtl_ws_surface_wait();
-    NSMutableDictionary<NSNumber *, NSNumber *> *fusedEpoch = nil;
+    /* Stack-backed dedup tables for the common <=32 surface/plane commit; zero NSMutableDictionary/NSNumber heap churn. */
+    uint64_t markKeys[32]; int markVals[32]; unsigned nMark = 0;
+    uint32_t fusedSids[32]; uint64_t fusedEpochs[32]; unsigned nFused = 0;
+    NSMutableDictionary<NSNumber *, NSNumber *> *markedOverflow = nil;
+    NSMutableDictionary<NSNumber *, NSNumber *> *fusedOverflow = nil;
     if (holds->early) {
         // One kernel mark per surface plane per commit. A surface that several parts of this command buffer write, or
         // that several textures (views, planes' wrappers) share, was marked once for each of them, back to back with no
@@ -264,44 +316,57 @@ static void nvmtl_ws_mark_pending(NVMTLCommandBuffer *cb) {
         const BOOL fused = nvmtl_ws_dirty_mark_fused();
         const uint32_t poGen = nvmtl_ws_pageoff_skip_on() ? nvmtl_surf_meta_pageoff_gen() : 0u;
         holds->commitPoGen = poGen;
-        NSMutableSet *dirtied = [NSMutableSet new];
-        NSMutableDictionary<NSNumber *, NSNumber *> *marked = [NSMutableDictionary new];
-        NSMutableDictionary<NSNumber *, NSNumber *> *commitSeeds = poGen ? [NSMutableDictionary new] : nil;
-        if (fused) fusedEpoch = [NSMutableDictionary new];
         for (NVMTLSubmissionPart *part in cb->_parts) {
             if (![part isKindOfClass:[NVMTLSubmissionPart class]]) continue;
             for (NVMTLTexture *t in part->surfaces) {
                 if (!t->_surf || !t->_vramOn) continue;
                 const uint32_t sid = (uint32_t)IOSurfaceGetID(t->_surf), plane = (uint32_t)t->_plane;
-                NSNumber *key = @(((uint64_t)sid << 8) | (plane & 0xffu)), *done = marked[key];
-                if (!done) {
-                    NSNumber *sidKey = @(sid);
-                    if (fused && !fusedEpoch[sidKey]) {
-                        const uint64_t relBefore = atomic_load_explicit(&g_ws_rel_epoch, memory_order_acquire);
-                        const int rc = nvmtl_vk_surface_dirty_and_mark(sid, plane);
-                        done = @(rc);
-                        if (rc == 0) fusedEpoch[sidKey] = @(relBefore);
-                    } else {
-                        done = @(nvmtl_vk_surface_dirty(sid, plane));
-                    }
-                    marked[key] = done;
+                const uint64_t key = ((uint64_t)sid << 8) | (plane & 0xffu);
+                BOOL haveRc = NO; int rc = 0;
+                for (unsigned k = 0; k < nMark; k++) if (markKeys[k] == key) { rc = markVals[k]; haveRc = YES; break; }
+                if (!haveRc && markedOverflow) {
+                    NSNumber *ov = markedOverflow[@(key)];
+                    if (ov) { rc = ov.intValue; haveRc = YES; }
                 }
-                if (!done.intValue) {
-                    [dirtied addObject:t];
-                    if (commitSeeds && !commitSeeds[key]) commitSeeds[key] = @(IOSurfaceGetSeed(t->_surf));
+                if (!haveRc) {
+                    BOOL haveFused = NO;
+                    if (fused) {
+                        for (unsigned k = 0; k < nFused; k++) if (fusedSids[k] == sid) { haveFused = YES; break; }
+                        if (!haveFused && fusedOverflow && fusedOverflow[@(sid)]) haveFused = YES;
+                    }
+                    if (fused && !haveFused) {
+                        const uint64_t relBefore = atomic_load_explicit(&g_ws_rel_epoch, memory_order_acquire);
+                        rc = nvmtl_vk_surface_dirty_and_mark(sid, plane);
+                        if (rc == 0) {
+                            if (nFused < 32u) { fusedSids[nFused] = sid; fusedEpochs[nFused] = relBefore; nFused++; }
+                            else { if (!fusedOverflow) fusedOverflow = [NSMutableDictionary new]; fusedOverflow[@(sid)] = @(relBefore); }
+                        }
+                    } else {
+                        rc = nvmtl_vk_surface_dirty(sid, plane);
+                    }
+                    if (nMark < 32u) { markKeys[nMark] = key; markVals[nMark] = rc; nMark++; }
+                    else { if (!markedOverflow) markedOverflow = [NSMutableDictionary new]; markedOverflow[@(key)] = @(rc); }
+                }
+                if (!rc) {
+                    nvmtl_ws_holds_add_dirtied(holds, t);
+                    if (poGen) nvmtl_ws_holds_set_seed(holds, key, (uint32_t)IOSurfaceGetSeed(t->_surf));
                 }
             }
         }
-        holds->dirtied = dirtied;
-        holds->commitSeeds = commitSeeds;
     }
     @synchronized (nvmtl_ws_lock()) {
         if (!nvmtl_ws_pending_holds) nvmtl_ws_pending_holds = [NSCountedSet new];
         for (NSNumber *n in ids) {
             [nvmtl_ws_pending_holds addObject:n];
-            NSNumber *fe = fusedEpoch ? fusedEpoch[n] : nil;
-            if (!fe || nvmtl_ws_sid_released_since(n.unsignedIntValue, fe.unsignedLongLongValue))
-                nvmtl_ws_mark(n.unsignedIntValue, YES);
+            const uint32_t sid = n.unsignedIntValue;
+            BOOL hasFe = NO; uint64_t feVal = 0;
+            for (unsigned k = 0; k < nFused; k++) if (fusedSids[k] == sid) { hasFe = YES; feVal = fusedEpochs[k]; break; }
+            if (!hasFe && fusedOverflow) {
+                NSNumber *fe = fusedOverflow[n];
+                if (fe) { hasFe = YES; feVal = fe.unsignedLongLongValue; }
+            }
+            if (!hasFe || nvmtl_ws_sid_released_since(sid, feVal))
+                nvmtl_ws_mark(sid, YES);
         }
     }
     objc_setAssociatedObject(cb, nvmtl_ws_marks_key, holds, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
@@ -315,24 +380,35 @@ static void nvmtl_ws_mark_pending(NVMTLCommandBuffer *cb) {
 static NSArray *nvmtl_ws_part_landed(NVMTLCommandBuffer *cb, NSUInteger index, NSMutableArray *settled) {
     NVMTLSubmissionPart *part = cb->_parts[index];
     NVMTLSurfaceHolds *holds = objc_getAssociatedObject(cb, nvmtl_ws_marks_key);
-    NSMutableArray *publish = [NSMutableArray new];
-    if (!holds || !holds->early) { for (NVMTLTexture *t in part->surfaces) [publish addObject:t]; return publish; }
-    NSMutableArray *last = [NSMutableArray new];
+    if (!holds || !holds->early) {
+        if (!part->surfaces.count) return nil;
+        NSMutableArray *publish = [NSMutableArray arrayWithCapacity:part->surfaces.count];
+        for (NVMTLTexture *t in part->surfaces) [publish addObject:t];
+        return publish;
+    }
+    NSMutableArray *publish = nil;
+    uint32_t lastInline[16]; unsigned nLast = 0;
+    NSMutableArray *lastOverflow = nil;
     for (NVMTLTexture *t in part->surfaces) {
-        if (!t->_surf) { [publish addObject:t]; continue; }
+        if (!t->_surf) { if (!publish) publish = [NSMutableArray new]; [publish addObject:t]; continue; }
         const uint32_t sid = (uint32_t)IOSurfaceGetID(t->_surf);
-        NSNumber *cs = holds->commitSeeds ? holds->commitSeeds[@(((uint64_t)sid << 8) | ((uint64_t)t->_plane & 0xffu))] : nil;
+        uint32_t cseed = 0;
+        const BOOL hasSnap = holds->commitPoGen ? nvmtl_ws_holds_get_seed(holds, ((uint64_t)sid << 8) | ((uint64_t)t->_plane & 0xffu), &cseed) : NO;
         // deferred before the release below, so the release that turns out to be the last one publishes it
-        nvmtl_ws_defer(cb, t, [holds->dirtied containsObject:t], sid, holds->commitPoGen, cs ? cs.unsignedIntValue : 0u, cs != nil);
+        nvmtl_ws_defer(cb, t, nvmtl_ws_holds_is_dirtied(holds, t), sid, holds->commitPoGen, cseed, hasSnap);
         BOOL later = NO;
         for (NSUInteger i = index + 1; i < cb->_parts.count && !later; i++) {
             NVMTLSubmissionPart *next = cb->_parts[i];
             if (![next isKindOfClass:[NVMTLSubmissionPart class]]) continue;
             for (NVMTLTexture *other in next->surfaces) if (other->_surf && (uint32_t)IOSurfaceGetID(other->_surf) == sid) { later = YES; break; }
         }
-        if (!later) [last addObject:@(sid)];
+        if (!later) {
+            if (nLast < 16u) lastInline[nLast++] = sid;
+            else { if (!lastOverflow) lastOverflow = [NSMutableArray new]; [lastOverflow addObject:@(sid)]; }
+        }
     }
-    for (NSNumber *n in last) nvmtl_ws_release(holds, n.unsignedIntValue, settled);
+    for (unsigned k = 0; k < nLast; k++) nvmtl_ws_release(holds, lastInline[k], settled);
+    for (NSNumber *n in lastOverflow) nvmtl_ws_release(holds, n.unsignedIntValue, settled);
     return publish;
 }
 // The command buffer has finished (or failed): every hold it still has is released, and what was waiting is published.
@@ -350,12 +426,22 @@ static void nvmtl_surface_finish_writes(NVMTLCommandBuffer *cb) {
     os_unfair_lock_lock(&g_surf_writers_lock);
     NSMutableDictionary *writes = [nvmtl_surface_writers objectForKey:cb->_queue];
     if (writes) {
-        for (id key in [writes.allKeys copy]) {
+        id __unsafe_unretained deadInline[16]; unsigned nDead = 0;
+        NSMutableArray *deadOverflow = nil;
+        for (id key in writes) {
             NVMTLPendingSurfaceWrite *write = writes[key];
             if (!write->buffer || write->buffer == cb) {
-                [writes removeObjectForKey:key];
-                if (g_surf_writers_entries > 0) g_surf_writers_entries--;
+                if (nDead < 16u) deadInline[nDead++] = key;
+                else { if (!deadOverflow) deadOverflow = [NSMutableArray new]; [deadOverflow addObject:key]; }
             }
+        }
+        for (unsigned k = 0; k < nDead; k++) {
+            [writes removeObjectForKey:deadInline[k]];
+            if (g_surf_writers_entries > 0) g_surf_writers_entries--;
+        }
+        for (id key in deadOverflow) {
+            [writes removeObjectForKey:key];
+            if (g_surf_writers_entries > 0) g_surf_writers_entries--;
         }
         if (!writes.count) [nvmtl_surface_writers removeObjectForKey:cb->_queue];
         atomic_store_explicit(&g_surf_writers_count, g_surf_writers_entries, memory_order_release);

@@ -767,6 +767,8 @@ class NVRMNVDAFramebuffer : public IOFramebuffer {
     IORecursiveLock *fHeadFlipLock = nullptr;
     unsigned    fFlipCacheN = 0, fFlipCount = 0, fFlipRejects = 0, fFlipEvict = 0;
     struct NvKmsKapiSurface *fFrontSurf = nullptr;
+    struct NvKmsKapiRequestedModeSetConfig *fFlipCfg = nullptr;
+    struct NvKmsKapiModeSetReplyConfig *fFlipRep = nullptr;
     static inline volatile SInt32 sFlipLatched[8] = {};
     bool flipToMemory(struct NvKmsKapiMemory *mem, unsigned w, unsigned h, unsigned pitch, int *rcOut, bool pure = false, UInt64 cookie = 0);
     bool fSubmissionSeen = false, fSubmissionFaulted = false;
@@ -2571,11 +2573,13 @@ bool NVRMNVDAFramebuffer::reflip()
     NVRMDisplayGate gate; if (!gate.valid()) return false;
     if (!fKms || !fDev || !fSurf) return false;
     struct NvKmsKapiSurface *front = fFrontSurf ? fFrontSurf : fSurf;
-    struct NvKmsKapiRequestedModeSetConfig *cfg =
-        (struct NvKmsKapiRequestedModeSetConfig *)IOMalloc(sizeof *cfg);
-    struct NvKmsKapiModeSetReplyConfig *rep =
-        (struct NvKmsKapiModeSetReplyConfig *)IOMalloc(sizeof *rep);
-    if (!cfg || !rep) { if (cfg) IOFree(cfg, sizeof *cfg); if (rep) IOFree(rep, sizeof *rep); return false; }
+    if (!fFlipCfg)
+        fFlipCfg = (struct NvKmsKapiRequestedModeSetConfig *)IOMalloc(sizeof *fFlipCfg);
+    if (!fFlipRep)
+        fFlipRep = (struct NvKmsKapiModeSetReplyConfig *)IOMalloc(sizeof *fFlipRep);
+    struct NvKmsKapiRequestedModeSetConfig *cfg = fFlipCfg;
+    struct NvKmsKapiModeSetReplyConfig *rep = fFlipRep;
+    if (!cfg || !rep) return false;
     nvu_zero(cfg, sizeof *cfg); nvu_zero(rep, sizeof *rep);
     cfg->headsMask = 1u << fHead;
     struct NvKmsKapiHeadRequestedConfig *hr = &cfg->headRequestedConfig[fHead];
@@ -2595,7 +2599,6 @@ bool NVRMNVDAFramebuffer::reflip()
         lr->flags.dstXYChanged = lr->flags.dstWHChanged = NV_TRUE;
     NvBool ok = submitConfig(cfg, rep, NV_TRUE);
     fReflipRc = ok ? (int)rep->flipResult : -1;
-    IOFree(cfg, sizeof *cfg); IOFree(rep, sizeof *rep);
     return ok ? true : false;
 }
 // A table whose every entry is zero would black the panel for as long as it stays applied. macOS sends one when a
@@ -2824,11 +2827,13 @@ bool NVRMNVDAFramebuffer::cursorApply(bool imageChanged)
 {
     NVRMDisplayGate gate; if (!gate.valid()) return false;
     if (!fKms || !fDev || !fCurSurf || !fModeSet) return false;
-    struct NvKmsKapiRequestedModeSetConfig *cfg =
-        (struct NvKmsKapiRequestedModeSetConfig *)IOMalloc(sizeof *cfg);
-    struct NvKmsKapiModeSetReplyConfig *rep =
-        (struct NvKmsKapiModeSetReplyConfig *)IOMalloc(sizeof *rep);
-    if (!cfg || !rep) { if (cfg) IOFree(cfg, sizeof *cfg); if (rep) IOFree(rep, sizeof *rep); return false; }
+    if (!fFlipCfg)
+        fFlipCfg = (struct NvKmsKapiRequestedModeSetConfig *)IOMalloc(sizeof *fFlipCfg);
+    if (!fFlipRep)
+        fFlipRep = (struct NvKmsKapiModeSetReplyConfig *)IOMalloc(sizeof *fFlipRep);
+    struct NvKmsKapiRequestedModeSetConfig *cfg = fFlipCfg;
+    struct NvKmsKapiModeSetReplyConfig *rep = fFlipRep;
+    if (!cfg || !rep) return false;
     nvu_zero(cfg, sizeof *cfg); nvu_zero(rep, sizeof *rep);
     cfg->headsMask = 1u << fHead;
     cfg->headRequestedConfig[fHead].modeSetConfig.bActive = NV_TRUE;
@@ -2870,7 +2875,6 @@ bool NVRMNVDAFramebuffer::cursorApply(bool imageChanged)
               fCurApplies, (unsigned)ok, fCurRc, (int)x, (int)y, (unsigned)visible);
     fCurApplies++;
     bool success = ok && rep->flipResult == NV_KMS_FLIP_RESULT_SUCCESS;
-    IOFree(cfg, sizeof *cfg); IOFree(rep, sizeof *rep);
     return success;
 }
 static bool nvrmPackCursor(UInt32 *dst, unsigned dim, const UInt32 *src,
@@ -3536,6 +3540,8 @@ IOReturn NVRMNVDAFramebuffer::getAppleSense(IOIndex connectIndex, UInt32 *senseT
 
 void NVRMNVDAFramebuffer::free()
 {
+    if (fFlipCfg) { IOFree(fFlipCfg, sizeof *fFlipCfg); fFlipCfg = nullptr; }
+    if (fFlipRep) { IOFree(fFlipRep, sizeof *fFlipRep); fFlipRep = nullptr; }
     if (fFlipCacheLock) { IOSimpleLockFree(fFlipCacheLock); fFlipCacheLock = nullptr; }
     if (fHeadFlipLock) { IORecursiveLockFree(fHeadFlipLock); fHeadFlipLock = nullptr; }
     if (fCurStateLock) { IOSimpleLockFree(fCurStateLock); fCurStateLock = nullptr; }
@@ -5726,11 +5732,13 @@ bool NVRMNVDAFramebuffer::flipToMemory(struct NvKmsKapiMemory *mem, unsigned w, 
             IOSimpleLockUnlockEnableInterrupt(fFlipCacheLock, state);
         }
     }
-    struct NvKmsKapiRequestedModeSetConfig *cfg =
-        (struct NvKmsKapiRequestedModeSetConfig *)IOMalloc(sizeof *cfg);
-    struct NvKmsKapiModeSetReplyConfig *rep =
-        (struct NvKmsKapiModeSetReplyConfig *)IOMalloc(sizeof *rep);
-    if (!cfg || !rep) { if (cfg) IOFree(cfg, sizeof *cfg); if (rep) IOFree(rep, sizeof *rep); return false; }
+    if (!fFlipCfg)
+        fFlipCfg = (struct NvKmsKapiRequestedModeSetConfig *)IOMalloc(sizeof *fFlipCfg);
+    if (!fFlipRep)
+        fFlipRep = (struct NvKmsKapiModeSetReplyConfig *)IOMalloc(sizeof *fFlipRep);
+    struct NvKmsKapiRequestedModeSetConfig *cfg = fFlipCfg;
+    struct NvKmsKapiModeSetReplyConfig *rep = fFlipRep;
+    if (!cfg || !rep) return false;
     nvu_zero(cfg, sizeof *cfg); nvu_zero(rep, sizeof *rep);
     cfg->headsMask = 1u << fHead;
     struct NvKmsKapiHeadRequestedConfig *hr = &cfg->headRequestedConfig[fHead];
@@ -5763,7 +5771,6 @@ bool NVRMNVDAFramebuffer::flipToMemory(struct NvKmsKapiMemory *mem, unsigned w, 
     // IN_PROGRESS on a refusal is the previous flip still on its way (submitConfig's late path, or NVKMS's own answer
     // to a flip over an outstanding one): the caller keeps its frame and presents the next.
     int rc = ok ? (int)rep->flipResult : rep->flipResult == NV_KMS_FLIP_RESULT_IN_PROGRESS ? (int)NV_KMS_FLIP_RESULT_IN_PROGRESS : -1;
-    IOFree(cfg, sizeof *cfg); IOFree(rep, sizeof *rep);
     if (rcOut) *rcOut = rc;
     const bool accepted = ok && rc == NV_KMS_FLIP_RESULT_SUCCESS;
     if (accepted) fFrontSurf = surf;

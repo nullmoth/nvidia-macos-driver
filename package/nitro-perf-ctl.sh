@@ -7,13 +7,14 @@ PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin; export PATH
 cmd="${1:-status}"
 
 show_status() {
-  echo "=== nitro-perf v2 Live Telemetry ==="
+  echo "=== nitro-perf v16 Live Telemetry ==="
   echo "-- 144 Hz Micro-Stutter Profiler (NVRMFB) --"
-  sysctl -n debug.nvrmfb_frame_stats 2>/dev/null || echo "(reboot into nitro-perf v2 to activate frame profiler)"
+  sysctl -n debug.nvrmfb_frame_stats 2>/dev/null || echo "(reboot into nitro-perf v16 to activate frame profiler)"
   echo "-- Display Flip & VRAM Recycle Pool --"
   sysctl debug.nvrmfb_flip_latch_deferred debug.nvrmfb_flip_latch_waits debug.nvrmfb_flip_latch_late \
          debug.nvrmfb_flip_us_sum debug.nvrmfb_flip_n debug.nvrmfb_flip_us_max \
-         debug.nvrmfb_vram_pool_hits debug.nvrmfb_vram_pool_misses debug.nvrmfb_vram_pool_bytes 2>/dev/null || true
+         debug.nvrmfb_vram_pool_hits debug.nvrmfb_vram_pool_misses debug.nvrmfb_vram_pool_bytes \
+         debug.nvrmfb_vram_pool_drains debug.nvrmfb_vram_offgate_allocs 2>/dev/null || true
   echo "-- GPU Power, Dynamic Boost & Boost Daemon --"
   sysctl debug.nvrm_tgp_enable debug.nvrm_tgp_ac debug.nvrm_tgp_state debug.nvrm_tgp_last_status \
          debug.nvrm_kms_timer_fast debug.nvrm_evt_wakes debug.nvaccel_pageoff_unlocked_wait \
