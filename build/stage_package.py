@@ -27,6 +27,8 @@ FRAMEBUFFER = Path("Library/Extensions/NVRMFB.kext")
 NVRM = Path("Library/Extensions/NVRM.kext")
 AGDC = Path("Library/Extensions/NVRMAGDC.kext")
 ACCEL = {v: Path("Library/NullMoth/kexts") / v / "NVAccel.kext" for v in ("15", "26")}
+ACTIVE_ACCEL = Path("Library/Extensions/NVAccel.kext")
+NATIVE_GLD = "NVKZinkGLDriver"
 MINECRAFT = RUNTIME / "minecraft"
 WINE = RUNTIME / "wine"
 VIDEO_RECORDS = RUNTIME / "video"
@@ -88,6 +90,26 @@ def bundle(path, executable):
     require(info.get("CFBundleExecutable") == executable, "unexpected bundle executable: " + str(path))
 
 
+def native_gld_metadata(info):
+    personalities = info.get("IOKitPersonalities", {})
+    accelerator = {**personalities.get("NVAccel", {}), "IOGLBundleName": NATIVE_GLD}
+    return {**info, "IOKitPersonalities": {**personalities, "NVAccel": accelerator}}
+
+
+def validate_native_gld(root):
+    if not (root / "Library/GPUBundles" / f"{NATIVE_GLD}.bundle").is_dir():
+        return
+    for path in (ACTIVE_ACCEL, *ACCEL.values()):
+        plist = root / path / "Contents/Info.plist"
+        regular(plist)
+        info = plistlib.loads(plist.read_bytes())
+        driver = info.get("IOKitPersonalities", {}).get("NVAccel", {})
+        require(driver.get("IOGLBundleName") == NATIVE_GLD, f"Native Zink selection missing from {path}")
+    probe = root / RUNTIME / "zink/gld_bundle_probe"
+    regular(probe)
+    require(os.access(probe, os.X_OK), "Native GLD lookup checker is not executable")
+
+
 def preserve_kext_release_metadata(target, original):
     """Retain fork personalities while carrying the matched release's identity."""
     target_plist = target / "Contents/Info.plist"
@@ -106,6 +128,12 @@ def preserve_kext_release_metadata(target, original):
         dependencies = dict(current.get("OSBundleLibraries", {}))
         dependencies.update(release["OSBundleLibraries"])
         merged["OSBundleLibraries"] = dependencies
+    if release.get("CFBundleIdentifier") == "com.nullmoth.NVAccel":
+        driver = release.get("IOKitPersonalities", {}).get("NVAccel", {})
+        if driver.get("IOGLBundleName") == NATIVE_GLD:
+            require("NVAccel" in current.get("IOKitPersonalities", {}),
+                    "replacement accelerator is missing its NVIDIA personality")
+            merged = native_gld_metadata(merged)
     if merged != current:
         target_plist.write_bytes(plistlib.dumps(merged, sort_keys=False))
         run("codesign", "--force", "--sign", "-", "--timestamp=none", target)
@@ -529,7 +557,7 @@ def stage(args):
             shutil.rmtree(destination)
             shutil.copytree(accelerator, destination, symlinks=True)
         if accelerators["26"]:
-            active = work / "Library/Extensions/NVAccel.kext"
+            active = work / ACTIVE_ACCEL
             if active.exists():
                 bundle(active, "NVAccel")
                 shutil.rmtree(active)
@@ -545,7 +573,7 @@ def stage(args):
         replace_file(plist, work / FRAMEBUFFER / "Contents/Info.plist")
         # Build templates and reused bundles may carry older versions. Keep
         # per-OS release metadata without replacing the fork's personalities.
-        for relative in (*ACCEL.values(), NVRM, FRAMEBUFFER, AGDC, Path("Library/Extensions/NVAccel.kext")):
+        for relative in (*ACCEL.values(), NVRM, FRAMEBUFFER, AGDC, ACTIVE_ACCEL):
             if (work / relative).is_dir() and (base / relative).is_dir():
                 preserve_kext_release_metadata(work / relative, base / relative)
         for source, relative in replacements:
@@ -601,6 +629,7 @@ def stage(args):
         for name in ("install.sh", "uninstall.sh"):
             (work / name).chmod(0o755)
         validate_links(work)
+        validate_native_gld(work)
         write_manifest(work)
         require(not output.exists() and not output.is_symlink(), "output appeared while staging; refusing to replace it")
         work.rename(output)

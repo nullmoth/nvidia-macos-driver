@@ -265,15 +265,39 @@ class StagePackage(unittest.TestCase):
     def test_both_os_accelerators_are_replaced_and_have_independent_manifests(self):
         self.args.accel_15 = self.make_bundle(self.build / "15/NVAccel.kext", "NVAccel", b"Sequoia accelerator")
         self.args.accel_26 = self.make_bundle(self.build / "26/NVAccel.kext", "NVAccel", b"Tahoe accelerator")
-        self.make_bundle(self.base / "Library/Extensions/NVAccel.kext", "NVAccel", b"old active accelerator")
+        self.make_bundle(self.base / STAGE.ACTIVE_ACCEL, "NVAccel", b"old active accelerator")
+        self.make_bundle(self.base / "Library/GPUBundles/NVKZinkGLDriver.bundle", "NVKZinkGLDriver", b"native GLD")
+        self.put(self.base / STAGE.RUNTIME / "zink/gld_bundle_probe", b"lookup checker").chmod(0o755)
+        accelerators = (STAGE.ACTIVE_ACCEL, *STAGE.ACCEL.values())
+        for relative in accelerators:
+            path = self.base / relative / "Contents/Info.plist"
+            data = plistlib.loads(path.read_bytes())
+            data["IOKitPersonalities"] = {"NVAccel": {"IOGLBundleName": "NVKZinkGLDriver"}}
+            path.write_bytes(plistlib.dumps(data))
+        for target in (self.args.accel_15, self.args.accel_26):
+            path = target / "Contents/Info.plist"
+            data = plistlib.loads(path.read_bytes())
+            data["IOKitPersonalities"] = {"NVAccel": {"IOClass": "NVAccel", "IOMatchCategory": "new match"}}
+            path.write_bytes(plistlib.dumps(data))
         self.seal_base()
         self.stage()
         for major, expected in (("15", b"Sequoia accelerator"), ("26", b"Tahoe accelerator")):
             self.assertEqual((self.output / STAGE.ACCEL[major] / "Contents/MacOS/NVAccel").read_bytes(), expected)
             self.assert_manifest(self.output / STAGE.ACCEL[major].parent)
-        self.assertEqual((self.output / "Library/Extensions/NVAccel.kext/Contents/MacOS/NVAccel").read_bytes(), b"Tahoe accelerator")
+        self.assertEqual((self.output / STAGE.ACTIVE_ACCEL / "Contents/MacOS/NVAccel").read_bytes(), b"Tahoe accelerator")
+        for relative in accelerators:
+            data = plistlib.loads((self.output / relative / "Contents/Info.plist").read_bytes())
+            self.assertEqual(data["IOKitPersonalities"]["NVAccel"], {
+                "IOClass": "NVAccel", "IOMatchCategory": "new match", "IOGLBundleName": "NVKZinkGLDriver"
+            })
         self.assert_manifest(self.output)
         self.assert_unchanged()
+        plist = self.output / STAGE.ACCEL["26"] / "Contents/Info.plist"
+        plist.write_bytes((self.args.accel_26 / "Contents/Info.plist").read_bytes())
+        STAGE.write_manifest(self.output / STAGE.ACCEL["26"].parent)
+        STAGE.write_manifest(self.output)
+        with self.assertRaisesRegex(ValueError, "Native Zink selection missing"):
+            STAGE.validate_native_gld(self.output)
 
     def test_nvrm_replacement_removes_stale_resources_and_retains_release_dependencies(self):
         self.args.nvrm = self.make_bundle(self.build / "NVRM.kext", "NVRM", b"rebuilt RM core")

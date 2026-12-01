@@ -53,6 +53,7 @@ def organize(payload, records, identity=None):
     integrity.require(not records.exists() and not records.is_symlink(), 'build records already exist')
     integrity.require(not integrity.inside(records.resolve(), payload), 'build records must be outside pkgroot')
     integrity.validate_links(payload)
+    integrity.validate_native_gld(payload)
     current = payload / 'PACKAGE-IDENTITY.json'
     if identity is None:
         integrity.regular(current)

@@ -270,12 +270,10 @@ def stage(base, zink, output, components=None, native_gld=False, records=None, w
             run('codesign', '--force', '--sign', '-', bundle)
             run('codesign', '--verify', '--strict', bundle)
             shutil.copy2(zink / 'gld_bundle_probe', runtime / 'gld_bundle_probe')
-            for relative in ('Library/Extensions/NVAccel.kext', 'Library/NullMoth/kexts/15/NVAccel.kext',
-                             'Library/NullMoth/kexts/26/NVAccel.kext'):
+            for relative in (base_tools.ACTIVE_ACCEL, *base_tools.ACCEL.values()):
                 plist = payload / relative / 'Contents/Info.plist'
                 data = plistlib.loads(plist.read_bytes())
-                data.setdefault('IOKitPersonalities', {}).setdefault('NVAccel', {})['IOGLBundleName'] = 'NVKZinkGLDriver'
-                plist.write_bytes(plistlib.dumps(data))
+                plist.write_bytes(plistlib.dumps(base_tools.native_gld_metadata(data)))
                 run('codesign', '--force', '--sign', '-', payload / relative)
                 run('codesign', '--verify', '--strict', payload / relative)
         # Signatures include the selected GLD plist. Record the final paired

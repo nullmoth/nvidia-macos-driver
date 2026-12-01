@@ -3,6 +3,14 @@ set -euo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
 cd "$HERE"
 /usr/bin/shasum -a 256 --strict -c SHA256SUMS --quiet
+if [ -d "$HERE/Library/GPUBundles/NVKZinkGLDriver.bundle" ]; then
+  for accelerator in Library/Extensions/NVAccel.kext Library/NullMoth/kexts/{15,26}/NVAccel.kext; do
+    selected=$(/usr/libexec/PlistBuddy -c 'Print :IOKitPersonalities:NVAccel:IOGLBundleName' \
+               "$HERE/$accelerator/Contents/Info.plist" 2>/dev/null || true)
+    [ "$selected" = NVKZinkGLDriver ] || { echo "STOP: native Zink selection missing from $accelerator" >&2; exit 1; }
+  done
+  [ -x "$HERE/Library/GPUBundles/nvmtl/zink/gld_bundle_probe" ] || { echo "STOP: native GLD lookup checker is missing" >&2; exit 1; }
+fi
 for bundle in NVMTLDriver.bundle NVKZinkGLDriver.bundle; do
   if [ -d "$HERE/Library/GPUBundles/$bundle" ]; then
     /usr/bin/codesign --verify --strict "$HERE/Library/GPUBundles/$bundle"

@@ -384,6 +384,7 @@ class PackageZinkTests(unittest.TestCase):
                     NVKZinkDiagnosticOnly=diagnostic)
         info.write_bytes(plistlib.dumps(data))
         self.put(self.zink / 'gld_bundle_probe', b'lookup checker')
+        (self.zink / 'gld_bundle_probe').chmod(0o755)
         record(self.zink,'gld')
         self.zink_original = self.snapshot(self.zink)
 
