@@ -26,7 +26,7 @@ This backport set was built with Mesa 26.3.0. [Current Mesa pin](NVK-BASE-AND-HE
 - Use `nvfbvrr=1` for VRR on a supported display and `nvrmfbddc=1` for
   external-display DDC/CI. `nvfb10bit=1` enables the 30-bit scanout copy path
   on non-DVI mode changes and offers each mode a second time in 30-bit colour,
-  which macOS does not pick by itself. `nvfbhdr=1` additionally advertises HDR10 to PQ
+  which are not used until something sets one. `nvfbhdr=1` additionally advertises HDR10 to PQ
   displays and uses the PQ output mode when macOS selects an HDR10 timing.
   Early HDR restores wait for the first accelerated frame. The framebuffer
   then notifies macOS to reconsider its mode selection. Driver-added native
