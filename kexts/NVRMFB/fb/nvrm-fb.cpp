@@ -4964,13 +4964,21 @@ bool NVRMNVDAFramebuffer::setScanout30(bool on, int *rc)
     }
     auto *old = fSurf;
     fSurf = fRetiredSurf;
+    if (on) {
+        // Zero is black in both formats. Opaque BGRA black, 0xff000000, is blue 1008 of 1023 in X2B10G10R10, so it has to
+        // be gone before the flip latches. The caller's frame follows; after a refusal it goes out in 8 bits or next time.
+        nvu_zero_wide(fKva, (size_t)fPitch * fH);
+        __asm__ __volatile__("sfence" ::: "memory");
+    }
     const bool ok = flipToMemory(nullptr, 0, 0, 0, rc, true, 0, true);
     if (ok) {
         fScan30 = on;
         fRetiredSurf = old;
-        // A rejected flip leaves the current picture intact.
-        nvu_zero_wide(fKva, (size_t)fPitch * fH);
-        __asm__ __volatile__("sfence" ::: "memory");
+        if (!on) {
+            // A rejected flip leaves the current picture intact.
+            nvu_zero_wide(fKva, (size_t)fPitch * fH);
+            __asm__ __volatile__("sfence" ::: "memory");
+        }
     } else {
         fSurf = old; // Keep both surfaces alive if the new one was submitted but completion was lost.
     }
