@@ -254,6 +254,11 @@ def video_default_config(text):
     for key, description in defaults:
         if not re.search(rf"^\s*{key}\s*=", text, re.M):
             text = text.rstrip("\n") + f"\n\n# {description}\n{key}=1\n"
+    # Sandboxed players decode out of process and are told there is no hardware decoder. Each app listed here
+    # registers the decoders itself; QuickTime's picture froze that way, so there is no wildcard.
+    if not re.search(r"^\s*NVMTL_SANDBOX_NVDEC\s*=", text, re.M):
+        text = (text.rstrip("\n") + "\n\n# Sandboxed apps, by process name, that may decode video on the GPU in their own process."
+                "\n# Separate names with commas. Leave empty to disable.\nNVMTL_SANDBOX_NVDEC=Stremio\n")
     return text
 
 
