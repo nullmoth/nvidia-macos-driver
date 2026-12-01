@@ -46,6 +46,17 @@ def main() -> int:
     assert "IOFree(fFlipCfg" in free_body and "IOFree(fFlipRep" in free_body
     print("ok   NVRMFB reuses fFlipCfg/fFlipRep across flip/cursor/reflip and frees in ::free()")
 
+    # 4. nitro-perf v17: fast display-release split, partial dcache16 reset, O(1) copy-candidate skip, 144Hz VRAM cooldown
+    vk = (REPO / "plugin/nvmtl_vk.c").read_text()
+    ev = (REPO / "plugin/NVMTLEventSync.m").read_text()
+    vp = (REPO / "kexts/NVRMFB/fb/nvrm-vram-pool.h").read_text()
+    assert "int nvmtl_vk_submit_await(" in vk and "void nvmtl_vk_submit_reclaim(" in vk
+    assert "offsetof(nvmtl_bindtable, dcache16) - offsetof(nvmtl_bindtable, dirty)" in vk
+    assert ev.index("nvmtl_ws_part_landed(self") < ev.index("nvmtl_vk_submit_reclaim(reclaimF)")
+    assert "_hasCopyCandidate" in ev
+    assert "4ull * 1000ull * 1000ull" in vp
+    print("ok   nitro-perf v17 fast display-release split, partial bt clear, O(1) copy skip, and 4ms VRAM cooldown verified")
+
     print("PASS")
     return 0
 

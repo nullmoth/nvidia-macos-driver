@@ -30,12 +30,18 @@
 static _Atomic unsigned gsub_inflight;
 static _Atomic unsigned long long gsub_ahead, gsub_peak;
 static NSMutableArray *nvmtl_quarantined_parts;
-static int nvmtl_gsub_finish(NVMTLSubmissionPart *part) {
+static int nvmtl_gsub_await(NVMTLSubmissionPart *part, nvmtl_inflight **reclaimOut) {
     nvmtl_inflight *const f = part->inflight;
     part->inflight = NULL;
-    const int r = nvmtl_vk_submit_finish(f);
+    const int r = nvmtl_vk_submit_await(f);
     atomic_fetch_sub(&gsub_inflight, 1);
-    if (r == 0) nvmtl_vk_inflight_free(f);
+    if (r == 0) *reclaimOut = f;
+    return r;
+}
+static int nvmtl_gsub_finish(NVMTLSubmissionPart *part) {
+    nvmtl_inflight *reclaim = NULL;
+    const int r = nvmtl_gsub_await(part, &reclaim);
+    if (reclaim) { nvmtl_vk_submit_reclaim(reclaim); nvmtl_vk_inflight_free(reclaim); }
     return r;
 }
 @interface NVMTLPendingSurfaceWrite : NSObject {
@@ -905,6 +911,15 @@ static NSArray<NVMTLBuffer *> *nvmtl_submission_copies(NSSet *resources, BOOL wr
 }
 static void nvmtl_prepare_submission_copies(NVMTLSubmissionPart *part) {
     if (part->copyInputsPrepared) return;
+#ifdef NVMTL_HAVE_COPY_CAND_CHECK
+    // nitro-perf v17: O(1) skip when NVMTLResSet never recorded any hostPtr/shadow/backBuf/heap candidate.
+    static Class rsCls;
+    if (!rsCls) rsCls = [NVMTLResSet class];
+    if (!part->resources || (object_getClass(part->resources) == rsCls && !((NVMTLResSet *)part->resources)->_hasCopyCandidate)) {
+        part->copyInputsPrepared = YES;
+        return;
+    }
+#endif
     // A sealed part's membership and its buffers' backing modes do not change.
     // The ahead pass can retry a held part many times: discover its upload
     // backings once, but refresh their bytes only when it actually submits.
@@ -999,16 +1014,39 @@ static void nvmtl_gsub_ahead_pass(void) {
     pthread_mutex_unlock(&nvmtl_ahead_submit_lock);
 }
 static void nvmtl_gsub_ahead_pass1(void) {
-    NSMutableArray<NSArray *> *queueSnapshots = [NSMutableArray new];
+    NSArray *snapsInline[16];
+    void *seenQueues[16];
+    unsigned nInline = 0;
+    NSMutableArray<NSArray *> *queueSnapshots = nil;
+    NSMutableSet *queuesOverflow = nil;
     @synchronized ([NVMTLCommandBuffer class]) {
         if (!nvmtl_pumping) return;
-        NSMutableSet *queues = [NSMutableSet new];
         for (NVMTLCommandBuffer *cb in nvmtl_pending_buffers) {
             id q = cb->_queue;
-            if (!q || [queues containsObject:q]) continue;
-            [queues addObject:q];
-            [queueSnapshots addObject:[cb->_queue->_reservations copy]];
+            if (!q) continue;
+            void *qp = (__bridge void *)q;
+            BOOL dup = NO;
+            for (unsigned i = 0; i < nInline; i++) if (seenQueues[i] == qp) { dup = YES; break; }
+            if (dup || (queuesOverflow && [queuesOverflow containsObject:q])) continue;
+            NSArray *snap = [cb->_queue->_reservations copy];
+            if (nInline < 16u) {
+                seenQueues[nInline] = qp;
+                snapsInline[nInline] = snap;
+                nInline++;
+            } else {
+                if (!queuesOverflow) { queuesOverflow = [NSMutableSet new]; queueSnapshots = [NSMutableArray new]; }
+                [queuesOverflow addObject:q];
+                [queueSnapshots addObject:snap];
+            }
         }
+    }
+    for (unsigned i = 0; i < nInline; i++) {
+        for (NVMTLQueueReservation *r in snapsInline[i]) {
+            NVMTLCommandBuffer *b = r->buffer;
+            if (!b) continue;
+            if (![b nvmtlSubmitAhead]) break;
+        }
+        snapsInline[i] = nil;
     }
     for (NSArray *reservations in queueSnapshots) {
         for (NVMTLQueueReservation *r in reservations) {
@@ -1050,11 +1088,12 @@ static void nvmtl_gsub_ahead_pass1(void) {
         const unsigned long long k = atomic_fetch_add(&gSkipEmpty, 1);
         if (!k || ((k + 1) & 0xFFF) == 0) nvlog("commit: %llu empty submission parts NOT submitted (no encoder, no resources) - each WAS a full submit + wait", k + 1);
     }
+    nvmtl_inflight *reclaimF = NULL;
     if (part->commands.cb || ahead) {
         [self nvmtlMarkScheduled];
         if (!_legacyKernelStart) _legacyKernelStart = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1e9;
         int result;
-        if (part->inflight) result = nvmtl_gsub_finish(part);
+        if (part->inflight) result = nvmtl_gsub_await(part, &reclaimF);
         else if (part->aheadFailed) result = part->aheadFailed;
         else {
             nvmtl_prepare_submission_copies(part);
@@ -1072,11 +1111,9 @@ static void nvmtl_gsub_ahead_pass1(void) {
                         nvmtl_evfold_promise_part(part);
                     }
                     if (nvmtl_gsub_ahead_on()) nvmtl_ahead_kick();
-                    result = nvmtl_vk_submit_finish(f);
+                    result = nvmtl_vk_submit_await(f);
+                    if (!result) reclaimF = f;
                 }
-                // Retain uncertain submission state on an error, as the ahead
-                // path does; the owning part enters quarantine on device loss.
-                if (!result) nvmtl_vk_inflight_free(f);
             }
         }
         if (result == -2) {
@@ -1086,14 +1123,26 @@ static void nvmtl_gsub_ahead_pass1(void) {
         if (result == 0) [self nvmtlCollectDeviceTiming:&part->commands];
         BOOL published = result == 0;
         if (published) {
-            // the GPU has finished this part: its surfaces' kernel marks are released (nvmtl_ws_part_landed) before the
-            // surface work below, which takes the surface's own lock
+            // nitro-perf v17: release WindowServer display surface marks and sync outputs IMMEDIATELY once the
+            // GPU fence signals, BEFORE running grace-list RM frees and command-buffer retire (reclaimF below).
             NSMutableArray *settled = [NSMutableArray new];
             for (NVMTLTexture *texture in nvmtl_ws_part_landed(self, _nextPart, settled)) if (![texture nvmtlSurfaceOut]) published = NO;
             if (!nvmtl_ws_publish_settled(settled, self)) published = NO;
-            for (NVMTLBuffer *buffer in nvmtl_submission_copies(part->resources, YES)) nvmtl_buffer_sync_out(buffer);
+#ifdef NVMTL_HAVE_COPY_CAND_CHECK
+            static Class rsCls;
+            if (!rsCls) rsCls = [NVMTLResSet class];
+            const BOOL maybeCopy = part->resources &&
+                !(object_getClass(part->resources) == rsCls && !((NVMTLResSet *)part->resources)->_hasCopyCandidate) &&
+                (!part->copyInputsPrepared || part->copyInputs.count > 0);
+#else
+            const BOOL maybeCopy = part->resources && (!part->copyInputsPrepared || part->copyInputs.count > 0);
+#endif
+            if (maybeCopy) {
+                for (NVMTLBuffer *buffer in nvmtl_submission_copies(part->resources, YES)) nvmtl_buffer_sync_out(buffer);
+            }
         }
         if (!published) {
+            if (reclaimF) { nvmtl_vk_submit_reclaim(reclaimF); nvmtl_vk_inflight_free(reclaimF); reclaimF = NULL; }
             // -3: the command buffer was made after the GPU was lost. Metal reports a removed GPU as DeviceRemoved (11).
             if (result == -3) {
                 [self nvmtlFinishExecution:[NSError errorWithDomain:MTLCommandBufferErrorDomain code:11
@@ -1107,6 +1156,7 @@ static void nvmtl_gsub_ahead_pass1(void) {
     }
     if (part->signalEvent) {
         if (![part->signalEvent respondsToSelector:@selector(setSignaledValue:)]) {
+            if (reclaimF) { nvmtl_vk_submit_reclaim(reclaimF); nvmtl_vk_inflight_free(reclaimF); reclaimF = NULL; }
             [self nvmtlFinishExecution:[NSError errorWithDomain:MTLCommandBufferErrorDomain code:MTLCommandBufferErrorInternal
                 userInfo:@{NSLocalizedDescriptionKey:@"Cannot signal an event from another backend"}]];
             return YES;
@@ -1116,12 +1166,14 @@ static void nvmtl_gsub_ahead_pass1(void) {
     for (NSArray *s in part->signals) {
         id event = s[0];
         if (![event respondsToSelector:@selector(setSignaledValue:)]) {
+            if (reclaimF) { nvmtl_vk_submit_reclaim(reclaimF); nvmtl_vk_inflight_free(reclaimF); reclaimF = NULL; }
             [self nvmtlFinishExecution:[NSError errorWithDomain:MTLCommandBufferErrorDomain code:MTLCommandBufferErrorInternal
                 userInfo:@{NSLocalizedDescriptionKey:@"Cannot signal an event from another backend"}]];
             return YES;
         }
         ((void(*)(id,SEL,uint64_t))objc_msgSend)(event, @selector(setSignaledValue:), [s[1] unsignedLongLongValue]);
     }
+    if (reclaimF) { nvmtl_vk_submit_reclaim(reclaimF); nvmtl_vk_inflight_free(reclaimF); reclaimF = NULL; }
     @synchronized ([NVMTLCommandBuffer class]) { _parts[_nextPart++] = [NSNull null]; }
     if (_nextPart == _parts.count) { nvtrace("COMPLETE cb %p t=%llu", (__bridge void *)self, (unsigned long long)(clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1000));
         [self nvmtlFinishExecution:nil]; }

@@ -3531,7 +3531,9 @@ static void nvmtl_bt_release(nvmtl_bindtable *t)
             }
         }
     }
-    memset(&t->dirty, 0, sizeof(*t) - offsetof(nvmtl_bindtable, dirty));
+    memset(&t->dirty, 0, offsetof(nvmtl_bindtable, dcache16) - offsetof(nvmtl_bindtable, dirty));
+    t->dcache16[0].count = 0; t->dcache16[0].next_evict = 0;
+    t->dcache16[1].count = 0; t->dcache16[1].next_evict = 0;
     pthread_mutex_lock(&g_bt_pool_lock);
     if (g_bt_pool_n < NVMTL_BT_POOL_CAP) {
         g_bt_pool[g_bt_pool_n++] = t;
@@ -9234,10 +9236,12 @@ int nvmtl_vk_submit_begin_at(nvk_cmdbuf *c, nvmtl_inflight *f, const char *who)
     return 0;
 }
 static void nvmtl_asyncup_reap_completed(void);
-int nvmtl_vk_submit_finish(nvmtl_inflight *f)
+/* nitro-perf v17: Phase 1 waits for the GPU fence, advances the completed sequence, checks the witness,
+ * collects device timestamps, and destroys the fence so the caller can immediately release WindowServer
+ * display surface holds and signal MTLSharedEvents before Phase 2 runs grace-list RM frees and cmd retire. */
+int nvmtl_vk_submit_await(nvmtl_inflight *f)
 {
     nvk_cmdbuf *const c = f->c; const VkFence fence = f->fence; uint64_t *const pt = f->pt;
-    nvmtl_prologue *const pre = &f->pre;
     const long budget_ms = nvmtl_gpu_wait_budget_ms();
     const uint64_t w0 = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
     VkResult wr; long waited_ms = 0, said_ms = 0;
@@ -9295,27 +9299,17 @@ int nvmtl_vk_submit_finish(nvmtl_inflight *f)
         }
         return -2;
     }
-    // Every submit up to this one has completed (one in-order queue): dead images whose last possible reader was
-    // among them can go now (NVMTL_IMAGE_GRACE).
     if (c->fx_seq) {
         if (nvmtl_image_grace_on() || atomic_load_explicit(&g_grace_n, memory_order_acquire)) {
             pthread_mutex_lock(&g_grace_lock);
             if (c->fx_seq > g_cmd_finished_seq) __atomic_store_n(&g_cmd_finished_seq, c->fx_seq, __ATOMIC_RELEASE);
             pthread_mutex_unlock(&g_grace_lock);
-            nvmtl_image_grace_reap();
         } else {
             uint64_t prev = __atomic_load_n(&g_cmd_finished_seq, __ATOMIC_ACQUIRE);
             while (c->fx_seq > prev && !__atomic_compare_exchange_n(&g_cmd_finished_seq, &prev, c->fx_seq, 1, __ATOMIC_RELEASE, __ATOMIC_ACQUIRE)) {}
         }
-        nvmtl_page_cool_reap(); nvmtl_buffer_grace_reap(); nvmtl_dlss_grace_reap(); nvmtl_slot_drop_reap();
-        nvmtl_asyncup_reap_completed();
-        nvmtl_tabshadow_tick();
     }
     if (c->wseq && c->wseq != NVMTL_WSEQ_BLIND) {
-        // The fence has already signalled, so the GPU is finished with this command buffer; the witness only certifies
-        // its pool and address pages for reuse. A missing one used to switch the backend off for the whole process, and
-        // every later command buffer came back nil: a terminal printing fast froze for good with its CoreAnimation commit
-        // waiting forever (issue 322). Now that command buffer's pool and pages are leaked, never reused, and work goes on.
         if (nvmtl_keep_verdict(c->wseq) < 0) {
             const unsigned long long n = __atomic_add_fetch(&g_wit_lost, 1, __ATOMIC_RELAXED);
             if (n == 1 || (n & 0xFF) == 0)
@@ -9338,6 +9332,24 @@ int nvmtl_vk_submit_finish(nvmtl_inflight *f)
             if (nvmtl_vk_interval_seconds(&c->timing, &a, &b)) c->timing.valid = 0;
         }
     }
+    pvkDestroyFence(g_dev, fence, NULL);
+    f->fence = VK_NULL_HANDLE;
+    return 0;
+}
+
+void nvmtl_vk_submit_reclaim(nvmtl_inflight *f)
+{
+    nvk_cmdbuf *const c = f->c; uint64_t *const pt = f->pt;
+    nvmtl_prologue *const pre = &f->pre;
+    // Every submit up to this one has completed (one in-order queue): dead images/buffers whose last possible reader
+    // was among them can go now, off the critical display-release path.
+    if (c->fx_seq) {
+        if (nvmtl_image_grace_on() || atomic_load_explicit(&g_grace_n, memory_order_acquire))
+            nvmtl_image_grace_reap();
+        nvmtl_page_cool_reap(); nvmtl_buffer_grace_reap(); nvmtl_dlss_grace_reap(); nvmtl_slot_drop_reap();
+        nvmtl_asyncup_reap_completed();
+        nvmtl_tabshadow_tick();
+    }
     nvmtl_dt_collect(c);
     if (c->pt_pool && c->pt_n) {
         uint64_t r[256] = {0}; const unsigned n = c->pt_n;
@@ -9355,7 +9367,6 @@ int nvmtl_vk_submit_finish(nvmtl_inflight *f)
         }
         pvkDestroyQueryPool(g_dev, (VkQueryPool)c->pt_pool, NULL); c->pt_pool = NULL; c->pt_n = 0;
     }
-    pvkDestroyFence(g_dev, fence, NULL);
     if (c->nsets > g_peak_sets) { g_peak_sets = c->nsets; nvlog("vk: commit high-water: %u descriptor sets = %u draws in one command buffer (%u pools open)", c->nsets, c->nsets / 2, g_ndescPools); }
     if (c->nfb > g_peak_fbs) g_peak_fbs = c->nfb;
     if (c->skipped) nvlog("vk: commit with %u draws/dispatches SKIPPED (no descriptor set could be allocated)", c->skipped);
@@ -9371,7 +9382,13 @@ int nvmtl_vk_submit_finish(nvmtl_inflight *f)
     nvmtl_cmd_retire(c);
     pt[7] = nvmtl_perf_now();
     nvmtl_perf_submit(perf_sets, pt);
-    return 0;
+}
+
+int nvmtl_vk_submit_finish(nvmtl_inflight *f)
+{
+    const int r = nvmtl_vk_submit_await(f);
+    if (!r) nvmtl_vk_submit_reclaim(f);
+    return r;
 }
 
 static void nvmtl_vk_buffer_destroy_body(nvk_buffer *b);

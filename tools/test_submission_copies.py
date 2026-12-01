@@ -178,12 +178,24 @@ static int nvmtl_vk_submit_begin(Commands *cmd, nvmtl_inflight *f) { begins++; f
 static int nvmtl_vk_submit_wait(Commands *cmd) { waits++; fakeGPU(); return submitResult; }
 // the part-advance path finishes a begun submission; the ahead lane is off in these fixtures
 // finishing waits for the work begin submitted: it counts as the wait and the GPU's write lands
-static int nvmtl_vk_submit_finish(nvmtl_inflight *f) { (void)f; waits++; if (!submitResult) memset(testGPU,writtenPixel,16); return submitResult; }
+static int nvmtl_vk_submit_await(nvmtl_inflight *f) { (void)f; waits++; if (!submitResult) memset(testGPU,writtenPixel,16); return submitResult; }
+static void nvmtl_vk_submit_reclaim(nvmtl_inflight *f) { (void)f; }
+static int nvmtl_vk_submit_finish(nvmtl_inflight *f) { int r = nvmtl_vk_submit_await(f); if (!r) nvmtl_vk_submit_reclaim(f); return r; }
 static BOOL nvmtl_gsub_ahead_on(void) { return NO; }
 static void nvmtl_ahead_kick(void) {}
+static int nvmtl_gsub_await(NVMTLSubmissionPart *part, nvmtl_inflight **reclaimOut) {
+    finishes++;
+    nvmtl_inflight *f = part->inflight; part->inflight=NULL;
+    atomic_fetch_sub(&gsub_inflight,1);
+    if (!submitResult && reclaimOut) *reclaimOut = f;
+    else if (submitResult) nvmtl_vk_inflight_free(f);
+    return submitResult;
+}
 static int nvmtl_gsub_finish(NVMTLSubmissionPart *part) {
-    finishes++; nvmtl_vk_inflight_free(part->inflight); part->inflight=NULL;
-    atomic_fetch_sub(&gsub_inflight,1); return submitResult;
+    nvmtl_inflight *reclaim = NULL;
+    int r = nvmtl_gsub_await(part, &reclaim);
+    if (reclaim) { nvmtl_vk_submit_reclaim(reclaim); nvmtl_vk_inflight_free(reclaim); }
+    return r;
 }
 @interface TestEvent : NSObject { @public unsigned char *cpu; unsigned char expected; unsigned signals; }
 - (void)setSignaledValue:(uint64_t)value;

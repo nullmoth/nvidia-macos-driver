@@ -345,6 +345,30 @@ static inline void nvmtl_resref(id o, int d) {
 // A Metal object is equal only to itself, so the set hashes and compares pointers: NSMutableSet sends -hash and
 // -isEqual: to every object it probes, two message sends per lookup on every bind of every draw (addObject: was the
 // top plugin leaf on a game's render-encoding threads). CFRetain/CFRelease keep the set's ownership unchanged.
+#define NVMTL_HAVE_COPY_CAND_CHECK 1
+static inline BOOL nvmtl_res_is_copy_candidate(id o) {
+    static Class BC, TC, HC;
+    if (!BC) { BC = [NVMTLBuffer class]; TC = [NVMTLTexture class]; HC = objc_getClass("NVMTLHeapPin"); }
+    Class c = object_getClass(o);
+    if (c == TC) {
+        NVMTLTexture *t = (NVMTLTexture *)o;
+        return t->_backBuf != nil || (t->_parent && t->_parent->_backBuf != nil);
+    }
+    if (c == BC) {
+        NVMTLBuffer *b = (NVMTLBuffer *)o;
+        return b->_hostPtr != NULL || b->_shadow.map != NULL;
+    }
+    if (HC && (c == HC || [o isKindOfClass:HC])) return YES;
+    if ([o isKindOfClass:TC]) {
+        NVMTLTexture *t = (NVMTLTexture *)o;
+        return t->_backBuf != nil || (t->_parent && t->_parent->_backBuf != nil);
+    }
+    if ([o isKindOfClass:BC]) {
+        NVMTLBuffer *b = (NVMTLBuffer *)o;
+        return b->_hostPtr != NULL || b->_shadow.map != NULL;
+    }
+    return NO;
+}
 static NSMutableSet *nvmtl_identity_set(NSUInteger cap) {
     CFSetCallBacks cb = kCFTypeSetCallBacks; cb.equal = NULL; cb.hash = NULL;
     return (__bridge_transfer NSMutableSet *)CFSetCreateMutable(kCFAllocatorDefault, (CFIndex)cap, &cb);
@@ -377,7 +401,12 @@ static NSMutableSet *nvmtl_identity_set(NSUInteger cap) {
     // the very use-after-free the test existed to prevent. A zone lookup under the hottest lock in the
     // driver, that both misses the bug and invents one, is worse than no test.
     id member = [_s member:o]; BOOL had = member != nil;
-    if (!had) { [_s addObject:o]; member = o; }
+    if (!had) {
+        [_s addObject:o]; member = o;
+#ifdef NVMTL_HAVE_COPY_CAND_CHECK
+        if (!_hasCopyCandidate && nvmtl_res_is_copy_candidate(o)) _hasCopyCandidate = YES;
+#endif
+    }
     // An equal object need not be the object retained by NSMutableSet. Cache only the retained member's address.
     const void *mp = (__bridge const void *)member;
     const unsigned midx = (unsigned)((((uintptr_t)mp >> 4) ^ ((uintptr_t)mp >> 12)) & 255u);
@@ -399,12 +428,12 @@ static NSMutableSet *nvmtl_identity_set(NSUInteger cap) {
 // ever touched stayed alive, and Super Resolution filled VRAM with 9 MB MPS buffers until allocations were refused.
 // The sets below are owned (+1) and released at the end of scope.
 - (void)removeAllObjects { NSMutableSet *fresh = nvmtl_identity_set(64), *old;
-    os_unfair_lock_lock(&_lk); old = _s; _s = fresh; memset(_mru, 0, sizeof _mru); memset(_fast, 0, sizeof _fast); _mruNext = 0; os_unfair_lock_unlock(&_lk);
+    os_unfair_lock_lock(&_lk); old = _s; _s = fresh; memset(_mru, 0, sizeof _mru); memset(_fast, 0, sizeof _fast); _mruNext = 0; _hasCopyCandidate = NO; os_unfair_lock_unlock(&_lk);
     for (id o in old) nvmtl_resref(o, -1); }
 - (id)copyWithZone:(NSZone *)z { atomic_fetch_add(&gRes2Tick, 1);
     NVMTLResSet *c = [NVMTLResSet new];
-    os_unfair_lock_lock(&_lk); NSMutableSet *m = [_s mutableCopy]; os_unfair_lock_unlock(&_lk);
-    c->_s = m;
+    os_unfair_lock_lock(&_lk); NSMutableSet *m = [_s mutableCopy]; BOOL hc = _hasCopyCandidate; os_unfair_lock_unlock(&_lk);
+    c->_s = m; c->_hasCopyCandidate = hc;
     for (id o in m) nvmtl_resref(o, 1);
     return c; }
 - (id)mutableCopyWithZone:(NSZone *)z { return [self copyWithZone:z]; }
@@ -414,7 +443,7 @@ static NSMutableSet *nvmtl_identity_set(NSUInteger cap) {
 // new owner, so each resource's residency count is unchanged; the new set's -dealloc gives it back.
 - (NVMTLResSet *)nvmtlTakeAll { atomic_fetch_add(&gRes2Tick, 1);
     NVMTLResSet *taken = [NVMTLResSet new]; NSMutableSet *empty = taken->_s;
-    os_unfair_lock_lock(&_lk); taken->_s = _s; _s = empty; memset(_mru, 0, sizeof _mru); memset(_fast, 0, sizeof _fast); _mruNext = 0; os_unfair_lock_unlock(&_lk);
+    os_unfair_lock_lock(&_lk); taken->_s = _s; _s = empty; taken->_hasCopyCandidate = _hasCopyCandidate; _hasCopyCandidate = NO; memset(_mru, 0, sizeof _mru); memset(_fast, 0, sizeof _fast); _mruNext = 0; os_unfair_lock_unlock(&_lk);
     return taken; }
 - (void)dealloc { for (id o in _s) nvmtl_resref(o, -1); }
 @end

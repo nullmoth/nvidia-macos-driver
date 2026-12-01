@@ -7,9 +7,9 @@ PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin; export PATH
 cmd="${1:-status}"
 
 show_status() {
-  echo "=== nitro-perf v16 Live Telemetry ==="
+  echo "=== nitro-perf v17 Live Telemetry ==="
   echo "-- 144 Hz Micro-Stutter Profiler (NVRMFB) --"
-  sysctl -n debug.nvrmfb_frame_stats 2>/dev/null || echo "(reboot into nitro-perf v16 to activate frame profiler)"
+  sysctl -n debug.nvrmfb_frame_stats 2>/dev/null || echo "(reboot into nitro-perf v17 to activate frame profiler)"
   echo "-- Display Flip & VRAM Recycle Pool --"
   sysctl debug.nvrmfb_flip_latch_deferred debug.nvrmfb_flip_latch_waits debug.nvrmfb_flip_latch_late \
          debug.nvrmfb_flip_us_sum debug.nvrmfb_flip_n debug.nvrmfb_flip_us_max \

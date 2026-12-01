@@ -302,7 +302,7 @@ id<MTLCounterSet> nvmtl_timestamp_counter_set(void);
 } @end
 void nvmtl_texture_desc_swizzle(NVMTLTexture *t, MTLTextureDescriptor *d);
 #include <os/lock.h>
-@interface NVMTLResSet : NSMutableSet { @public NSMutableSet *_s; os_unfair_lock _lk; const void *_mru[16]; unsigned _mruNext; const void *_fast[256][2]; }
+@interface NVMTLResSet : NSMutableSet { @public NSMutableSet *_s; os_unfair_lock _lk; const void *_mru[16]; unsigned _mruNext; const void *_fast[256][2]; BOOL _hasCopyCandidate; }
 - (NVMTLResSet *)nvmtlTakeAll;
 @end
 static inline unsigned nvmtl_resset_fast_idx(const void *p) {

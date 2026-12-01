@@ -329,6 +329,8 @@ void nvmtl_vk_res3_stats(uint64_t out[6]);
 int  nvmtl_vk_submit_begin_at(nvk_cmdbuf *c, nvmtl_inflight *f, const char *who);
 #define nvmtl_vk_submit_wait(c) nvmtl_vk_submit_wait_at((c), __func__)
 #define nvmtl_vk_submit_begin(c, f) nvmtl_vk_submit_begin_at((c), (f), __func__)
+int  nvmtl_vk_submit_await(nvmtl_inflight *f);
+void nvmtl_vk_submit_reclaim(nvmtl_inflight *f);
 int  nvmtl_vk_submit_finish(nvmtl_inflight *f);
 void nvmtl_vk_gsub_nvk_stats(uint64_t *out, unsigned n);
 int nvmtl_vk_pre_open(void);
