@@ -18,7 +18,7 @@ def body(signature):
 modeset = body('IOReturn NVRMNVDAFramebuffer::switchMode(')
 assert modeset.index('admitHdrMode()') < modeset.index('createSurface')
 submit = body('bool NVRMNVDAFramebuffer::flipToMemory(')
-assert submit.index('const bool accepted') < submit.index('if (accepted && mem && fHdrEnabled) noteHdrFrame();')
+assert submit.index('const bool accepted') < submit.index('if (accepted && mem && (fHdrEnabled || fTenBitEnabled)) noteHdrFrame();')
 copy = accel[accel.index('    nvAccelIopHome(fb, head);'):accel.index('static int nvacceliop_sysctl SYSCTL_HANDLER_ARGS')]
 assert copy.index('dp[x] = sp[x]') < copy.index('fb->callPlatformFunction(ready, false, &q')
 assert 'q.flags & NVRM_VRAM_SCANOUT_REPORT_FRAME' in copy
