@@ -93,6 +93,7 @@ struct NVRMNVDAFramebuffer {
     void validateInitialDviMode();
     bool edidModeFor(const IODetailedTimingInformationV2 *,NvKmsKapiDisplayMode *);
     unsigned addKmsRefreshModes(unsigned);
+    unsigned addHdrRefreshModes(unsigned, unsigned count) { return count; }
     static void dtToKapi(const IODetailedTimingInformationV2 *, NvKmsKapiDisplayMode *);
 };
 @@METHODS@@

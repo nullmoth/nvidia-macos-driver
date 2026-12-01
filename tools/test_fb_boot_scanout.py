@@ -22,6 +22,8 @@ assert submit.index('const bool accepted') < submit.index('if (accepted && mem &
 copy = accel[accel.index('    nvAccelIopHome(fb, head);'):accel.index('static int nvacceliop_sysctl SYSCTL_HANDLER_ARGS')]
 assert copy.index('dp[x] = sp[x]') < copy.index('fb->callPlatformFunction(ready, false, &q')
 assert 'q.flags & NVRM_VRAM_SCANOUT_REPORT_FRAME' in copy
+managed_copy = body('IOReturn NVRMNVDAFramebuffer::copyScanout(')
+assert managed_copy.index('IORecursiveLockUnlock(lock)') < managed_copy.index('nv_iop_convert_row') < managed_copy.index('noteHdrFrame()')
 assert 'r->flags |= NVRM_VRAM_SCANOUT_REPORT_FRAME' in fb
 assert 'frame->handle != fMem || frame->width != fW || frame->height != fH || frame->pitch != fPitch' in fb
 
@@ -33,7 +35,7 @@ enum { kIOReturnSuccess, kIOReturnUnsupportedMode, kIOReturnNotReady };
 struct Framebuffer {
     bool fHdrFrameReady = false, fHdrModeDeferred = false;
     bool fModeSet = true, fHeadSlept = false, fConsoleCopied = false;
-    bool fConsoleAperture = false, fSurActive = false, fHidden = false;
+    bool fConsoleAperture = false, fSurActive = false, fHidden = false, fScanConsole = false;
     bool hdr = true;
     int reprobes = 0;
 

@@ -12,8 +12,11 @@
 
 #define NVRM_VRAM_FN_SCANOUT  "nvScanoutInfo"
 #define NVRM_VRAM_FN_FRAME_READY "nvScanoutFrameReady"
+#define NVRM_VRAM_FN_COPY_SCANOUT "nvCopyScanout"
 #define NVRM_VRAM_SCANOUT_30BIT 0x1u // Reply format is X2B10G10R10.
 #define NVRM_VRAM_SCANOUT_REPORT_FRAME 0x2u // Report the first completed copy for HDR admission.
+#define NVRM_VRAM_SCANOUT_MANAGED_COPY 0x4u // Copy through NVRMFB to serialize scanout format changes.
+#define NVRM_VRAM_SCANOUT_COPY_ONLY 0x8u // Route the next frame through the copy path.
 
 #define NVRM_VRAM_BAR1_BUDGET (192ull * 1024ull * 1024ull)
 
@@ -28,4 +31,11 @@ struct NVRMVramRequest {
     unsigned long long mappedTotal;
     unsigned int width, height, pitch;
     unsigned long long allocationCookie;
+};
+
+struct NVRMScanoutCopy {
+    unsigned int version;
+    unsigned int width, height, pitch, format;
+    const volatile unsigned int *pixels;
+    unsigned long long generation; // From nvScanoutInfo's allocationCookie.
 };

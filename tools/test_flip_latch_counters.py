@@ -27,7 +27,7 @@ def lift_body(name):
 
 
 # the latch region of submitConfig: from the gate to the fault at its end
-start = source.index('if (bootstrap || (!gFlipLatch && !surround)) return NV_TRUE;')
+start = source.index('if (bootstrap || (!waitForLatch && !gFlipLatch && !surround)) return NV_TRUE;')
 end = source.index('fSubmissionFaulted = true; return NV_FALSE;', start)
 end = source.index('\n', end)
 region = source[start:end]
@@ -152,7 +152,7 @@ PRIOR_REGION
         return NV_TRUE;
     }
     // the latch wait after an accepted submit
-    NvBool waitComplete(bool bootstrap, bool frame) {
+    NvBool waitComplete(bool bootstrap, bool frame, [[maybe_unused]] bool waitForLatch = false) {
         const uint64_t submit0 = mach_absolute_time();
 WAIT_REGION
         return NV_TRUE; // control's path when it falls through (never reached in fixed region)
@@ -175,6 +175,12 @@ int main() {
     { Kms k; k.mode=COMPLETE; FB f; f.fKms=&k; f.mode(405000000, 2200, 1115); reset();
       assert(f.waitComplete(false, true) == NV_TRUE);
       assert(gFlipLatchWaits == 1 && gFlipLatchDeferred == 0 && "165 Hz still waits for every flip"); }
+    // A format switch waits for the latch with either asynchronous policy.
+    for (const int policy : {0, 2}) {
+      Kms k; k.mode=COMPLETE; FB f; f.fKms=&k; f.mode(148500000, 2200, 1125); reset(); gFlipLatch=policy;
+      assert(f.waitComplete(false, false, true) == NV_TRUE);
+      assert(k.polls && gFlipLatchWaits == 1 && gFlipLatchDeferred == 0);
+    }
     // A completed flip: one wait recorded, no timeout, a duration captured.
     { Kms k; k.mode=COMPLETE; FB f; f.fKms=&k; f.mode(148500000, 2200, 1125); reset();
       assert(f.waitComplete(false, true) == NV_TRUE);

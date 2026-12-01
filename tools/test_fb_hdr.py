@@ -17,7 +17,8 @@ for need in ['r.supportedDynamicRangeModes |= kIORangeDynamicRangeHDR10', 'if (!
              '(d.dynamicRange == kIODynamicRangeHDR10) == fHdrActive', 'NvKmsSurfaceMemoryFormatX2B10G10R10',
              'r->flags = fScan30 ? NVRM_VRAM_SCANOUT_30BIT : 0;', 'mode.hdrInfoFrame.eotf = NVKMS_INFOFRAME_EOTF_ST2084',
              'mode.colorimetry = NVKMS_OUTPUT_COLORIMETRY_BT2100', 'nvrmHeadOlut(&head, nullptr)',
-             'head.flags.hdrInfoFrameChanged = NV_TRUE', 'if (fScan30) return false;', 'PE_parse_boot_argn("nvfbhdr"', 'PE_parse_boot_argn("nvfb10bit"']:
+             'head.flags.hdrInfoFrameChanged = NV_TRUE', 'if (fScan30 || fScanWant30 || fScanConsole) return false;',
+             'PE_parse_boot_argn("nvfbhdr"', 'PE_parse_boot_argn("nvfb10bit"']:
     assert need in fb, 'missing in NVRMFB: ' + need
 for need in ['q.flags & NVRM_VRAM_SCANOUT_30BIT', 'nv_iop_l10r_to_x2b10g10r10(sp[x])', 'nv_iop_bgra_to_x2b10g10r10(sp[x])']:
     assert need in acc, 'missing in NVAccel: ' + need

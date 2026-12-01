@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-"""The kernel's text console in a 30-bit mode, on the production code.
+"""Exercise the production console handoff, matched frame copies and HDR timing admission."""
 
-Before the WindowServer's first frame and after the WindowServer has gone, the kernel draws the home scanout in 8-bit BGRA.
-Scanned out as X2B10G10R10 its white is yellow and its opaque black is blue, so the scanout must be 8-bit at both ends.
-Runs the format switch, the decisions in switchMode(), the zero-copy branch of flipToMemory() and the first-frame report
-against a recording NVKMS. Each control puts one of the two defects back and must show its colour."""
-import pathlib, re, subprocess, tempfile
-root = pathlib.Path(__file__).resolve().parents[1]
+from pathlib import Path
+import re
+import subprocess
+import tempfile
+
+root = Path(__file__).resolve().parents[1]
 fb = (root / 'kexts/NVRMFB/fb/nvrm-fb.cpp').read_text()
 
 
@@ -15,160 +15,249 @@ def method(signature):
     return fb[start:fb.index('\n}\n', start) + 3].replace('NVRMNVDAFramebuffer::', 'FB::')
 
 
-def span(start, end):
-    i = fb.index(start)
-    return fb[i:fb.index(end, i)]
+methods = ''.join(method(signature) for signature in (
+    'bool NVRMNVDAFramebuffer::setScanout30(',
+    'bool NVRMNVDAFramebuffer::promoteScanout(',
+    'IOReturn NVRMNVDAFramebuffer::copyScanout(',
+    'void NVRMNVDAFramebuffer::demoteScanout(',
+    'void NVRMNVDAFramebuffer::close(',
+    'void NVRMNVDAFramebuffer::restorePromotion(',
+    'unsigned NVRMNVDAFramebuffer::addHdrRefreshModes(',
+)).replace('super::close()', 'consoleClose()')
+modeset = method('IOReturn NVRMNVDAFramebuffer::switchMode(')
+decision = re.search(r'    const bool want30 = .*?;\n    const bool tenBit = .*?;\n', modeset).group(0)
+publish = re.search(r'    fScan30 = tenBit;\n    fScanWant30 = .*?;\n    fScanDemoted = .*?;\n', modeset).group(0)
+assert 'commit < (testOnly ? 1 : 2)' in modeset
+assert modeset.index('if (testOnly) {') < modeset.index('fHdrActive = hdr;')
+assert 'if (!waitForLatch && gFlipLatch == 2 && !surround)' in fb
+assert 'restorePromotion();' in method('IOReturn NVRMNVDAFramebuffer::newUserClient(')
+assert 'if (fScan30 || fScanWant30 || fScanConsole) return false;' in method('bool NVRMNVDAFramebuffer::flipToMemory(')
 
-
-flip = method('bool NVRMNVDAFramebuffer::flipToMemory(')
-decide = re.search(r'    const bool want30 = .*?;\n    const bool tenBit = .*?;\n', fb).group(0)
-publish = re.search(r'    fScan30 = tenBit;\n    fScanWant30 = .*?;\n    fScanDemoted = false;\n', fb).group(0)
-retire = re.search(r'    if \(fRetiredSurf\) \{.*?\}\n', fb).group(0)
-branch = span('        // A promotion still owed', '        const UInt64 bytes = gAllocations.size(mem, cookie);')
-assert 'if (mem) {\n        // A promotion still owed' in flip
-report = span('        NVRMHeadGate primary(startLock(), primaryGate(), false);\n        if (primary.valid() && fScanWant30)', '        return kIOReturnSuccess;')
-assert 'if (fScanWant30 || ((fHdrEnabled || fTenBitEnabled)' in method('IOReturn NVRMNVDAFramebuffer::callPlatformFunction(')
 fixture = r'''
 #include <cassert>
+#include <cstdint>
 #include <cstdio>
 #include <cstring>
-#include <map>
-#include <vector>
-#define FBLOG(...) do {} while (0)
-typedef unsigned NvU32; typedef long IOIndex; typedef unsigned long long UInt64;
-enum { NvKmsSurfaceMemoryFormatX8R8G8B8 = 1, NvKmsSurfaceMemoryFormatX2B10G10R10 = 2 };
-enum { NV_KMS_FLIP_RESULT_SUCCESS = 0, NV_KMS_FLIP_RESULT_IN_PROGRESS = 2 };
-struct NvKmsKapiMemory {}; struct NvKmsKapiDevice {}; struct NvKmsKapiSurface { int format; bool alive; };
-struct NvKmsKapiCreateSurfaceParams { struct { NvKmsKapiMemory *memory; unsigned offset, pitch; } planes[1]; unsigned width, height; int format; };
-static bool gCreateFails; static std::vector<NvKmsKapiSurface *> gAll;
-static NvKmsKapiSurface *createSurface(NvKmsKapiDevice *, NvKmsKapiCreateSurfaceParams *p)
-{ if (gCreateFails) return nullptr; auto *s = new NvKmsKapiSurface{p->format, true}; gAll.push_back(s); return s; }
-static void destroySurface(NvKmsKapiDevice *, NvKmsKapiSurface *s) { assert(s->alive && "destroyed twice"); s->alive = false; }
-struct Kms { NvKmsKapiSurface *(*createSurface)(NvKmsKapiDevice *, NvKmsKapiCreateSurfaceParams *); void (*destroySurface)(NvKmsKapiDevice *, NvKmsKapiSurface *); };
-static Kms gKms = {createSurface, destroySurface};
-static int OSAddAtomic(int, int *p) { return *p; }
-struct NVRMDisplayGate { bool valid() { return true; } };
-struct NVRMHeadGate { NVRMHeadGate(int, int, bool) {} bool valid() { return true; } };
-static void nvu_zero_wide(void *p, size_t n) { memset(p, 0, n); }
-struct FB {
-    Kms *fKms = &gKms; NvKmsKapiDevice dev, *fDev = &dev; NvKmsKapiMemory mem, *fMem = &mem;
-    unsigned char vram[64]; void *fKva = vram; unsigned fPitch = 16, fW = 4, fH = 4, fHead = 0;
-    NvKmsKapiSurface *fSurf = nullptr, *fFrontSurf = nullptr, *fRetiredSurf = nullptr, *panel = nullptr;
-    bool fScan30 = false, fScanWant30 = false, fHdrFrameReady = false, fHdrActive = false, fModeSet = true, fHeadSlept = false;
-    bool fConsoleCopied = false, fHidden = false, fConsoleAperture = false, fSurActive = false, fSubmissionFaulted = false, fTenBitEnabled = false, fDviModeValidation = false;
-    int result = NV_KMS_FLIP_RESULT_SUCCESS, flips = 0; bool dirtyFlip = false;
-    bool promoteScanout(), demoteScanout(), setScanout30(bool, int *);
-    int fStopping = 0, fDone = 0, sleeps = 0, landsAfter = -1; bool fScanDemoted = false, gpuReady = true, consoleOwns = true;
-    bool rmGpuReady() { return gpuReady; }
-    int startLock() { return 0; } int primaryGate() { return 0; }
-    void IOSleep(unsigned) { if (++sleeps == landsAfter) result = NV_KMS_FLIP_RESULT_SUCCESS; }
-    void superClose() { consoleOwns = true; for (int i = 0; i < 16; i++) ((unsigned *)vram)[i] = 0x00ffffffu; }   // console white
-    void open() { consoleOwns = false; restorePromotion(); }
-    void close(), restorePromotion();
-    // the home flip and the mode set: what NVKMS puts on the panel, without its queueing
-    bool flipToMemory(NvKmsKapiMemory *, unsigned, unsigned, unsigned, int *rc, bool pure, UInt64)
-    {
-        flips++; assert(pure); for (unsigned char b : vram) if (b) dirtyFlip = true;
-        *rc = result; if (result != NV_KMS_FLIP_RESULT_SUCCESS) return false;
-        panel = fFrontSurf = fSurf; return true;
-    }
-    void modeSet(bool hdr, int tenBitArg)
-    {
-        fTenBitEnabled = tenBitArg; fConsoleCopied = fHidden = false;
-        assert(!hdr || fHdrFrameReady);   // admitHdrMode()
-        DECIDE
-        NvKmsKapiCreateSurfaceParams sp = {}; sp.format = tenBit ? NvKmsSurfaceMemoryFormatX2B10G10R10 : NvKmsSurfaceMemoryFormatX8R8G8B8;
-        NvKmsKapiSurface *ns = fKms->createSurface(fDev, &sp), *old = fSurf; panel = fSurf = fFrontSurf = ns;
-        PUBLISH
-        if (old) destroySurface(fDev, old);
-        RETIRE
-    }
-    bool zeroCopy(NvKmsKapiMemory *mem) { if (mem) { BRANCH } fHdrFrameReady = true; return true; }   // true: the BGRA surface goes on the panel
-    void copied() { fHdrFrameReady = true; { REPORT } }
-    void bootPainter() { for (int i = 0; i < 16; i++) ((unsigned *)vram)[i] = 0xff000000u; }
-    // blue as the panel shows it, of 1023
-    unsigned blue() { unsigned v = ((unsigned *)vram)[0]; return panel->format == NvKmsSurfaceMemoryFormatX2B10G10R10 ? (v >> 20) & 0x3ff : (v & 0xff) * 4; }
+#include "nvrm_vram_abi.h"
+#include "nv_iop_pixel.h"
+
+#define FBLOG(...) ((void)0)
+using UInt32 = uint32_t;
+using UInt64 = uint64_t;
+using NvU64 = uint64_t;
+using IODisplayModeID = int;
+using IOReturn = int;
+enum { kIOReturnSuccess, kIOReturnNoMemory, kIOReturnNotReady, kIOReturnBadArgument,
+       kIOReturnBusy, kIOReturnUnsupported };
+enum { NvKmsSurfaceMemoryFormatX8R8G8B8 = 1, NvKmsSurfaceMemoryFormatX2B10G10R10 = 2,
+       NV_KMS_FLIP_RESULT_IN_PROGRESS = 2 };
+enum { kIODynamicRangeSDR = 1, kIODynamicRangeHDR10 = 2, kIOPixelEncodingRGB444 = 1,
+       kIOBitsPerColorComponent10 = 2, kIOColorimetryNativeRGB = 4 };
+
+struct IORecursiveLock { unsigned depth; };
+static IORecursiveLock management{};
+static IORecursiveLock *startLock() { return &management; }
+static void IORecursiveLockLock(IORecursiveLock *lock) { ++lock->depth; }
+static void IORecursiveLockUnlock(IORecursiveLock *lock) { assert(lock->depth); --lock->depth; }
+struct NVRMDisplayGate {
+    bool enabled;
+    explicit NVRMDisplayGate(bool active = true) : enabled(active) { if (enabled) IORecursiveLockLock(startLock()); }
+    ~NVRMDisplayGate() { if (enabled) IORecursiveLockUnlock(startLock()); }
+    bool valid() const { return enabled; }
 };
-SET30
-PROMOTE
-DEMOTE
-CLOSE
-OPEN
-int main()
-{
-    NvKmsKapiMemory bgra;
-    for (int hdr = 0; hdr < 2; hdr++) for (int copy = 0; copy < 2; copy++)
-    { FB f; gAll.clear();
-      if (hdr) { f.modeSet(false, 0); f.zeroCopy(&bgra); f.modeSet(true, 0); }   // HDR is admitted after the first frame
-      else { f.modeSet(false, 1); f.bootPainter();                               // nvfb10bit=1: the boot screen
-             if (f.blue() != 0) { printf("black: blue %u\n", f.blue()); return 3; }
-             assert(!f.fScan30 && f.fScanWant30);
-             if (copy) f.copied(); else assert(!f.zeroCopy(&bgra));
-             assert(!f.dirtyFlip); }
-      assert(f.fScan30 && f.panel->format == 2); f.open();
-      for (int round = 0; round < 3; round++) {                                  // log out, log in: no surface left behind
-          f.close(); if (f.blue() != 1020) { printf("white: blue %u\n", f.blue()); return 4; }
-          assert(!f.fScan30 && !f.dirtyFlip && f.panel->format == 1 && !f.fScanWant30);
-          int n = f.flips; f.zeroCopy(&bgra); f.copied(); assert(!f.fScan30 && f.flips == n);   // late frames
-          memset(f.vram, 0, sizeof f.vram); f.open(); assert(f.fScanWant30);
-          if (copy) f.copied(); else assert(!f.zeroCopy(&bgra));
-          assert(f.fScan30 && f.panel->format == 2 && !f.fScanWant30);
-      }
-      unsigned alive = 0; for (auto *s : gAll) alive += s->alive; assert(alive == 2);
-      f.close(); f.modeSet(hdr, !hdr); assert(f.fScan30 && !f.fScanDemoted && !f.fRetiredSurf);   // a mode set decides afresh
-      f.open(); assert(!f.fScanWant30);
-      f.modeSet(false, 0); assert(!f.fScan30 && f.zeroCopy(&bgra)); }            // SDR keeps zero copy
-    auto ten = [&](FB &f) { f.modeSet(false, 1); f.zeroCopy(&bgra); f.copied(); assert(f.fScan30); };
-    { FB f; ten(f); f.result = NV_KMS_FLIP_RESULT_IN_PROGRESS; f.landsAfter = 2;   // previous flip late
-      f.close(); assert(f.sleeps == 2 && f.consoleOwns && f.blue() == 1020); }
-    { FB f; ten(f); f.result = NV_KMS_FLIP_RESULT_IN_PROGRESS;                     // never lands: bounded, still closes
-      f.close(); assert(f.sleeps == 5 && f.consoleOwns && f.fScan30 && f.panel == f.fSurf && f.fSurf->alive && f.fRetiredSurf->alive);
-      f.open(); assert(!f.fScanWant30); }
-    { FB f; ten(f); f.modeSet(false, 1); f.result = -1;                            // refused
-      f.close(); assert(!f.sleeps && f.consoleOwns && f.fScan30 && f.panel == f.fSurf && f.fSurf->alive); }
-    { FB f; ten(f); f.modeSet(false, 1); gCreateFails = true; f.close(); gCreateFails = false; assert(f.consoleOwns && f.fScan30 && f.fSurf->alive); }
-    { FB f; ten(f); int n = f.flips; f.gpuReady = false; f.close(); assert(f.flips == n && f.consoleOwns); }
-    { FB f; ten(f); int n = f.flips; f.fHeadSlept = true; f.close(); assert(f.flips == n && f.consoleOwns); }
-    { FB f; f.modeSet(false, 1); f.fSurActive = true; f.close(); f.open(); assert(!f.flips && f.fScanWant30 && !f.fScanDemoted); }
-    { FB f; f.modeSet(false, 1); f.fConsoleCopied = true; assert(!f.zeroCopy(&bgra) && !f.flips && f.fScanWant30); }
-    { FB f; f.modeSet(false, 1); f.close(); f.open(); assert(f.fScanWant30 && !f.zeroCopy(&bgra) && f.fScan30); }   // closed before any frame
-    { FB f; f.modeSet(false, 1); f.result = NV_KMS_FLIP_RESULT_IN_PROGRESS;       // late first frame: owed, retried
-      assert(!f.zeroCopy(&bgra) && f.fScanWant30 && !f.fScan30); f.result = 0; assert(!f.zeroCopy(&bgra) && f.fScan30); }
-    { FB f; f.modeSet(false, 0); f.zeroCopy(&bgra); f.close(); f.open(); f.copied(); assert(!f.flips && !f.fScanWant30 && !f.fScan30); }   // 8-bit: untouched
-    for (auto *s : gAll) delete s;
-    puts("PASS: the text console is scanned out in 8 bits before the first frame and after the WindowServer");
+struct NVRMHeadGate {
+    unsigned &depth;
+    NVRMHeadGate(IORecursiveLock *lock, unsigned &head, bool) : depth(head) { assert(lock->depth); ++depth; }
+    ~NVRMHeadGate() { assert(management.depth && depth); --depth; }
+    bool valid() const { return true; }
+};
+static int OSAddAtomic(int, int *value) { return *value; }
+static void nvu_zero_wide(void *data, size_t size) { memset(data, 0, size); }
+static void nvu_copy(void *dest, const void *src, size_t size) { memcpy(dest, src, size); }
+struct NvKmsKapiSurface { int format; };
+struct NvKmsKapiCreateSurfaceParams {
+    struct { void *memory; unsigned offset, pitch; } planes[1];
+    unsigned width, height;
+    int format;
+};
+struct Kms {
+    NvKmsKapiSurface surfaces[4]{};
+    unsigned created = 0;
+    NvKmsKapiSurface *createSurface(void *, const NvKmsKapiCreateSurfaceParams *params) {
+        assert(created < 4);
+        auto *surface = &surfaces[created++];
+        surface->format = params->format;
+        return surface;
+    }
+};
+struct IODetailedTimingInformationV2 {
+    unsigned horizontalScaled, verticalScaled, scalerFlags, horizontalActive, verticalActive;
+    unsigned horizontalBlanking, verticalBlanking, dscCompressedBitsPerPixel, detailedTimingModeID;
+    unsigned dynamicRange, pixelEncoding, bitsPerColorComponent, colorimetry;
+    uint64_t pixelClock;
+};
+struct NvKmsKapiDisplayMode { uint64_t clock; };
+static int gNDpy = 1;
+static struct { unsigned hdaConnectorType; bool mst; } gDpy[] = {{0x400, false}};
+static void (*duringCopy)();
+static unsigned *activeHead;
+#define nv_iop_convert_row(dst, src, width, fmt, scan30) checkedCopy(dst, src, width, fmt, scan30)
+static void checkedCopy(volatile unsigned *dst, const volatile unsigned *src, unsigned width, unsigned fmt, bool scan30) {
+    assert(!management.depth && *activeHead && "only the current head may be reserved during the copy");
+    if (duringCopy) duringCopy();
+    (nv_iop_convert_row)(dst, src, width, fmt, scan30);
+}
+
+struct FB {
+    Kms kms, *fKms = &kms;
+    void *fDev = this, *fMem = this;
+    NvKmsKapiSurface *fSurf = nullptr, *fRetiredSurf = nullptr, *fFrontSurf = nullptr;
+    unsigned pixels[16]{}, fW = 4, fH = 4, fPitch = 16, fHead = 0, fIndex = 0, fBootW = 2560, fBootH = 1440;
+    unsigned headDepth = 0;
+    void *fKva = pixels;
+    UInt64 fMemBytes = sizeof pixels, fScanoutGeneration = 1;
+    bool fHdrEnabled = true, fTenBitEnabled = false, fHdrFrameReady = false, fScanConsole = false;
+    bool fScan30 = false, fScanWant30 = false, fScanDemoted = false, fDviModeValidation = false;
+    bool fModeSet = true, fConsoleCopied = false, fConsoleAperture = false;
+    bool fHeadSlept = false, fDpyLost = false, fSubmissionFaulted = false, fSurActive = false, fHidden = false;
+    bool gpuReady = true, canFlip = true, allowHdrLink = true;
+    int fStopping = 0, flipResult = -1, flips = 0, closes = 0, validations = 0;
+    IODetailedTimingInformationV2 fDT[8]{};
+
+    bool managesScanoutCopy() { return (fHdrEnabled || fTenBitEnabled) && !fDviModeValidation; }
+    bool rmGpuReady() { return gpuReady; }
+    bool hdrAllowed() { return fHdrEnabled && !fDviModeValidation; }
+    unsigned &primaryGate() { return headDepth; }
+    void noteHdrFrame() { assert(management.depth && headDepth && !fScanConsole); fHdrFrameReady = true; }
+    bool flipToMemory(void *memory, unsigned, unsigned, unsigned, int *rc, bool pure, UInt64 = 0, bool latch = false) {
+        assert(!memory && pure && management.depth && headDepth);
+        assert(latch && "a format flip must wait for the hardware latch");
+        ++flips;
+        if (rc) *rc = canFlip ? 0 : flipResult;
+        if (canFlip) fFrontSurf = fSurf;
+        return canFlip;
+    }
+    void modeSet(bool hdr, bool testOnly = false) {
+        DECISION
+        NvKmsKapiCreateSurfaceParams params{};
+        params.format = tenBit ? NvKmsSurfaceMemoryFormatX2B10G10R10 : NvKmsSurfaceMemoryFormatX8R8G8B8;
+        fSurf = fFrontSurf = kms.createSurface(fDev, &params);
+        PUBLISH
+    }
+    void consoleClose() {
+        ++closes;
+        assert(!management.depth && !headDepth);
+    }
+    unsigned blue() const { return fFrontSurf->format == 2 ? (pixels[0] >> 20) & 0x3ff : (pixels[0] & 0xff) * 4; }
+    bool edidModeFor(const IODetailedTimingInformationV2 *timing, NvKmsKapiDisplayMode *mode) {
+        dtToKapi(timing, mode);
+        return true;
+    }
+    void dtToKapi(const IODetailedTimingInformationV2 *timing, NvKmsKapiDisplayMode *mode) { mode->clock = timing->pixelClock; }
+    IOReturn switchMode(IODisplayModeID id, const NvKmsKapiDisplayMode &mode, unsigned w, unsigned h,
+                        unsigned rotation, bool hdr, bool justTest) {
+        assert(id & 0x80);
+        assert(!rotation && hdr && justTest && w == fBootW && h == fBootH);
+        assert(mode.clock <= 576000000 && management.depth == 1);
+        ++validations;
+        return allowHdrLink ? kIOReturnSuccess : kIOReturnUnsupported;
+    }
+    bool setScanout30(bool, int *), promoteScanout();
+    void demoteScanout(), close(), restorePromotion();
+    IOReturn copyScanout(const NVRMScanoutCopy &);
+    unsigned addHdrRefreshModes(unsigned, unsigned);
+};
+METHODS
+
+int main() {
+    FB head;
+    head.fTenBitEnabled = true;
+    head.modeSet(false);
+    head.pixels[0] = 0xff000000;
+    if (head.blue()) { printf("boot blue %u\n", head.blue()); return 3; }
+
+    activeHead = &head.headDepth;
+    unsigned framePixels[16] = {0xff102060};
+    NVRMScanoutCopy frame = {NVRM_VRAM_ABI_VERSION, 4, 4, 16, NV_IOP_FMT_BGRA,
+                            framePixels, head.fScanoutGeneration};
+    assert(head.fScanWant30 && !head.fScan30);
+    duringCopy = [] { NVRMDisplayGate otherDisplay; assert(management.depth == 1); };
+    assert(head.copyScanout(frame) == kIOReturnSuccess);
+    duringCopy = nullptr;
+    assert(head.fScan30 && head.fHdrFrameReady && head.flips == 1);
+    assert(head.pixels[0] == nv_iop_bgra_to_x2b10g10r10(framePixels[0]));
+    for (unsigned i = 0; i < 3; ++i) {
+        const auto stale = frame;
+        head.close();
+        head.pixels[0] = 0x00ffffff;
+        if (head.blue() != 1020) { printf("shutdown blue %u\n", head.blue()); return 4; }
+        assert(head.fScanConsole && !head.fHdrFrameReady && head.closes == int(i + 1));
+        assert(head.copyScanout(stale) == kIOReturnNotReady);
+        head.restorePromotion();
+        assert(head.copyScanout(stale) == kIOReturnNotReady);
+        frame.generation = head.fScanoutGeneration;
+        assert(head.copyScanout(frame) == kIOReturnSuccess && head.fScan30);
+    }
+    assert(head.kms.created == 2 && head.flips == 7);
+    const unsigned before = head.pixels[0];
+    head.canFlip = false;
+    head.close();
+    assert(head.closes == 4 && head.fScan30 && head.fScanConsole && head.pixels[0] == before);
+    head.restorePromotion();
+    frame.generation = head.fScanoutGeneration;
+    head.fHeadSlept = true;
+    assert(head.copyScanout(frame) == kIOReturnNotReady);
+    head.fHeadSlept = false;
+    head.gpuReady = false;
+    assert(head.copyScanout(frame) == kIOReturnNotReady);
+    head.gpuReady = true;
+    head.fSurActive = true;
+    assert(head.copyScanout(frame) == kIOReturnNotReady);
+    const int oldFlips = head.flips;
+    head.close();
+    assert(head.flips == oldFlips && !head.fScanConsole);
+    head.fSurActive = false;
+
+    auto &sd = head.fDT[0];
+    sd = {0, 0, 0, 2560, 1440, 160, 80, 0, 0x11800, kIODynamicRangeSDR, 1, 1, 1, 496128000};
+    auto &fast = head.fDT[1];
+    fast = sd;
+    fast.pixelClock = 595353600;
+    fast.detailedTimingModeID = 0x11900;
+    head.allowHdrLink = false;
+    assert(head.addHdrRefreshModes(0, 2) == 2 && head.validations == 1);
+    head.allowHdrLink = true;
+    assert(head.addHdrRefreshModes(0, 2) == 3 && head.validations == 2);
+    assert(head.fDT[2].detailedTimingModeID == 0x11880 && head.fDT[2].dynamicRange == kIODynamicRangeHDR10);
+    assert(head.addHdrRefreshModes(0, 3) == 3 && head.validations == 2);
+    gDpy[0].mst = true;
+    assert(head.addHdrRefreshModes(0, 2) == 2 && head.validations == 2);
+    gDpy[0] = {0x800, false};
+    assert(head.addHdrRefreshModes(0, 2) == 2 && head.validations == 2);
+    head.fHdrEnabled = false;
+    gDpy[0] = {0x400, false};
+    assert(head.addHdrRefreshModes(0, 2) == 2 && head.validations == 2);
+    puts("PASS: console format, stale copies, latch and HDR timing validation");
 }
 '''
-promote = method('bool NVRMNVDAFramebuffer::promoteScanout(')
-set30 = method('bool NVRMNVDAFramebuffer::setScanout30(')
-demote = method('bool NVRMNVDAFramebuffer::demoteScanout(')
-closing = method('void NVRMNVDAFramebuffer::close(').replace('super::close()', 'superClose()')
-opening = method('void NVRMNVDAFramebuffer::restorePromotion(')
-assert 'restorePromotion();' in method('IOReturn NVRMNVDAFramebuffer::newUserClient(')
 
 
-def run(decision, closing=closing):
-    src = fixture
-    for k, v in (('DECIDE', decision), ('PUBLISH', publish), ('RETIRE', retire), ('BRANCH', branch), ('REPORT', report), ('PROMOTE', promote), ('SET30', set30),
-                 ('DEMOTE', demote), ('CLOSE', closing), ('OPEN', opening)):
-        src = src.replace(k, v)
-    with tempfile.TemporaryDirectory() as d:
-        d = pathlib.Path(d); (d / 't.cpp').write_text(src)
-        subprocess.run(['clang++', '-std=c++17', '-Wall', '-Werror', '-Wno-unused-private-field', '-fsanitize=address,undefined',
-                        str(d / 't.cpp'), '-o', str(d / 't')], check=True)
-        return subprocess.run([str(d / 't')], capture_output=True, text=True)
+def run(decision_text, implementations=methods):
+    source = fixture.replace('DECISION', decision_text).replace('PUBLISH', publish).replace('METHODS', implementations)
+    with tempfile.TemporaryDirectory() as scratch:
+        path = Path(scratch)
+        (path / 'test.cpp').write_text(source)
+        subprocess.run(['clang++', '-std=c++17', '-Wall', '-Werror', '-fsanitize=address,undefined',
+                        '-I', str(root / 'kexts/NVRMFB'), '-I', str(root / 'kexts/NVRM/accel'),
+                        str(path / 'test.cpp'), '-o', str(path / 'test')], check=True)
+        return subprocess.run([str(path / 'test')], capture_output=True, text=True)
 
 
-r = run(decide)
-assert r.returncode == 0, r.stdout + r.stderr
-print(r.stdout.strip())
-gate = 'want30 && __atomic_load_n(&fHdrFrameReady, __ATOMIC_RELAXED)'
-assert gate in decide
-bad = run(decide.replace(gate, 'want30'))
-assert bad.returncode == 3 and bad.stdout.strip() == 'black: blue 1008', ('boot control', bad.returncode, bad.stdout, bad.stderr)
-print('PASS: control, without the boot gate opaque black has blue 1008 of 1023')
-step = '!demoteScanout() && '
-assert closing.count(step) == 1
-bad = run(decide, closing.replace(step, 'false && '))
-assert bad.returncode == 4 and bad.stdout.strip() == 'white: blue 15', ('close control', bad.returncode, bad.stdout, bad.stderr)
-print('PASS: control, without the switch in close() white has blue 15 of 1023: yellow')
+result = run(decision)
+assert result.returncode == 0, result.stdout + result.stderr
+print(result.stdout.strip())
+boot_control = run(re.sub(r'const bool tenBit = .*?;', 'const bool tenBit = want30;', decision))
+assert boot_control.returncode == 3 and boot_control.stdout.strip() == 'boot blue 1008', boot_control
+close_control = run(decision, methods.replace('if (managesScanoutCopy()) demoteScanout();', ''))
+assert close_control.returncode == 4 and close_control.stdout.strip() == 'shutdown blue 15', close_control
+print('PASS: controls reproduce blue boot background and yellow shutdown text')

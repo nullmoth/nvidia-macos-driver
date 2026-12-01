@@ -1119,6 +1119,7 @@ IOAccelMemory *NVDisplayPipe::initFramebufferResource(unsigned int index, IOAcce
         ret = fn ? fb->callPlatformFunction(fn, false, &r, nullptr, nullptr, nullptr) : kIOReturnNoMemory;
         OSSafeReleaseNULL(fn);
     } else ret = a->askFramebufferForScanout(&r, fb);
+    if (ret == kIOReturnSuccess && (r.flags & NVRM_VRAM_SCANOUT_MANAGED_COPY)) return nullptr;
     if (ret == kIOReturnSuccess && r.kva && !r.phys) {
         // Another GPU's panel (NMIntelFB on a laptop without a MUX): its scanout is Intel memory with a CPU mapping and
         // no NVIDIA VRAM address. No vidmem may stand for it (addToAperture/getApertureMemoryDescriptor would hand
@@ -1563,28 +1564,39 @@ IOReturn NVDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *txn)
     if ((from10 || dst30) && (q.pitch < 4ull * w || (q.pitch & 3) || pitch < 4ull * w || (pitch & 3)))
         NVIOP_FAIL(kIOReturnBadArgument, "invalid pitch for 10-bit scanout: source %u destination %u width %u", pitch, q.pitch, w);
 
-    nvAccelIopHome(fb, head);
-    const unsigned words = (((pitch < q.pitch) ? pitch : q.pitch) & ~3u) / 4;
     const unsigned spr = pitch / 4, dpr = q.pitch / 4;
-    if (intelFrame.active() && !from10) {
-        nvIntelCopyRows(q.kva, q.pitch, const_cast<const unsigned *>(src), pitch, words * 4, h);
+    if (q.flags & NVRM_VRAM_SCANOUT_MANAGED_COPY) {
+        NVRMScanoutCopy frame = {NVRM_VRAM_ABI_VERSION, w, h, pitch,
+                                 from10 ? NV_IOP_FMT_L10R : NV_IOP_FMT_BGRA, src, q.allocationCookie};
+        const OSSymbol *copy = OSSymbol::withCStringNoCopy(NVRM_VRAM_FN_COPY_SCANOUT);
+        const IOReturn result = copy ? fb->callPlatformFunction(copy, false, &frame, nullptr, nullptr, nullptr)
+                                     : kIOReturnNoMemory;
+        if (copy) copy->release();
+        if (result == kIOReturnNotReady || result == kIOReturnBusy) return kIOReturnSuccess;
+        if (result != kIOReturnSuccess) NVIOP_FAIL(result, "framebuffer copy refused on head %u", head);
     } else {
-        volatile unsigned int *d = (volatile unsigned int *)q.kva;
-        for (unsigned y = 0; y < h; y++) {
-            const volatile unsigned int *sp = src + (unsigned long)y * spr;
-            volatile unsigned int *dp = d + (unsigned long)y * dpr;
-            if (dst30) {
-                if (from10) for (unsigned x = 0; x < w; x++) dp[x] = nv_iop_l10r_to_x2b10g10r10(sp[x]);
-                else        for (unsigned x = 0; x < w; x++) dp[x] = nv_iop_bgra_to_x2b10g10r10(sp[x]);
-            } else if (from10) {
-                for (unsigned x = 0; x < w; x++) dp[x] = nv_iop_l10r_to_x8r8g8b8(sp[x]);
-            } else {
-                for (unsigned x = 0; x < words; x++) dp[x] = sp[x];
+        nvAccelIopHome(fb, head);
+        const unsigned words = (spr < dpr) ? spr : dpr;
+        if (intelFrame.active() && !from10) {
+            nvIntelCopyRows(q.kva, q.pitch, const_cast<const unsigned *>(src), pitch, words * 4, h);
+        } else {
+            volatile unsigned int *d = (volatile unsigned int *)q.kva;
+            for (unsigned y = 0; y < h; y++) {
+                const volatile unsigned int *sp = src + (unsigned long)y * spr;
+                volatile unsigned int *dp = d + (unsigned long)y * dpr;
+                if (dst30) {
+                    if (from10) for (unsigned x = 0; x < w; x++) dp[x] = nv_iop_l10r_to_x2b10g10r10(sp[x]);
+                    else        for (unsigned x = 0; x < w; x++) dp[x] = nv_iop_bgra_to_x2b10g10r10(sp[x]);
+                } else if (from10) {
+                    for (unsigned x = 0; x < w; x++) dp[x] = nv_iop_l10r_to_x8r8g8b8(sp[x]);
+                } else {
+                    for (unsigned x = 0; x < words; x++) dp[x] = sp[x];
+                }
             }
         }
     }
     if (intelFrame.active() && intelFrame.finish(NMINTELFB_CPU_READY) != kIOReturnSuccess) return kIOReturnSuccess;
-    if (q.flags & NVRM_VRAM_SCANOUT_REPORT_FRAME) {
+    if ((q.flags & NVRM_VRAM_SCANOUT_REPORT_FRAME) && !(q.flags & NVRM_VRAM_SCANOUT_MANAGED_COPY)) {
         const OSSymbol *ready = OSSymbol::withCStringNoCopy(NVRM_VRAM_FN_FRAME_READY);
         if (ready) {
             fb->callPlatformFunction(ready, false, &q, nullptr, nullptr, nullptr);
@@ -2560,6 +2572,13 @@ static bool nvAccelIopFlip(IOService *fb, unsigned head, IOSurface *s, void *pip
     NVAccel *a = NVAccel::gAccel;
     if (!a) return nvAccelIopFlipNo(1);
     if (s->getPixelFormat() != 0x42475241u) return nvAccelIopFlipNo(2);
+    // Do not queue an asynchronous BGRA flip for a head that requires conversion.
+    if (gIopAsync && pipe && fb->getProperty("NVRMManagedScanoutCopy") == kOSBooleanTrue) {
+        NVRMVramRequest scanout = {};
+        scanout.version = NVRM_VRAM_ABI_VERSION;
+        if (a->askFramebufferForScanout(&scanout, fb) != kIOReturnSuccess ||
+            (scanout.flags & NVRM_VRAM_SCANOUT_COPY_ONLY)) return false;
+    }
     NVResource *res = nullptr; NVVidMemory *vm = nullptr; void *kmem = nullptr; unsigned long long bytes = 0;
     if (nvAccelIopCacheGet(s, &res, &vm, &kmem, &bytes)) {
         OSAddAtomic64(1, &gCntIopFlipHit);
@@ -3031,7 +3050,7 @@ static bool nvAccelCopyToScanout(IOAccelResource2 *res)
     for (unsigned i = 0; i < sizeof q; i++) ((volatile unsigned char *)&q)[i] = 0;
     q.version = NVRM_VRAM_ABI_VERSION;
     IOReturn ret = a->askFramebufferForScanout(&q);
-    if (ret != kIOReturnSuccess || !q.kva || !q.pitch) {
+    if (ret != kIOReturnSuccess || !q.kva || !q.pitch || (q.flags & NVRM_VRAM_SCANOUT_MANAGED_COPY)) {
         NVFLIPWHY("copyToScanout: framebuffer would not describe its scanout (0x%x kva %p pitch %u)",
                   (unsigned)ret, q.kva, q.pitch);
         return false;

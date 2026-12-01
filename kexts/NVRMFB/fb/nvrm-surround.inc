@@ -168,6 +168,7 @@ bool NVRMNVDAFramebuffer::switchSurround()
 
     fSurHome = {fSurf, fMode, fCurDT, fW, fH, fPitch, fRasterW, fRasterH, fCurTransform, fCurId, fHdrActive, fScan30};
     fSurHomeWant30 = fScanWant30;
+    if (managesScanoutCopy()) ++fScanoutGeneration;
     fSurf = fFrontSurf = surface;
     fW = fRasterW = width;
     fH = fRasterH = height;
@@ -237,6 +238,7 @@ bool NVRMNVDAFramebuffer::releaseSurround()
     fHdrActive = fSurHome.hdr;
     fScan30 = fSurHome.scan30;
     fScanWant30 = fSurHomeWant30;
+    if (managesScanoutCopy()) ++fScanoutGeneration;
     fNDT = 0;
     fBootInDT = fModeSet = fSubmissionSeen = fSubmissionFaulted = false;
     __atomic_store_n(&fSurActive, false, __ATOMIC_RELEASE);

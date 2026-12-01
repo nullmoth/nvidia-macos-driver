@@ -41,6 +41,7 @@ jobs:
             test_install_weg_gfxrst.py test_nvrmfb_connect_owed.py \
             test_nvrmfb_hotplug_lifecycle.py test_fb_ddc.py test_scanout_reserve.py \
             test_fb_hotplug_nub_parent.py test_fb_hotplug_poll.py test_fb_boot_retry.py \
+            test_fb_console_scanout.py test_fb_boot_scanout.py test_fb_hdr.py test_iop_login_frame.py \
             test_fb_surround_plan.py test_fb_surround_wiring.py test_display_head_concurrency.py test_flip_latch_counters.py \
             test_nv_rtd3_policy.py test_bar1_console_move.py test_hybrid_dmc.c \
             test_hybrid_resume.c test_hybrid_resume14.c test_hybrid_resume20.c \
