@@ -5,8 +5,8 @@ IOFramebuffer::open() marks a framebuffer whose enableController() failed as dea
 then fails (xnu's IOService::newUserClient masks the error as 0xe00002c7) and CoreDisplay aborts in
 CGXMappedDisplayStart ("Driver Error: FB: x of y opened"). On 2.7.2 "applyModeSetConfig -> 0" came 0.7 s before
 "IOServiceOpen failed(0xe00002c7), index(0)". NVRMNVDAFramebuffer::enableController is lifted out of nvrm-fb.cpp and
-compiled against a stand-in framebuffer whose applyMode() succeeds or fails. The negative control is the 2.8.1 release's version (tag v2.8.1, which every clone has; a branch name it may not),
-which returns kIOReturnError on a failed mode set."""
+compiled against a stand-in framebuffer whose applyMode() succeeds or fails. The negative control uses the fork's
+framebuffer before the repair, which returned kIOReturnError on a failed mode set."""
 import os
 import pathlib
 import subprocess
@@ -15,6 +15,7 @@ import tempfile
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 SRC = "kexts/NVRMFB/fb/nvrm-fb.cpp"
+BASE_REVISION = "c2e237bcde7af991e04fdfb4810445bb9f66cf52"
 fails = 0
 
 
@@ -78,11 +79,11 @@ arm("  nor publish its audio properties", "bad_audio=0" in out, out)
 # the base file can be named directly where the tree has no git history (a build host's copy)
 base_file = os.environ.get("NVRMFB_BASE_SRC")
 old = (subprocess.CompletedProcess([], 0, pathlib.Path(base_file).read_text(), "") if base_file else
-       subprocess.run(["git", "-C", str(ROOT), "show", f"v2.8.1:{SRC}"], capture_output=True, text=True))
+       subprocess.run(["git", "-C", str(ROOT), "show", f"{BASE_REVISION}:{SRC}"], capture_output=True, text=True))
 if old.returncode == 0:
     o = run(old.stdout)
-    arm("negative control: 2.8.1's enableController fails the open on a failed mode set", "bad=0xe00002bc" in o, o)
+    arm("negative control: the previous framebuffer fails to open after a rejected mode set", "bad=0xe00002bc" in o, o)
 else:
-    arm("negative control: 2.8.1's nvrm-fb.cpp is readable", False, old.stderr)
+    arm("negative control: the previous framebuffer source is readable", False, old.stderr)
 print(f"{fails} failed")
 sys.exit(1 if fails else 0)
