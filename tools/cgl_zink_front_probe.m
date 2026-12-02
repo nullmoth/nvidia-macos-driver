@@ -152,10 +152,13 @@ int main(int argc, char **argv)
          NSWindow *popup = [[NSWindow alloc] initWithContentRect:NSMakeRect(410,50,320,160)
             styleMask:NSWindowStyleMaskBorderless backing:NSBackingStoreBuffered defer:NO];
          popup.level = NSFloatingWindowLevel;
-         [popup orderFront:nil]; pump();
+         NSWindow *dialog = [[NSWindow alloc] initWithContentRect:NSMakeRect(410,250,320,160)
+            styleMask:NSWindowStyleMaskTitled backing:NSBackingStoreBuffered defer:NO];
+         [popup orderFront:nil]; [dialog orderFront:nil]; pump();
          /* A single CGL context can render two viewports in one event-loop turn. */
          for (unsigned i = 0; i < 8; ++i) {
-            context.view = popup.contentView; [context update];
+            NSWindow *secondary = i % 2 ? dialog : popup;
+            context.view = secondary.contentView; [context update];
             if (shared_immediate) {
                interval = 0;
                CHECK(CGLSetParameter(context.CGLContextObj,kCGLCPSwapInterval,&interval)==kCGLNoError);
@@ -165,16 +168,16 @@ int main(int argc, char **argv)
             interval = 1;
             CHECK(CGLSetParameter(context.CGLContextObj,kCGLCPSwapInterval,&interval)==kCGLNoError);
             draw(2,3); CHECK(present(context.CGLContextObj));
-            if (shared_immediate && !i) expect_window(popup,2,3);
+            if (shared_immediate && i < 2) expect_window(secondary,2,3);
             context.view = view; [context update];
             interval = i % 2;
             CHECK(CGLSetParameter(context.CGLContextObj,kCGLCPSwapInterval,&interval)==kCGLNoError);
             draw(4,5); CHECK(present(context.CGLContextObj));
-            expect_window(window,4,5); expect_window(popup,2,3);
+            expect_window(window,4,5); expect_window(secondary,2,3);
             CHECK(native_copies == ++expected_native);
          }
          set_observer(NULL);
-         [popup orderOut:nil]; [window orderOut:nil];
+         [dialog orderOut:nil]; [popup orderOut:nil]; [window orderOut:nil];
          [NSOpenGLContext clearCurrentContext]; dlclose(library); free(saved_mode);
          puts("PASS: one context presents to two windows across view switches"); return 0;
       }

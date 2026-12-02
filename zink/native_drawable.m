@@ -8,10 +8,11 @@
 
 @interface NVKZinkTarget : NSObject
 @property(weak) NSView *view;
+@property(weak) NSWindow *firstWindow;
 @property(strong) CAMetalLayer *layer;
 @property uint32_t deviceID;
 @property unsigned width, height;
-@property BOOL pending, opaque, displaySync, sharedAcrossWindows, floatingPopup;
+@property BOOL pending, opaque, displaySync, secondaryWindow;
 @property BOOL prefetchActive, prefetchPending;
 @property uint64_t generation;
 @property(strong) id<CAMetalDrawable> readyDrawable;
@@ -106,17 +107,15 @@ void nvk_native_bind_view(CGLContextObj context, void *pointer)
       if (!target && view) { target = [NVKZinkTarget new]; table[key] = target; }
       @synchronized(target) {
          if (target.view != view) {
-            NSWindow *previous = target.view.window;
-            NSWindow *next = view.window;
-            if (previous && next && previous != next) target.sharedAcrossWindows = YES;
             reset_prefetch(target);
             [target.layer removeFromSuperlayer]; target.layer = nil;
             target.view = view; target.width = target.height = 0;
             target.pending = NO;
          }
          NSWindow *window = view.window;
-         target.floatingPopup = (!mode || !strcmp(mode, "auto")) &&
-            window.level > NSNormalWindowLevel && !(window.styleMask & NSWindowStyleMaskTitled);
+         NSWindow *first = target.firstWindow;
+         if (!first && window) target.firstWindow = window;
+         target.secondaryWindow = (!mode || !strcmp(mode, "auto")) && first && window && window != first;
       }
    }
 }
@@ -211,9 +210,9 @@ int nvk_native_acquire(CGLContextObj context, uint32_t vendor, uint32_t deviceID
          @synchronized(target) {
             if (!target.view) return NVK_NATIVE_NO_VIEW;
             /* A toolkit can rebind its context before the compositor shows a
-             * menu. The carrier keeps the popup's last swap across rebinds.
+             * secondary window. The carrier keeps its last swap across rebinds.
              * Unsynchronized swaps still need native drawable prefetch. */
-            carrier = displaySync && target.sharedAcrossWindows && target.floatingPopup;
+            carrier = displaySync && target.secondaryWindow;
             if (carrier && !target.layer && !target.pending) return NVK_NATIVE_USE_CARRIER;
             BOOL needsSetup = carrier || !target.layer || target.deviceID != deviceID ||
                               target.width != width || target.height != height ||
@@ -236,7 +235,7 @@ int nvk_native_acquire(CGLContextObj context, uint32_t vendor, uint32_t deviceID
          @synchronized(target) {
             if (target.pending) return 2;
             if (!target.view) return NVK_NATIVE_NO_VIEW;
-            if (carrier != (displaySync && target.sharedAcrossWindows && target.floatingPopup)) return 2;
+            if (carrier != (displaySync && target.secondaryWindow)) return 2;
             layer = target.layer;
             if (carrier) return layer ? 2 : NVK_NATIVE_USE_CARRIER;
             if (!layer) return 0;
