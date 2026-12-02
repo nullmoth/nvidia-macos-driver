@@ -72,7 +72,8 @@ critical += ['wine/lib/wine/x86_64-windows/'+name+'.dll' for name in ['ntdll','k
 shutil.copyfile(root/'BUILD.json',root/'FRONTEND-BUILD.json')
 critical += dxvk_paths + ['FRONTEND-BUILD.json']
 files={name:digest(root/name) for name in critical}
-runtime_id='nvk-wine-dxvk-3.1.1-'+hashlib.sha256(json.dumps(files,sort_keys=True).encode()).hexdigest()[:12]
+dxvk_version=dxvk_record['version'].split('+',1)[0]
+runtime_id='nvk-wine-dxvk-'+dxvk_version+'-'+hashlib.sha256(json.dumps(files,sort_keys=True).encode()).hexdigest()[:12]
 base=json.loads((root/'BUILD.json').read_text())
 manifest={'schema_version':1,'runtime_id':runtime_id,'platform':base['platform'],
           'entry':base['entry'],'renderer':base['renderer'],'files':files,

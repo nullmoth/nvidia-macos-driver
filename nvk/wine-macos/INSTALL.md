@@ -23,8 +23,8 @@ over MoltenVK has **not** been measured.
 - An **x64 Windows D3D11 or D3D12** game and a compatible macOS Wine Vulkan
   bridge. D3D12/DLSS require the matching new provider. 32-bit games, HDR and
   cross-process external GPU-handle sharing are not supported by this integration.
-- The matched, repaired DXVK **3.1.1** `d3d11.dll` / `dxgi.dll` pair supplied with
-  the runtime. Stock 3.1.1 can crash when a game requests an unsupported shared texture.
+- The matching `d3d11.dll` and `dxgi.dll` from the driver provider. DXVK **3.2**
+  includes the shared-resource fixes previously carried by the 3.1.1 fork.
 
 **Verified:** ZZZ and Honkai: Star Rail Global D3D11 gameplay on RTX 2060 SUPER /
 Tahoe 26.7.1 using YAAGL's Wine 11.0-1 build, including characters, scenery,
@@ -346,13 +346,16 @@ is an alias to the NVK frontend, not the MoltenVK renderer. A generic
 
 The helper validates hashes, signatures and architectures. DXVK, vkd3d and
 NGX/NVAPI have independent original-file backups and rollback journals. To switch runtime
-versions that change the DLL pair, close the prefix's applications, restore first,
-then install the new pair. An identical DLL pair can adopt a new provider identity
-without replacing DLLs or losing its original-file backups:
+versions that change the DLL pair, including the upgrade from DXVK 3.1.1 to 3.2,
+close the prefix's applications and restore the graphics DLLs once.
 
 ```sh
 "$nvk_runtime/bin/nvk-runtime" restore "$nvk_runtime" "$nvk_prefix" "$nvk_wine"
 ```
+
+Reopen YAAGL and launch as usual, or rerun your standalone installation command
+to install the new pair. For YAAGL, use the game's `launcher-data/wineprefix-nvk`
+and `launcher-data/wine-nvk/bin/wine` for the prefix and Wine executable.
 
 For CrossOver DLSS restore, pass `"$nvk_cx_wine" --bottle "$nvk_bottle"` instead
 of `"$nvk_wine"`. If DLSS was never installed, Wine arguments may be omitted.

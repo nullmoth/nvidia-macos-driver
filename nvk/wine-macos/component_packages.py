@@ -1,7 +1,7 @@
-"""Import pinned DXVK/VKD3D fork packages without rebuilding their DLLs.
+"""Import pinned DXVK and VKD3D packages without rebuilding their DLLs.
 
-Each fork owns its sources, patch and compiler records. The driver checks those
-records and imports a complete pair through the same interface for both formats.
+The driver checks official DXVK release hashes or fork build records, then
+imports a complete pair and its license.
 """
 import hashlib
 import json
@@ -12,18 +12,41 @@ import tarfile
 import tempfile
 
 
+DXVK_FILES = {
+    "runtime_paths": ("src", "include", "subprojects", "meson.build", "meson_options.txt"),
+    "dlls": ("d3d11.dll", "dxgi.dll"),
+    "licenses": {"LICENSE": "LICENSES/DXVK-zlib.txt"},
+    "record": "DXVK-BUILD.json",
+}
+
+DXVK_311_PACKAGE = {
+    **DXVK_FILES,
+    "version": "3.1.1+nvk-shared-fallback", "fork_version": "3.1.1-nvk.1",
+    "prefix": "dxvk-nvk-3.1.1-1/",
+    "archive_sha256": "b7cb40774f1209e8b014a2ae9c2faed374ff4ebeec2dbb7f49cf3589c6aed88e",
+    "upstream_revision": "b1a1c99ab52b687cf950d62c88bc2fa316b41663",
+    "source_revision": "e1c9938a60e1fbdb89a265e1087b2395ca17933e",
+    "packaging_revision": "c8add916913a407b71482fe85e86bf8e68bf538f",
+}
+
 PACKAGES = {
     "dxvk": {
-        "version": "3.1.1+nvk-shared-fallback", "fork_version": "3.1.1-nvk.1",
-        "prefix": "dxvk-nvk-3.1.1-1/",
-        "archive_sha256": "b7cb40774f1209e8b014a2ae9c2faed374ff4ebeec2dbb7f49cf3589c6aed88e",
-        "upstream_revision": "b1a1c99ab52b687cf950d62c88bc2fa316b41663",
-        "source_revision": "e1c9938a60e1fbdb89a265e1087b2395ca17933e",
-        "packaging_revision": "c8add916913a407b71482fe85e86bf8e68bf538f",
-        "runtime_paths": ("src", "include", "subprojects", "meson.build", "meson_options.txt"),
-        "dlls": ("d3d11.dll", "dxgi.dll"),
-        "licenses": {"LICENSE": "LICENSES/DXVK-zlib.txt"},
-        "record": "DXVK-BUILD.json",
+        **DXVK_FILES,
+        "version": "3.2",
+        "prefix": "dxvk-3.2/",
+        "archive_sha256": "17449ed21602377971289eb2984750699825ac1bac3bbfa2426b2bba0f355692",
+        "upstream_revision": "1011dd97474a1c8c2608f3466429e4df45b36b7c",
+        "source_revision": "1011dd97474a1c8c2608f3466429e4df45b36b7c",
+        "packaging_revision": "669cf1591f041f90c67f5486f0c2fb78620b57e6",
+        "upstream_release": {
+            "url": "https://github.com/doitsujin/dxvk/releases/download/v3.2/dxvk-3.2.tar.gz",
+            "sha256": "17449ed21602377971289eb2984750699825ac1bac3bbfa2426b2bba0f355692",
+            "size": 18662088,
+        },
+        "upstream_dlls": {
+            "x64/d3d11.dll": "9e521b5bf5d65f1873b3163bca8002cf0c9c50ab44477e9627c5dcb6a36ab2ba",
+            "x64/dxgi.dll": "c9d8198e15ce6415901868fc1a6ba301ffd2ceea328d2367686253895ef9836c",
+        },
     },
     "vkd3d": {
         "version": "3.1", "fork_version": "3.1-nvk.2",
@@ -54,9 +77,9 @@ def git(source, *args, **kwargs):
 
 
 def read_package(archive, spec):
-    """Read regular files only, with complete internal checksum coverage."""
+    """Read pinned regular files and verify the fork packages' internal manifest."""
     if digest(archive) != spec["archive_sha256"]:
-        raise ValueError("Unrecognized " + spec["fork_version"] + " archive")
+        raise ValueError("Unrecognized " + spec["version"] + " archive")
     files = {}
     with tarfile.open(archive) as package:
         for member in package:
@@ -71,6 +94,8 @@ def read_package(archive, spec):
                 raise ValueError("Invalid component archive entry: " + member.name)
             with package.extractfile(member) as stream:
                 files[name] = stream.read()
+    if "upstream_release" in spec:
+        return files
     sums = {}
     for line in files["SHA256SUMS"].decode().splitlines():
         value, name = line.split("  ", 1)
@@ -83,7 +108,15 @@ def read_package(archive, spec):
 
 
 def dxvk_build(files, source, spec, revision):
-    """Adapt the original DXVK release's split release/compiler records."""
+    """Verify stock upstream binaries or the original fork's compiler records."""
+    if "upstream_release" in spec:
+        if revision not in (spec["upstream_revision"], spec["packaging_revision"]):
+            raise ValueError("DXVK source/build identity mismatch")
+        hashes = {"x64/" + name: sha256(files["x64/" + name]) for name in spec["dlls"]}
+        if hashes != spec["upstream_dlls"]:
+            raise ValueError("DXVK upstream artifact hash mismatch")
+        return {"source_revision": spec["upstream_revision"], "runtime_modified": False,
+                "upstream_release": spec["upstream_release"], "files": hashes}
     release = json.loads(files["RELEASE.json"])
     build = json.loads(files["DXVK-BUILD.json"])
     if (revision != spec["packaging_revision"] or release.get("documentation_commit") != revision
@@ -150,8 +183,10 @@ def verify_patch(files, source, spec, component):
 
 
 def import_component(root, component, archive, source):
-    """Verify the archive, source, patch, licenses and complete x64 DLL pair."""
+    """Verify the archive, source, any patch, licenses and complete x64 DLL pair."""
     spec = PACKAGES[component]
+    if component == "dxvk" and digest(archive) == DXVK_311_PACKAGE["archive_sha256"]:
+        spec = DXVK_311_PACKAGE
     files = read_package(archive, spec)
     revision = git(source, "rev-parse", "HEAD", text=True).strip()
     if git(source, "status", "--porcelain", "--untracked-files=no", text=True).strip():
@@ -159,13 +194,18 @@ def import_component(root, component, archive, source):
     if git(source, "diff", "--name-only", spec["source_revision"], revision, "--", *spec["runtime_paths"]):
         raise ValueError(component + " runtime source changed since the recorded build")
     build = {"dxvk": dxvk_build, "vkd3d": vkd3d_build}[component](files, source, spec, revision)
-    verify_patch(files, source, spec, component)
+    modified = spec["upstream_revision"] != spec["source_revision"]
+    if modified:
+        verify_patch(files, source, spec, component)
     for name in spec["licenses"]:
+        if "upstream_release" in spec:
+            files[name] = git(source, "show", spec["upstream_revision"] + ":" + name)
         if files[name] != (source / name).read_bytes():
             raise ValueError(component + " license/source mismatch: " + name)
     entries = {"x64/" + name: component + "/x64/" + name for name in spec["dlls"]}
     entries.update(spec["licenses"])
-    entries["source-changes.patch"] = component + "/source-changes.patch"
+    if modified:
+        entries["source-changes.patch"] = component + "/source-changes.patch"
     for name in spec["dlls"]:
         data = files["x64/" + name]
         offset = int.from_bytes(data[60:64], "little")
@@ -174,9 +214,12 @@ def import_component(root, component, archive, source):
             raise ValueError("Expected an x64 " + component + " DLL: " + name)
     # Validate everything before writing any artifacts to the caller's stage.
     hashes = {relative: sha256(files[name]) for name, relative in entries.items()}
-    record = {key: spec[key] for key in ("version", "fork_version", "source_revision", "upstream_revision", "archive_sha256")}
-    record.update(modified=True, packaging_revision=revision, files=hashes, build=build,
-                  source_url="https://github.com/HighDelay/" + component + "-nvk/tree/" + spec["source_revision"])
+    record = {key: spec[key] for key in ("version", "source_revision", "upstream_revision", "archive_sha256")}
+    if modified:
+        record["fork_version"] = spec["fork_version"]
+    source_repo = "doitsujin/dxvk" if "upstream_release" in spec else "HighDelay/" + component + "-nvk"
+    record.update(modified=modified, packaging_revision=revision, files=hashes, build=build,
+                  source_url="https://github.com/" + source_repo + "/tree/" + spec["source_revision"])
     if component == "vkd3d":
         record["binding_policy"] = "Descriptor sets for NVK on Wine Darwin; other drivers/hosts unchanged"
     for name, relative in entries.items():
@@ -186,5 +229,7 @@ def import_component(root, component, archive, source):
         target.chmod(0o755 if name.endswith(".dll") else 0o644)
     (root / spec["record"]).write_text(json.dumps(record, indent=2) + "\n")
     identity = {key: value for key, value in record.items() if key not in ("files", "build", "source_url")}
-    identity.update(build_record=spec["record"], patch=component + "/source-changes.patch")
+    identity["build_record"] = spec["record"]
+    if modified:
+        identity["patch"] = component + "/source-changes.patch"
     return identity, [*hashes, spec["record"]]

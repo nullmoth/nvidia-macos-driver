@@ -2,7 +2,7 @@
 
 [User setup: Wine, CrossOver and YAAGL](INSTALL.md). This page covers source,
 packaging and validation. The launcher lives in [HighDelay/yaagl-nvk](https://github.com/HighDelay/yaagl-nvk)
-and the repaired DXVK pair in [HighDelay/dxvk-nvk](https://github.com/HighDelay/dxvk-nvk/tree/nvk-3.1.1).
+and the matching DXVK package in [HighDelay/dxvk-nvk](https://github.com/HighDelay/dxvk-nvk/tree/nvk-3.2).
 
 This package lets Windows D3D11 applications use the fork's native NVK renderer
 through Wine and DXVK. The modified YAAGL launcher selects the package and keeps
@@ -199,7 +199,7 @@ there is no second DXVK release pin in the launcher.
 
 For a fresh developer bundle, the build needs Xcode command line tools, Python
 3.12 or newer, Vulkan headers, the matching private NVK renderer, the pinned Wine
-archive and repaired DXVK fork package below, and their license/source records.
+archive and the official DXVK archive below, and their license/source records.
 Use an output directory that does not already exist. Normal driver packaging
 reuses a validated compact provider as described in the next section.
 
@@ -209,7 +209,7 @@ python3 nvk/wine-macos/package.py \
   --renderer inputs/minecraft-runtime/lib/libnvk_renderer.dylib \
   --headers inputs/Vulkan-Headers/include \
   --wine-archive inputs/wine-crossover-11.0-1-osx64-signed.tar.xz \
-  --dxvk-archive inputs/dxvk-nvk-3.1.1-1-x64.tar.gz \
+  --dxvk-archive inputs/dxvk-3.2.tar.gz \
   --dxvk-source inputs/dxvk-nvk \
   --mesa-license inputs/Mesa-license.rst \
   --wine-cert-fragment inputs/yaagl-wine-cert.inf.fragment
@@ -224,10 +224,10 @@ The frontend alone can be built with `build.py --output ... --renderer ...
 | Dependency | Pinned identity |
 |---|---|
 | Wine archive | Download `wine-crossover-11.0-1-osx64-signed.tar.xz` from [YAAGL's Wine releases](https://github.com/yaagl/anime-game-wine/releases), [tested tag](https://github.com/yaagl/anime-game-wine/releases/tag/wine-crossover-11.0-1-signed); SHA-256 `89fa7e90fb626523a90d5867a03c6be785d017176739c6320a3b86c7838c3a35` |
-| DXVK fork package | [`v3.1.1-nvk.1`](https://github.com/HighDelay/dxvk-nvk/releases/tag/v3.1.1-nvk.1), `dxvk-nvk-3.1.1-1-x64.tar.gz` |
-| DXVK package SHA-256 | `b7cb40774f1209e8b014a2ae9c2faed374ff4ebeec2dbb7f49cf3589c6aed88e` |
+| DXVK archive | [Official DXVK v3.2](https://github.com/doitsujin/dxvk/releases/tag/v3.2), `dxvk-3.2.tar.gz` |
+| DXVK archive SHA-256 | `17449ed21602377971289eb2984750699825ac1bac3bbfa2426b2bba0f355692` |
 | YAAGL NVK integration | `eb42ac6f596b3b3686f3f8b58b9c46ed56937f01`, on base `4543cc5c5a66e8d1a702111fb095682019948fcb` |
-| DXVK source checkout | Release commit `c8add916913a407b71482fe85e86bf8e68bf538f`; runtime repair `e1c9938a60e1fbdb89a265e1087b2395ca17933e` |
+| DXVK source checkout | Upstream v3.2 commit `1011dd97474a1c8c2608f3466429e4df45b36b7c` or fork commit `669cf1591f041f90c67f5486f0c2fb78620b57e6` |
 
 For standalone Wine, use the unsigned archive linked in the
 [setup guide](INSTALL.md#standalone-wine); it is available directly from the same
@@ -255,23 +255,22 @@ python3 nvk/wine-macos/provider.py \
   --base inputs/validated-provider --output out/wine-provider
 ```
 
-DXVK and VKD3D use the same explicit update interface. Supply a pinned fork
-package and its matching clean source checkout for either component or both:
+DXVK and VKD3D use the same explicit update interface. Supply the pinned archive
+and matching clean source checkout for either component or both:
 
 ```sh
 python3 nvk/wine-macos/provider.py \
   --base inputs/validated-provider --output out/updated-provider \
-  --dxvk-archive inputs/dxvk-nvk-3.1.1-1-x64.tar.gz \
+  --dxvk-archive inputs/dxvk-3.2.tar.gz \
   --dxvk-source inputs/dxvk-nvk \
   --vkd3d-archive inputs/vkd3d-nvk-3.1-nvk.2-x64.tar.gz \
   --vkd3d-source inputs/vkd3d-nvk
 ```
 
 The shared importer, [component_packages.py](component_packages.py), pins both
-packages and verifies archive/internal checksums, clean source identity, runtime
-patches, compiler-output hashes, x64 DLL pairs and licenses before copying them.
-It accepts the repaired fork packages, rather than replacing them with stock
-upstream DLLs. The output is staged privately and checked before it is finalized.
+archives and verifies their checksums, clean source identity, DLL pairs and
+licenses. The DXVK 3.2 check matches the official upstream DLL hashes. The
+VKD3D check verifies the internal checksums, runtime patch and compiler record.
 
 DXVK's package is available from its release linked above. The qualified VKD3D
 `3.1-nvk.2` package is built and packaged in its fork using the
@@ -280,10 +279,9 @@ Its older public `3.1-nvk.1` archive lacks the NVK descriptor-set repair and is
 not a substitute. Unchanged VKD3D bytes can be inherited from the existing provider
 without obtaining that build archive again.
 
-Both packages supply `source-changes.patch`; the importer places them under
-`dxvk/` and `vkd3d/`, alongside their matched pairs. `DXVK-BUILD.json` and
-`VKD3D-BUILD.json` retain the component build provenance. These are generated
-package artifacts, not duplicate patches maintained in this driver's source tree.
+`DXVK-BUILD.json` and `VKD3D-BUILD.json` retain the component provenance.
+`vkd3d/source-changes.patch` records the VKD3D changes. Providers with the
+patched DXVK 3.1.1 pair retain `dxvk/source-changes.patch`.
 
 `nvk-runtime install` continues to install only D3D11/DXGI. The explicit
 `install-d3d12` command installs both graphics pairs, preserving independent
@@ -307,7 +305,16 @@ Compiled bundles remain release assets rather than checked-in binaries.
 
 ## Integrity, logs and rollback
 
-### DXVK shared-resource fallback repair
+### DXVK shared resources
+
+DXVK 3.2 incorporates the two repairs for unsupported Win32 sharing.
+An unshared image uses local storage. A fence with unsupported export
+uses a local timeline semaphore and rejects requests for an external handle.
+The official x64 pair passed the shared-texture, fence and windowed D3D11
+probes on RTX 2060 SUPER, Tahoe 26.7.3 and Wine 11.0-1.
+See the [DXVK fork notes](https://github.com/HighDelay/dxvk-nvk/blob/nvk-3.2/docs/NVK.md).
+
+#### DXVK 3.1.1 history
 
 The stock DXVK 3.1.1 DLLs crash on the tested ZZZ startup when shared memory is
 unavailable: a rejected sharing request still propagates its handle type into the

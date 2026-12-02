@@ -388,6 +388,15 @@ def validate_wine_frontend(root, record_name="FRONTEND-BUILD.json"):
     return record
 
 
+def dxvk_records(dxvk):
+    require(isinstance(dxvk, dict), "missing DXVK identity")
+    if dxvk.get("version") == "3.1.1+nvk-shared-fallback":
+        return ("DXVK-BUILD.json", "dxvk/source-changes.patch")
+    require(dxvk.get("version") == "3.2" and dxvk.get("modified") is False and "patch" not in dxvk,
+            "Wine/NVK needs a qualified DXVK pair")
+    return ("DXVK-BUILD.json",)
+
+
 def validate_wine_runtime(root, checker):
     require(root.is_dir() and not root.is_symlink(), "missing Wine/NVK provider directory")
     validate_links(root.resolve())
@@ -398,14 +407,13 @@ def validate_wine_runtime(root, checker):
             and "wine" not in fields, "stage a compact provider, not a bundled Wine installation")
     require(fields.get("platform") == {"os": "macos", "arch": "x86_64", "minimum_macos": "15.5"},
             "incompatible Wine/NVK provider platform")
-    require(fields.get("dxvk", {}).get("version") == "3.1.1+nvk-shared-fallback",
-            "Wine/NVK requires the repaired DXVK pair")
     require(fields.get("launch_defaults", {}).get("DXVK_CONFIG") == "dxvk.enableDescriptorBuffer = False",
             "Wine/NVK descriptor-set default is missing")
     required = {"lib/libnvk_wine.dylib", "lib/libnvk_renderer.dylib", "bin/nvk-runtime",
-                "dxvk/x64/d3d11.dll", "dxvk/x64/dxgi.dll", "dxvk/source-changes.patch", "DXVK-BUILD.json",
+                "dxvk/x64/d3d11.dll", "dxvk/x64/dxgi.dll",
                 "LICENSES/frontend-PolyForm-Noncommercial-1.0.0.txt", "LICENSES/DXVK-zlib.txt",
                 "LICENSES/Mesa-license.rst", "LICENSES/Wine-LGPL-2.1.txt"}
+    required.update(dxvk_records(fields.get("dxvk")))
     if fields.get("vkd3d") is not None:
         require(isinstance(fields["vkd3d"], dict) and fields["vkd3d"].get("version") == "3.1",
                 "unexpected vkd3d-proton version")

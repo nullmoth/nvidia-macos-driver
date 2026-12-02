@@ -2088,14 +2088,17 @@ launcher setting is required.
 
 ## Wine component package imports, 2026-11-18
 
-Keep the shared DXVK/VKD3D fork-package importer in
+Keep the shared DXVK/VKD3D importer in
 `nvk/wine-macos/component_packages.py` and the symmetric archive/source inputs in
 `provider.py`. The developer bootstrap uses that same DXVK import path. Each
-component fork owns its runtime patch and compiler records; the driver verifies
-and bundles those artifacts without a second local patch or DLL build/strip step.
+component's records identify the verified archive and DLL pair. DXVK 3.2 comes
+from the official upstream archive. VKD3D imports its fork's patch and compiler
+records.
 Preserve archive pins, source/patch/license verification, complete matched x64
 pairs and atomic provider staging. The default inherits existing pairs and records;
-explicit inputs must retain both the DXVK fallback and VKD3D descriptor-set repairs.
+explicit inputs must retain the DXVK shared-resource and VKD3D descriptor-set
+repairs. DXVK 3.2 incorporates the former upstream. Verify the official pair's
+hashes and source revision. Retain the patch record for 3.1.1 providers.
 This tooling cleanup does not require replacing an installed provider or release.
 
 ## Native NVK runtime for Wine / DXVK
@@ -2109,7 +2112,7 @@ WSI/HDR/external-handle extensions and queries, the private staged IOSurface
 import, stable swapchain images and completion/lifetime rules from Minecraft.
 Resize of a valid drawable returns OUT_OF_DATE so Wine can recreate its chain.
 
-Keep the matched DXVK 3.1.1 shared-resource fallback repair, source/license records,
+Keep the matched DXVK 3.2 pair, source/license records,
 `dxvk.enableDescriptorBuffer = False` default, and paired DLL install/rollback
 journal. A rejected external-sharing request must not call an unavailable Win32
 export function. Do not advertise general GPU-handle sharing or fake successful
@@ -2123,8 +2126,8 @@ only; Wine downloads on first setup, while NVK and the matched DXVK pair come
 from the installed driver provider. Prefix DLL originals must
 remain restorable after a runtime update, including interrupted operations.
 
-YAAGL integration is maintained in HighDelay/yaagl-nvk, repaired DXVK in
-HighDelay/dxvk-nvk (`nvk-3.1.1`). YAAGL requires the installed driver provider;
+YAAGL integration is maintained in HighDelay/yaagl-nvk and the DXVK package in
+HighDelay/dxvk-nvk (`nvk-3.2`). YAAGL requires the installed driver provider;
 there is no bundled renderer fallback or separate DXVK download. Its private
 Wine archive is checksum-pinned and prepared without altering ordinary Wine.
 An identical DXVK pair can adopt the provider identity

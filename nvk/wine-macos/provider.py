@@ -17,7 +17,7 @@ import tempfile
 
 REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO / "build"))
-from stage_package import validate_wine_frontend
+from stage_package import dxvk_records, validate_wine_frontend
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from component_packages import import_component
 CRITICAL = (
@@ -148,8 +148,7 @@ def build(base, output, vkd3d_archive=None, vkd3d_source=None, frontend=None,
         raise ValueError("Supply --nvapi-archive, --nvapi-source and --ngx-archive together")
     subprocess.run([str(base / "bin/nvk-runtime"), "check", str(base)], check=True)
     source = json.loads((base / "nvk-wine-runtime.json").read_text())
-    if source["dxvk"]["version"] != "3.1.1+nvk-shared-fallback":
-        raise ValueError("Use the repaired DXVK 3.1.1 pair, not the stock release")
+    dxvk_metadata = dxvk_records(source["dxvk"])
     if frontend:
         validate_wine_frontend(frontend.resolve(strict=True), "BUILD.json")
     else:
@@ -162,7 +161,7 @@ def build(base, output, vkd3d_archive=None, vkd3d_source=None, frontend=None,
         root.mkdir()
         paths = list(CRITICAL[:3])
         if not dxvk_archive:
-            paths.extend([*CRITICAL[3:], "dxvk/source-changes.patch", "DXVK-BUILD.json"])
+            paths.extend([*CRITICAL[3:], *dxvk_metadata])
         if source.get("frontend_build"):
             if source["frontend_build"] != "FRONTEND-BUILD.json":
                 raise ValueError("Unknown frontend build record")
@@ -247,7 +246,7 @@ def build(base, output, vkd3d_archive=None, vkd3d_source=None, frontend=None,
                                 "DXVK_HUD": "devinfo,fps,frametimes,scale=1.25",
                                 "WINEDLLOVERRIDES": "d3d11,dxgi=n"},
             "validation": {"component_inputs": {
-                               "dxvk": "Verified fork archive" if dxvk_archive else "Inherited byte-for-byte",
+                               "dxvk": "Verified component archive" if dxvk_archive else "Inherited byte-for-byte",
                                "vkd3d": "Verified fork archive" if vkd3d_archive else "Inherited byte-for-byte" if vkd3d else "Absent",
                                "dlss": "Verified archives" if all(dlss_inputs) else "Inherited byte-for-byte" if dlss else "Absent"},
                            "native_libraries": "Validated frontend build" if frontend else "Inherited byte-for-byte",
@@ -287,11 +286,11 @@ def build(base, output, vkd3d_archive=None, vkd3d_source=None, frontend=None,
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--base", type=Path, required=True, help="validated compact provider or full Wine/NVK runtime with repaired DXVK")
+    parser.add_argument("--base", type=Path, required=True, help="validated compact provider or full Wine/NVK runtime")
     parser.add_argument("--output", type=Path, required=True, help="new compact provider directory")
     for name in ("dxvk", "vkd3d"):
-        parser.add_argument("--" + name + "-archive", type=Path, help="optional pinned " + name + "-nvk fork package")
-        parser.add_argument("--" + name + "-source", type=Path, help="matching clean fork source for license/provenance records")
+        parser.add_argument("--" + name + "-archive", type=Path, help="optional pinned " + name + " archive")
+        parser.add_argument("--" + name + "-source", type=Path, help="matching clean source for license and provenance records")
     parser.add_argument("--frontend", type=Path, help="optional Wine frontend build using the same renderer")
     parser.add_argument("--renderer-source", type=Path, help="explicit verified upstream renderer for a frontend/backend upgrade")
     parser.add_argument("--nvapi-archive", type=Path, help="optional pinned DXVK-NVAPI 0.9.2 archive")

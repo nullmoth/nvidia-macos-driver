@@ -27,12 +27,14 @@ def fixture_platform(command, *args, **kwargs):
 
 
 class PackageFixture:
-    def __init__(self, root, component):
+    def __init__(self, root, component, *, stock_dxvk=False):
         self.component = component
+        self.stock_dxvk = stock_dxvk
         self.root = root / component
         self.source = self.root / "source"
         self.source.mkdir(parents=True)
-        self.spec = copy.deepcopy(packages.PACKAGES[component])
+        template = packages.DXVK_311_PACKAGE if component == "dxvk" and not stock_dxvk else packages.PACKAGES[component]
+        self.spec = copy.deepcopy(template)
         self.runtime_file = ("src/dxvk/dxvk_image.cpp" if component == "dxvk"
                              else "libs/vkd3d/device.c")
         path = self.source / self.runtime_file
@@ -42,15 +44,19 @@ class PackageFixture:
             (self.source / name).write_text(component + " " + name + " license\n")
         self.git("init", "-q")
         self.spec["upstream_revision"] = self.commit("upstream")
-        path.write_text("int sharing = 0;\n")
-        self.spec["source_revision"] = self.commit("runtime repair")
+        if stock_dxvk:
+            self.spec["source_revision"] = self.spec["upstream_revision"]
+        else:
+            path.write_text("int sharing = 0;\n")
+            self.spec["source_revision"] = self.commit("runtime repair")
         # Packaging/docs commits may follow the compiled runtime revision.
         (self.source / "README.md").write_text("setup\n")
         self.spec["packaging_revision"] = self.commit("packaging")
         patch = self.git("diff", "--binary", self.spec["upstream_revision"],
                          self.spec["source_revision"], "--", *self.spec["runtime_paths"])
-        self.files = {name: (self.source / name).read_bytes() for name in self.spec["licenses"]}
-        self.files["source-changes.patch"] = patch
+        self.files = {} if stock_dxvk else {name: (self.source / name).read_bytes() for name in self.spec["licenses"]}
+        if not stock_dxvk:
+            self.files["source-changes.patch"] = patch
         for index, name in enumerate(self.spec["dlls"]):
             data = bytearray(256)
             data[:2] = b"MZ"
@@ -59,7 +65,10 @@ class PackageFixture:
             data[152:154] = b"\x0b\x02"
             data[-1] = index
             self.files["x64/" + name] = bytes(data)
-        if component == "dxvk":
+        if stock_dxvk:
+            self.spec["upstream_dlls"] = {name: packages.sha256(data) for name, data in self.files.items()
+                                          if name.startswith("x64/")}
+        elif component == "dxvk":
             self.metadata = {
                 "documentation_commit": self.spec["packaging_revision"],
                 "equivalent_code_commit": self.spec["source_revision"],
@@ -93,6 +102,8 @@ class PackageFixture:
         return self.git("rev-parse", "HEAD").decode().strip()
 
     def sync_metadata(self):
+        if self.stock_dxvk:
+            return
         dlls = {"x64/" + name: packages.sha256(self.files["x64/" + name]) for name in self.spec["dlls"]}
         if self.component == "dxvk":
             self.metadata["dlls"] = dlls
@@ -107,7 +118,7 @@ class PackageFixture:
             self.files["BUILD.json"] = json.dumps(self.metadata).encode()
 
     def write_archive(self, checksums=True, extra=None):
-        if checksums:
+        if checksums and not self.stock_dxvk:
             self.files["SHA256SUMS"] = "".join(packages.sha256(data) + "  " + name + "\n"
                                                for name, data in sorted(self.files.items())
                                                if name != "SHA256SUMS").encode()
@@ -161,6 +172,24 @@ class ComponentPackageTests(unittest.TestCase):
         for f in self.fixtures():
             f.spec["archive_sha256"] = "0" * 64
             self.assert_rejected(f, "Unrecognized")
+
+    def test_stock_dxvk_import_keeps_upstream_provenance_without_a_patch(self):
+        f = PackageFixture(self.root, "dxvk", stock_dxvk=True)
+        identity, paths = f.load()
+        self.assertFalse(identity["modified"])
+        self.assertNotIn("patch", identity)
+        self.assertNotIn("dxvk/source-changes.patch", paths)
+        build = json.loads((f.output / identity["build_record"]).read_text())
+        self.assertEqual(build["build"]["upstream_release"], f.spec["upstream_release"])
+        self.assertEqual(build["build"]["files"], f.spec["upstream_dlls"])
+        for name, value in f.spec["upstream_dlls"].items():
+            self.assertEqual(packages.digest(f.output / ("dxvk/" + name)), value)
+
+    def test_stock_dxvk_requires_the_original_upstream_pair(self):
+        f = PackageFixture(self.root, "dxvk", stock_dxvk=True)
+        f.files["x64/dxgi.dll"] += b"different build"
+        f.write_archive()
+        self.assert_rejected(f, "upstream artifact hash mismatch")
 
     def test_internal_checksum_tampering_is_rejected(self):
         for f in self.fixtures():
@@ -313,7 +342,8 @@ class ProviderInheritanceTests(unittest.TestCase):
                 self.assertFalse(self.output.exists())
 
     def test_explicit_components_use_the_same_import_path_and_refresh_all_records(self):
-        fixtures = [PackageFixture(self.root, name) for name in ("dxvk", "vkd3d")]
+        fixtures = [PackageFixture(self.root, "dxvk", stock_dxvk=True),
+                    PackageFixture(self.root, "vkd3d")]
         inputs = {f.component + "_" + name: getattr(f, name) for f in fixtures for name in ("archive", "source")}
         with mock.patch.dict(packages.PACKAGES, {f.component: f.spec for f in fixtures}), \
                 mock.patch.object(provider, "validate_wine_frontend"), \
@@ -324,14 +354,18 @@ class ProviderInheritanceTests(unittest.TestCase):
             self.assertEqual(result[f.component]["source_revision"], f.spec["source_revision"])
             self.assertEqual(result[f.component]["archive_sha256"], packages.digest(f.archive))
             for original, relative in f.spec["licenses"].items():
-                self.assertEqual((self.output / relative).read_bytes(), f.files[original])
+                self.assertEqual((self.output / relative).read_bytes(), (f.source / original).read_bytes())
             for name in f.spec["dlls"]:
                 relative = f.component + "/x64/" + name
                 self.assertEqual((self.output / relative).read_bytes(), f.files["x64/" + name])
                 self.assertEqual(result["files"][relative], packages.sha256(f.files["x64/" + name]))
-            patch = result[f.component]["patch"]
+            if f.stock_dxvk:
+                self.assertFalse((self.output / "dxvk/source-changes.patch").exists())
+                self.assertNotIn("dxvk/source-changes.patch", result["files"])
+            else:
+                patch = result[f.component]["patch"]
+                self.assertEqual(result["files"][patch], packages.digest(self.output / patch))
             record = result[f.component]["build_record"]
-            self.assertEqual(result["files"][patch], packages.digest(self.output / patch))
             self.assertEqual(result["files"][record], packages.digest(self.output / record))
         for relative in provider.CRITICAL[:2]:
             self.assertEqual((self.output / relative).read_bytes(), (self.base / relative).read_bytes())
