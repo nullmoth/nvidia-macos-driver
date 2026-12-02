@@ -527,6 +527,26 @@ static bool nvmtl_sandbox_decoder_bridge_available(const char *me)
     });
     return allowed;
 }
+// NVMTL_SANDBOX_NVDEC in nvrm610.conf: a comma-separated list of process names (exact, case-sensitive, spaces inside a
+// name allowed). A native sandboxed player named there registers the decoders in its own process. Players that ask
+// VTIsHardwareDecodeSupported, or require a hardware session, get "no" from the delegated path. There is no wildcard:
+// local decoding froze QuickTime's picture, so every app is opted in one at a time.
+static bool nvmtl_sandboxed_app_opted_in(const char *me)
+{
+    const char *p = getenv("NVMTL_SANDBOX_NVDEC");
+    if (!me || !*me || !p) return false;
+    const size_t want = strlen(me);
+    while (*p) {
+        const char *end = strchr(p, ',');
+        const char *next = end ? end + 1 : p + strlen(p);
+        if (!end) end = next;
+        while (p < end && (*p == ' ' || *p == '\t')) p++;
+        while (end > p && (end[-1] == ' ' || end[-1] == '\t')) end--;
+        if ((size_t)(end - p) == want && !memcmp(p, me, want)) return true;
+        p = next;
+    }
+    return false;
+}
 static bool nvmtl_can_register_decoder(const char *me)
 {
     if (nvmtl_is_webkit_gpu_process(me)) {
@@ -538,7 +558,7 @@ static bool nvmtl_can_register_decoder(const char *me)
     if (nvmtl_is_decode_service(me) || !nvmtl_is_sandboxed()) return true;
     // Native sandboxed players delegate to VTDecoderXPCService. Chromium's GPU process and Gecko's
     // RDD/GPU processes query local capability and can use the accelerator connections in their sandbox.
-    return (nvmtl_is_chromium_gpu_process() || nvmtl_is_gecko_decoder_process())
+    return (nvmtl_is_chromium_gpu_process() || nvmtl_is_gecko_decoder_process() || nvmtl_sandboxed_app_opted_in(me))
         && nvmtl_sandbox_decoder_bridge_available(me);
 }
 static void nvmtl_nvdec_register(void)

@@ -25,9 +25,15 @@ plugin and a source/license record in `/Library/GPUBundles/nvmtl/video`.
 Applications register it when creating a Metal device; VideoToolbox encoder and
 decoder services also register their own codec role at plugin load, without a
 render device. Configuration is applied before service registration. Native
-sandboxed players retain decoder-service delegation. A pre-existing explicit
-setting is preserved. Restart the application after changing it; no reboot is
-needed for a userland codec update.
+sandboxed players retain decoder-service delegation, unless they are listed as
+below. A pre-existing explicit setting is preserved. Restart the application
+after changing it; no reboot is needed for a userland codec update.
+
+A sandboxed player that asks VideoToolbox for a hardware session, as Stremio
+does, gets "no" from the delegated path. Name its process in
+`NVMTL_SANDBOX_NVDEC` in `nvrm610.conf` (comma-separated, exact names) and it
+registers the decoders itself. The complete package lists `Stremio`; an empty
+value turns the list off. Remove an app whose picture freezes.
 
 Applications must request VideoToolbox decoding for that codec. A registered
 VP8 decoder does not redirect an application's private software VP8 decoder.

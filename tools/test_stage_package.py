@@ -111,13 +111,14 @@ class StagePackage(unittest.TestCase):
         self.assertEqual((self.output / STAGE.VIDEO_ADDON).read_bytes(), library.read_bytes())
         conf = (self.output / STAGE.RUNTIME / "nvrm610.conf").read_text()
         self.assertIn("NVMTL_WEBKIT_NVDEC=1\n", conf)
+        self.assertIn("\nNVMTL_SANDBOX_NVDEC=Stremio\n", conf)
         self.assertIn("NVMTL_NVENCVT=OBS\n", conf)
         self.assertNotIn("NVMTL_NVENCVT=1\n", conf)
         self.assert_manifest(self.output)
         self.assert_unchanged()
 
     def test_reused_addon_preserves_safari_optout(self):
-        config = b"NVMTL_NVENCVT=1\nNVMTL_WEBKIT_NVDEC=0\n"
+        config = b"NVMTL_NVENCVT=1\nNVMTL_WEBKIT_NVDEC=0\nNVMTL_SANDBOX_NVDEC=\n"
         self.add_inherited_video_runtime(config)
         self.stage()
         self.assertEqual((self.output / STAGE.RUNTIME / "nvrm610.conf").read_bytes(), config)

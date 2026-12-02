@@ -116,7 +116,8 @@ class VideoRuntime(unittest.TestCase):
             self.assertTrue(updated.startswith(original))
             self.assertEqual(updated.count('\nNVMTL_NVENCVT='), 1)
             self.assertIn('\nNVMTL_WEBKIT_NVDEC=1\n', updated)
-            with_optout = original + 'NVMTL_WEBKIT_NVDEC=0\n'
+            self.assertIn('\nNVMTL_SANDBOX_NVDEC=Stremio\n', updated)
+            with_optout = original + 'NVMTL_WEBKIT_NVDEC=0\nNVMTL_SANDBOX_NVDEC=\n'
             self.assertEqual(STAGE.video_default_config(with_optout), with_optout)
         generated = STAGE.video_default_config('# NVMTL_NVENCVT=0\n')
         self.assertEqual(generated.count('\nNVMTL_NVENCVT=1\n'), 1)

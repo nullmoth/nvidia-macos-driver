@@ -70,6 +70,24 @@ static void IOObjectRelease(io_service_t service) { assert(service == 17); relea
 PRODUCTION
 int main(int argc, char **argv) {
     scenario = atoi(argv[1]);
+    if (argc == 5) { // SCENARIO NAME LIST EXPECTED: per-app opt-in for a native sandboxed client
+        program_argc = 1;
+        unsetenv("NVMTL_NO_NVDEC");
+        setenv("NVMTL_SANDBOX_NVDEC", argv[3], 1);
+        const char *name = !strcmp(argv[2], "(null)") ? NULL : argv[2];
+        const bool expected = atoi(argv[4]);
+        assert(nvmtl_can_register_decoder(name) == expected);
+        assert(nvmtl_can_register_decoder(name) == expected);
+        const bool listed = expected || (scenario >= 2 && scenario <= 4) || scenario == 6;
+        assert(matches == (listed ? 1 : 0)); // an app that is not listed never touches the accelerator
+        assert(closes == (expected ? 2 : scenario == 4 ? 1 : 0));
+        if (name) {
+            assert(nvmtl_nvencvt_scope(name, expected) == (2u | (expected ? 1u : 0u)));
+            setenv("NVMTL_NO_NVDEC", "1", 1);
+            assert(nvmtl_nvencvt_scope(name, expected) == 2u);
+        }
+        return 0;
+    }
     if (argc == 6) {
         const char *name = argv[2];
         program_argc = 1;
@@ -236,6 +254,28 @@ def main():
             (5, webkit + ".other", "1", "", 0),
         ):
             subprocess.run([str(exe), str(bridge), client, enabled, disabled, str(expected)], check=True)
+        for bridge, client, names, expected in (
+            (5, "Stremio", "Stremio", 1),
+            (5, "Stremio", "IINA, Stremio", 1),
+            (5, "Stremio", " Stremio\t,IINA", 1),
+            (5, "My Player", "Stremio,My Player", 1),
+            (5, "Stremio", "", 0),
+            (5, "Stremio", ",, ,", 0),
+            (5, "Stremio", "1", 0),
+            (5, "Stremio", "*", 0),
+            (5, "Stremio", "stremio", 0),
+            (5, "Stremio", "Stremio2", 0),
+            (5, "Stremio", "Strem", 0),
+            (5, "Stremio", "Stremio IINA", 0),
+            (5, "QuickTime Player", "Stremio", 0),
+            (5, "(null)", "Stremio", 0),
+            (2, "Stremio", "Stremio", 0),
+            (3, "Stremio", "Stremio", 0),
+            (4, "Stremio", "Stremio", 0),
+            (6, "Stremio", "Stremio", 0),
+        ):
+            subprocess.run([str(exe), str(bridge), client, names, str(expected)], check=True)
+        print("PASS listed sandboxed apps register, others (QuickTime) delegate, and the bridge check still applies")
         print("PASS WebKit GPU opt-in, decoder-only addon scope and both accelerator clients")
     for codec in ("nvmtl_nvdec_register", "nvmtl_nvdec_hevc_register"):
         start = SOURCE.index("static void " + codec + "(void)\n{")
