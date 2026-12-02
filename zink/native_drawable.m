@@ -10,6 +10,7 @@
 @property(weak) NSView *view;
 @property(weak) NSWindow *firstWindow;
 @property(strong) CAMetalLayer *layer;
+@property(strong) NSMapTable<NSView *, CAMetalLayer *> *inactiveLayers;
 @property uint32_t deviceID;
 @property unsigned width, height;
 @property BOOL pending, opaque, displaySync, secondaryWindow;
@@ -32,6 +33,14 @@ static void reset_prefetch(NVKZinkTarget *target)
    ++target.generation;
    target.prefetchActive = NO;
    target.readyDrawable = nil;
+}
+
+// Called on main under the target lock. The views own the inactive layers.
+static void remove_inactive_layers(NVKZinkTarget *target)
+{
+   for (CAMetalLayer *layer in target.inactiveLayers.objectEnumerator)
+      [layer removeFromSuperlayer];
+   target.inactiveLayers = nil;
 }
 
 // Called under the target lock. The worker never holds this lock across
@@ -106,13 +115,32 @@ void nvk_native_bind_view(CGLContextObj context, void *pointer)
       NVKZinkTarget *target = table[key];
       if (!target && view) { target = [NVKZinkTarget new]; table[key] = target; }
       @synchronized(target) {
-         if (target.view != view) {
+         NSView *previous = target.view;
+         NSWindow *window = view.window;
+         if (previous != view) {
             reset_prefetch(target);
-            [target.layer removeFromSuperlayer]; target.layer = nil;
+            NSWindow *previousWindow = previous.window;
+            if (target.layer && previousWindow && window && previousWindow != window) {
+               // A toolkit can switch windows before AppKit composites the last swap.
+               if (!target.inactiveLayers)
+                  target.inactiveLayers = [NSMapTable weakToWeakObjectsMapTable];
+               [target.inactiveLayers setObject:target.layer forKey:previous];
+            } else {
+               [target.layer removeFromSuperlayer];
+            }
+            target.layer = nil;
+            if (view) {
+               CAMetalLayer *layer = [target.inactiveLayers objectForKey:view];
+               [target.inactiveLayers removeObjectForKey:view];
+               CALayer *parent = layer.superlayer;
+               if (parent && parent == view.layer) target.layer = layer;
+               else [layer removeFromSuperlayer];
+            } else {
+               remove_inactive_layers(target);
+            }
             target.view = view; target.width = target.height = 0;
             target.pending = NO;
          }
-         NSWindow *window = view.window;
          NSWindow *first = target.firstWindow;
          if (!first && window) target.firstWindow = window;
          target.secondaryWindow = (!mode || !strcmp(mode, "auto")) && first && window && window != first;
@@ -133,6 +161,7 @@ void nvk_native_remove(CGLContextObj context)
       @synchronized(target) {
          reset_prefetch(target);
          [target.layer removeFromSuperlayer]; target.layer = nil; target.view = nil;
+         remove_inactive_layers(target);
       }
    };
    if ([NSThread isMainThread]) remove(); else dispatch_async(dispatch_get_main_queue(), remove);

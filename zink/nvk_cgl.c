@@ -830,8 +830,7 @@ static int prepare_gpu_present(struct nvk_cgl_bridge *b)
    if (b->apple_uncertain || !nvk_zink_make_current(b->zink)) return 0;
    for (unsigned i = 0; i < 2; ++i) {
       b->gpu_present[i].surface = create_present_surface(b->width, b->height);
-      if (!b->gpu_present[i].surface ||
-          !nvk_zink_present_import(b->zink, i, b->gpu_present[i].surface)) goto failure;
+      if (!b->gpu_present[i].surface) goto failure;
       use_original(b);
       glGenTextures(1, &b->gpu_present[i].texture);
       glBindTexture(GL_TEXTURE_RECTANGLE, b->gpu_present[i].texture);
@@ -872,6 +871,10 @@ static int gpu_present(struct nvk_cgl_bridge *b)
    }
    use_zink(b);
    IOSurfaceRef surface = b->gpu_present[slot].surface;
+   /* Zink drops its imports on resize, even if the cached Apple texture
+    * still fits when the context returns to this window. Reimport after
+    * Apple finishes reading the slot. An existing import is a no-op. */
+   if (!nvk_zink_present_import(b->zink, slot, surface)) return fail("Cannot import GPU presentation surface");
    if (IOSurfaceLock(surface, 0, NULL) != kIOReturnSuccess) return fail("Cannot lock GPU presentation surface");
    int ok = nvk_zink_present_begin(b->zink, slot, 1, opaque_drawable(b->context));
    if (!nvk_zink_present_wait(b->zink, slot)) {
