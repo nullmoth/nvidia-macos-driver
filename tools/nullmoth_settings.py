@@ -31,7 +31,7 @@ def S(id, group, title, where, key, kind, help, values=None, rng=None, effect="r
 
 CATALOG = [
     S("hdr", "Display", "HDR10", "bootarg", "nvfbhdr", "bool", "Advertise HDR10 to displays that list PQ in their EDID."),
-    S("10bit", "Display", "10-bit colour", "bootarg", "nvfb10bit", "bool", "Scan out 30-bit surfaces on mode changes."),
+    S("10bit", "Display", "10-bit colour", "bootarg", "nvfb10bit", "bool", "Scan out 30-bit surfaces on mode changes and offer the modes in 30-bit colour."),
     S("vrr", "Display", "Variable refresh rate (G-Sync Compatible / Adaptive-Sync)", "bootarg", "nvfbvrr", "bool",
       "Let WindowServer request variable refresh on displays that support it."),
     S("bpc", "Display", "Output colour depth", "bootarg", "nvfbbpc", "enum", "Bits per colour channel on the link; default lets the driver pick.",

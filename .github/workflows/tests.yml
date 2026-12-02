@@ -38,7 +38,7 @@ jobs:
         run: |
           python3 tools/run_all_tests.py -j 3 \
             test_device_refusal.py test_hybrid_fb_dependent_id.py \
-            test_install_weg_gfxrst.py test_nvrmfb_connect_owed.py \
+            test_install_weg_gfxrst.py test_nvrmfb_connect_owed.py test_fb_10bit_depth.py \
             test_nvrmfb_hotplug_lifecycle.py test_fb_ddc.py test_scanout_reserve.py \
             test_fb_hotplug_nub_parent.py test_fb_hotplug_poll.py test_fb_boot_retry.py \
             test_fb_console_scanout.py test_fb_boot_scanout.py test_fb_hdr.py test_iop_login_frame.py test_accel_framebuffer_resource.py \
