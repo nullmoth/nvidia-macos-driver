@@ -57,8 +57,11 @@ jobs:
             test_webkit_fixup_efi.py test_optional_webkit_install.py \
             test_native_gld_install.py test_uninstall_kext_paths.py \
             test_stage_package.py test_package_zink.py \
+            test_video_registration.py test_decode_delegation.py test_video_runtime.py test_install_keeps_my_settings.py \
             test_tree_layout.py
-      - name: Per-display scale ownership
-        run: python3 tools/rotation/native_attributes_test.py
+      - name: Native rotation modes and per-display scale ownership
+        run: |
+          python3 tools/rotation/native_modes_test.py
+          python3 tools/rotation/native_attributes_test.py
       - name: Wine component package provenance
         run: python3 tools/wine-nvk/test_provider_packages.py

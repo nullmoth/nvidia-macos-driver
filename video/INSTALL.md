@@ -29,11 +29,12 @@ sandboxed players retain decoder-service delegation, unless they are listed as
 below. A pre-existing explicit setting is preserved. Restart the application
 after changing it; no reboot is needed for a userland codec update.
 
-A sandboxed player that asks VideoToolbox for a hardware session, as Stremio
-does, gets "no" from the delegated path. Name its process in
-`NVMTL_SANDBOX_NVDEC` in `nvrm610.conf` (comma-separated, exact names) and it
-registers the decoders itself. The complete package lists `Stremio`; an empty
-value turns the list off. Remove an app whose picture freezes.
+A sandboxed player such as Stremio can register the hardware decoders in its own
+process when listed in `NVMTL_SANDBOX_NVDEC`. The package lists `Stremio` by
+default. To customize the list, put the setting in the `my settings, kept on update`
+block of `nvrm610.conf`. Separate exact process names with commas and keep the
+value within 64 characters for installer updates. Use an empty value to disable
+the list. Remove an app whose picture freezes.
 
 Applications must request VideoToolbox decoding for that codec. A registered
 VP8 decoder does not redirect an application's private software VP8 decoder.

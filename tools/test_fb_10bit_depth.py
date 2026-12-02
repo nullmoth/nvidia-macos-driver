@@ -20,10 +20,13 @@ current = method('IOReturn NVRMNVDAFramebuffer::getCurrentDisplayMode(')
 assert fb.count('info->maxDepthIndex = maxDepth();') == 2 and fb.count('info->maxDepthIndex = grouped ? 0 : maxDepth();') == 1
 assert 'getPixelFormats() override { return maxDepth() ? kPixelFormats30 : kPixelFormats; }' in fb
 submit = method('NvBool NVRMNVDAFramebuffer::submitConfig(struct')
-assert 'if (modeset && fModeDepth) {' in submit and submit.index('if (modeset && fModeDepth)') < submit.index('if (fOutputBpc)')
+assert 'const IOIndex depth = modeDepth < 0 ? fModeDepth : modeDepth;' in submit
+assert submit.index('if (modeset && depth)') < submit.index('if (fOutputBpc)')
 switch = method('IOReturn NVRMNVDAFramebuffer::switchMode(')
-assert switch.index('fModeDepth = depth;') < switch.index('ok = submitConfig(')
-assert switch.index('ok = submitConfig(') < switch.index('if (testOnly || !ok) fModeDepth = shownDepth;') < switch.index('if (testOnly) {')
+assert 'hdr ? 1 : 0, false, depth);' in switch
+assert switch.count('fModeDepth = ') == 1
+assert switch.index('ok = submitConfig(') < switch.index('if (testOnly) {') < switch.index('fModeDepth = depth;')
+assert switch.index('if (!ok) { if (!fSubmissionFaulted)') < switch.index('fModeDepth = depth;')
 admission = switch[switch.index('    if (depth && !testOnly'):switch.index('    const bool want30')]
 assert switch.index(admission) < switch.index('createSurface')
 fixture = r'''

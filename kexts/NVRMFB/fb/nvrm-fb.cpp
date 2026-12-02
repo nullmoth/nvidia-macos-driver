@@ -704,7 +704,7 @@ class NVRMNVDAFramebuffer : public IOFramebuffer {
     bool fFirstPrimaryLogged = false;   // a login screen that never gets one is the black-screen-with-cursor signature
     NvBool submitConfig(struct NvKmsKapiRequestedModeSetConfig *cfg, struct NvKmsKapiModeSetReplyConfig *rep, NvBool commit,
                         bool bootstrap = false, bool cursorOnly = false, bool frame = false, int hdrMode = -1,
-                        bool waitForLatch = false);
+                        bool waitForLatch = false, IOIndex modeDepth = -1);
     thread_call_t fReflip = nullptr;
     unsigned fReflips = 0; int fReflipRc = -99;
     unsigned fVblReg = 0;
@@ -869,7 +869,7 @@ public:
     void demoteScanout();
     void restorePromotion();
     void close() override;
-    // Depth 1 is the same raster in 30-bit colour, offered with nvfb10bit=1. fModeDepth is the depth being set or shown.
+    // Depth 1 is the same raster in 30-bit colour, offered with nvfb10bit=1.
     IOIndex fModeDepth = 0, fSurHomeDepth = 0;
     IOIndex maxDepth() const { return fTenBitEnabled && !fDviModeValidation && !surroundActive() ? 1 : 0; }
 };
@@ -2275,15 +2275,16 @@ void NVRMNVDAFramebuffer::flipFaultLog(const char *why)
 }
 NvBool NVRMNVDAFramebuffer::submitConfig(struct NvKmsKapiRequestedModeSetConfig *cfg,
                                             struct NvKmsKapiModeSetReplyConfig *rep, NvBool commit, bool bootstrap,
-                                            bool cursorOnly, bool frame, int hdrMode, bool waitForLatch)
+                                            bool cursorOnly, bool frame, int hdrMode, bool waitForLatch, IOIndex modeDepth)
 {
     if (!fKms || !fDev || !cfg || !rep || fHead >= 8 || fSubmissionFaulted || fHidden) return NV_FALSE;
     const bool surround = fSurActive || fSurBuilding;
     if (surround && cursorOnly) return NV_FALSE;
     auto &head = cfg->headRequestedConfig[fHead];
     const bool hdr = hdrMode < 0 ? fHdrActive : hdrMode != 0;
+    const IOIndex depth = modeDepth < 0 ? fModeDepth : modeDepth;
     const bool modeset = head.modeSetConfig.bActive && (head.flags.modeChanged || head.flags.activeChanged);
-    if (modeset && fModeDepth) {   // every mode set, so that a wake keeps the 10-bit link
+    if (modeset && depth) {   // every mode set, so that a wake keeps the 10-bit link
         head.modeSetConfig.colorBpc = 10;
         head.flags.colorBpcChanged = NV_TRUE;
     }
@@ -4141,8 +4142,6 @@ IOReturn NVRMNVDAFramebuffer::switchMode(IODisplayModeID id, const struct NvKmsK
     struct NvKmsKapiRequestedModeSetConfig *cfg = (struct NvKmsKapiRequestedModeSetConfig *)IOMalloc(sizeof *cfg);
     struct NvKmsKapiModeSetReplyConfig *rep = (struct NvKmsKapiModeSetReplyConfig *)IOMalloc(sizeof *rep);
     if (!cfg || !rep) { if (cfg) IOFree(cfg, sizeof *cfg); if (rep) IOFree(rep, sizeof *rep); fKms->destroySurface(fDev, ns); return kIOReturnNoMemory; }
-    const IOIndex shownDepth = fModeDepth;
-    fModeDepth = depth;   // submitConfig reads it
     NvBool ok = NV_FALSE;
     for (int commit = 0; commit < (testOnly ? 1 : 2); commit++) {
         nvu_zero(cfg, sizeof *cfg); nvu_zero(rep, sizeof *rep);
@@ -4158,15 +4157,14 @@ IOReturn NVRMNVDAFramebuffer::switchMode(IODisplayModeID id, const struct NvKmsK
         lr->config.compParams.compMode = NVKMS_COMPOSITION_BLENDING_MODE_OPAQUE; lr->config.minPresentInterval = 1;
         lr->flags.surfaceChanged = lr->flags.srcXYChanged = lr->flags.srcWHChanged = lr->flags.dstXYChanged = lr->flags.dstWHChanged = NV_TRUE;
         nvrmUnownedHeadsOff(cfg);
-        if (shownDepth) hr->flags.colorBpcChanged = NV_TRUE;   // back at depth 0 the link returns to NVKMS's own choice
-        ok = submitConfig(cfg, rep, commit ? NV_TRUE : NV_FALSE, false, false, false, hdr ? 1 : 0);
+        if (fModeDepth) hr->flags.colorBpcChanged = NV_TRUE;   // back at depth 0 the link returns to NVKMS's own choice
+        ok = submitConfig(cfg, rep, commit ? NV_TRUE : NV_FALSE, false, false, false, hdr ? 1 : 0, false, depth);
         FBLOG("switchMode 0x%x: %s %ux%u -> raster %ux%u @%u mHz pclk %u rotation 0x%x -> %u (flipResult %d)", (unsigned)id,
               commit ? "COMMIT" : "test", w, h, m.timings.hVisible, m.timings.vVisible, m.timings.refreshRate,
               m.timings.pixelClockHz, (unsigned)transform, (unsigned)ok, (int)rep->flipResult);
         if (!ok) break;
     }
     IOFree(cfg, sizeof *cfg); IOFree(rep, sizeof *rep);
-    if (testOnly || !ok) fModeDepth = shownDepth;
     if (testOnly) {
         fKms->destroySurface(fDev, ns);
         return ok ? kIOReturnSuccess : kIOReturnUnsupportedMode;
@@ -4179,7 +4177,8 @@ IOReturn NVRMNVDAFramebuffer::switchMode(IODisplayModeID id, const struct NvKmsK
     fScanDemoted = want30 && fScanConsole;
     if (managesScanoutCopy()) ++fScanoutGeneration;
     fSurf = ns; fFrontSurf = ns; fMode = m; fW = w; fH = h; fPitch = pitch;
-    fRasterW = m.timings.hVisible; fRasterH = m.timings.vVisible; fCurId = id; fModeSet = true; fModeSwitches++;
+    fRasterW = m.timings.hVisible; fRasterH = m.timings.vVisible;
+    fCurId = id; fModeDepth = depth; fModeSet = true; fModeSwitches++;
     fCurShownKnown = false;   // the mode set named no cursor
     publishFlipWait();
     fHwVblTries = 0;   // a new mode gets its own hardware-vblank tries (fModeSet stays set, so vblFire would not reset them)

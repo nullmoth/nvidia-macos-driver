@@ -13,7 +13,7 @@ names = ['void NVRMNVDAFramebuffer::dtSurfaceSize(', 'static void dtRasterTurned
          'IOReturn NVRMNVDAFramebuffer::setDisplayMode(']
 methods = '\n'.join(method(FB, name) for name in names)
 enumeration = '\n'.join(method(FB, name).replace(' override', '') for name in [
-    'IOItemCount getDisplayModeCount()', 'IOReturn getDisplayModes(', 'bool listBootMode() const'])
+    'IOItemCount getDisplayModeCount()', 'IOReturn getDisplayModes(', 'bool listBootMode() const', 'IOIndex maxDepth() const'])
 fixture = r'''
 #include <IOKit/graphics/IOGraphicsTypes.h>
 #include <IOKit/IOReturn.h>
@@ -49,6 +49,8 @@ struct Kms{bool allowed=true;bool validateDisplayMode(void *,unsigned,NvKmsKapiD
 struct NVRMNVDAFramebuffer{
  bool fRotationEnabled=true,fModeSet=true,fBootInDT=false;unsigned fIndex=0,fNDT=0,fValidateCalls=0,fValidateOk=0,fEdidHits=0;
  bool fHdrActive=false,fVrrSupported=false,fHidden=false,fConsoleCopied=false;
+ bool fTenBitEnabled=false,fDviModeValidation=false;
+ IOIndex fModeDepth=0;
  IODetailedTimingInformationV2 fSurTiming{};
  bool surroundActive() const {return false;}
  bool inSurroundMode(IODisplayModeID) const {return false;}
@@ -80,8 +82,8 @@ struct NVRMNVDAFramebuffer{
  void refreshDisplayAudioProperties(){++audioRefreshes;}
  bool edidModeFor(const IODetailedTimingInformationV2 *,NvKmsKapiDisplayMode *){return false;}
  bool applyMode(){return true;}
- IOReturn switchMode(IODisplayModeID id,const NvKmsKapiDisplayMode &mode,NvU32 w,NvU32 h,UInt32 transform,bool hdr=false){
-  fHdrActive=hdr;
+ IOReturn switchMode(IODisplayModeID id,const NvKmsKapiDisplayMode &mode,NvU32 w,NvU32 h,UInt32 transform,bool hdr,bool,IOIndex depth){
+  fHdrActive=hdr;fModeDepth=depth;
   ++switches;fCurId=id;fMode=mode;fW=w;fH=h;fRasterW=mode.timings.hVisible;fRasterH=mode.timings.vVisible;fCurTransform=transform;return 0;
  }
 };

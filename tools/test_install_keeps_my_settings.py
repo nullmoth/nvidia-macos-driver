@@ -42,9 +42,12 @@ for accounting in ("0", "1"):
     rc, out, log = run(f"{M0}\nNVMTL_GPU_ACCOUNTING={accounting}\n{M1}\n", "NVK_NEW=2\n")
     arm(f"GPU accounting choice {accounting} survives an update",
         rc == 0 and f"NVMTL_GPU_ACCOUNTING={accounting}\n" in out, log)
-rc, out, log = run(f"{M0}\nNVMTL_SANDBOX_NVDEC=Stremio,IINA\nNVMTL_BAD=a;b\n{M1}\n", "NVK_NEW=2\n")
-arm("a comma-separated list survives an update, other punctuation does not",
-    rc == 0 and "NVMTL_SANDBOX_NVDEC=Stremio,IINA\n" in out and "NVMTL_BAD" not in out, out)
+for value in ("Stremio,IINA", "Stremio, My Player", ""):
+    choice = f"NVMTL_SANDBOX_NVDEC={value}\n"
+    user_block = f"{M0}\n{choice}{M1}\n"
+    rc, out, log = run(f"{M0}\nNVMTL_SANDBOX_NVDEC=Stremio;IINA\nNVMTL_BAD=a;b\n{choice}{M1}\n",
+                       "NVMTL_SANDBOX_NVDEC=Stremio\n")
+    arm(f"keeps decoder list {value!r} across an update", rc == 0 and out.endswith(user_block), out)
 rc, out, log = run(None, "NVK_NEW=2\n")
 arm("a first install (no old file) works", rc == 0 and out == "NVK_NEW=2\n", log)
 print(f"{len(fails)} failed")
