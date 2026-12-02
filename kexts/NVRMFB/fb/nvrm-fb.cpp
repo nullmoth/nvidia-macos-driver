@@ -1105,26 +1105,25 @@ static void nvrmHeadOlut(struct NvKmsKapiHeadRequestedConfig *hr, struct NvKmsKa
 // NVIDIA 620 added NvKmsKapiHeadModeSetConfig::colorFormat and applies it on EVERY full mode set ("always specify the
 // color format" in nvkms-kapi.c). Its zero is RGB, and a specified RGB never falls back: a mode that only fits the link
 // as YCbCr (4K at high refresh over HDMI 2.0) would be refused, a black screen. Through 615 the format was never
-// specified, so NVKMS tried RGB and fell back. UNKNOWN keeps that exact behaviour (it is what Linux DRM's "auto" maps
-// to). Member detection keeps this file building against 615 headers, which have no such field, for baseline builds.
-// 3 = NV_KMS_DPY_ATTRIBUTE_REQUESTED_COLOR_FORMAT_UNKNOWN (620 nvkms-api-types.h; 615 has no such constant).
+// specified, so NVKMS tried RGB and fell back. UNKNOWN keeps that behaviour.
 static const NvU32 kNvrmColorFormatAuto = 3;
-template <typename C> static auto nvrmAutoColorFormat(C *c, int) -> decltype(c->colorFormat = kNvrmColorFormatAuto, void())
-{ c->colorFormat = kNvrmColorFormatAuto; }
-template <typename C> static void nvrmAutoColorFormat(C *, long) {}
 
-template <typename Head>
-static auto nvrmSetColorRange(Head &head, NvU32 range, int) ->
-    decltype(head.modeSetConfig.colorRange = range, void())
+// The fork's color-range patch changes the layout consumed by NVRM, even
+// when the output range is automatic. A stock header puts the flags at 0x128.
+static_assert(__builtin_offsetof(NvKmsKapiRequestedModeSetConfig, headRequestedConfig) +
+              __builtin_offsetof(NvKmsKapiHeadRequestedConfig, flags) == 0x130 &&
+              sizeof(NvKmsKapiRequestedModeSetConfig) == 0x4228,
+              "Build NVRMFB with the matching 620.70.06 NVIDIA headers and the fork's output color range patch");
+
+static void nvrmSetColorRange(NvKmsKapiHeadRequestedConfig &head, NvU32 range)
 {
     head.modeSetConfig.colorRange = range;
     head.flags.colorRangeChanged = NV_TRUE;
 }
-template <typename Head> static void nvrmSetColorRange(Head &, NvU32, long) {}
 
 static void nvrmHeadConfigBaseline(struct NvKmsKapiHeadRequestedConfig *hr, struct NvKmsKapiSurface *olut = NULL)
 {
-    nvrmAutoColorFormat(&hr->modeSetConfig, 0);   // colorBpc 0 = UNKNOWN and allmMode 0 = DISABLED already match 615
+    hr->modeSetConfig.colorFormat = kNvrmColorFormatAuto;
     hr->modeSetConfig.olutFpNormScale = NVKMS_OLUT_FP_NORM_SCALE_DEFAULT;
     hr->flags.olutFpNormScaleChanged = NV_TRUE;
     if (olut) nvrmHeadOlut(hr, olut);
@@ -2291,7 +2290,7 @@ NvBool NVRMNVDAFramebuffer::submitConfig(struct NvKmsKapiRequestedModeSetConfig 
     if (modeset && !fDviModeValidation) {
         if (fOutputBpc) head.modeSetConfig.colorBpc = fOutputBpc;
         if (fOutputFormat != kNvrmColorFormatAuto) head.modeSetConfig.colorFormat = fOutputFormat;
-        if (fOutputRange) nvrmSetColorRange(head, fOutputRange, 0);
+        if (fOutputRange) nvrmSetColorRange(head, fOutputRange);
     }
     if (head.modeSetConfig.bActive && (hdr || fHdrActive)) {
         auto &mode = head.modeSetConfig;
@@ -3539,6 +3538,9 @@ IOReturn NVRMNVDAFramebuffer::enableController()
     FBLOG("enableController");
     fEnableAbs = mach_absolute_time();
     const bool ok = applyMode();
+    // IOFramebuffer marks the controller dead if this open fails. Keep it
+    // available so WindowServer can retry the mode while fModeSet is false.
+    if (!ok) FBLOG("fb%u: the boot mode set failed -- opening anyway so WindowServer can set a mode", fIndex);
     if (ok) refreshDisplayAudioProperties();
     // A display that appeared after boot: tell the framework, through the connect handler it registered (fConnect),
     // that this connection is new. It has to happen after the mode set -- WindowServer re-probes a framebuffer that
@@ -3547,7 +3549,7 @@ IOReturn NVRMNVDAFramebuffer::enableController()
         notifyConnectionChanged(1500);
         FBLOG("fb%u: connect interrupt scheduled (1.5 s after the mode set)", fIndex);
     }
-    return ok ? kIOReturnSuccess : kIOReturnError;
+    return kIOReturnSuccess;
 }
 void NVRMNVDAFramebuffer::configureDisplayIdentity(IOService *provider)
 {

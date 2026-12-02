@@ -92,7 +92,7 @@ void NVRMNVDAFramebuffer::surroundReplicate(struct NvKmsKapiRequestedModeSetConf
             head.modeSetConfig.colorBpc = member.fb->fDviModeValidation ?
                 NV_KMS_DPY_ATTRIBUTE_CURRENT_COLOR_BPC_8 : member.fb->fOutputBpc;
             head.modeSetConfig.colorFormat = member.fb->fDviModeValidation ? 0 : member.fb->fOutputFormat;
-            if (member.fb->fOutputRange) nvrmSetColorRange(head, member.fb->fOutputRange, 0);
+            if (member.fb->fOutputRange) nvrmSetColorRange(head, member.fb->fOutputRange);
         }
         head.cursorRequestedConfig.surface = nullptr;
         head.cursorRequestedConfig.flags.surfaceChanged = head.flags.modeChanged;

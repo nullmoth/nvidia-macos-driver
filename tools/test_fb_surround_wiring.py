@@ -42,7 +42,7 @@ struct Request {
     Layer layerRequestedConfig[1];
 };
 struct NvKmsKapiRequestedModeSetConfig { unsigned headsMask; Request headRequestedConfig[4]; };
-static void nvrmSetColorRange(Request &, unsigned, int) {}
+static void nvrmSetColorRange(Request &, unsigned) {}
 struct NVRMNVDAFramebuffer {
     struct Member { NVRMNVDAFramebuffer *fb; unsigned display, head, x, w; Mode mode; };
     Member fSur[3] = {};

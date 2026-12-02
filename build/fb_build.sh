@@ -1,7 +1,7 @@
 #!/bin/bash
 # fb_build.sh <kexts dir> <out>: build NVRMFB.kext (the framebuffer) from kexts/NVRMFB.
 # NVRMFB includes only NVKMS's interface headers and NVIDIA's basic types, and finds the NVKMS function table at run
-# time, so it needs no RM build: OGKM=<an open-gpu-kernel-modules checkout with src/nvidia-modeset and src/common>.
+# time, so it needs no RM build. OGKM must use the same patched NVIDIA headers as NVRM.
 # The source has no per-OS branches: one binary serves macOS 15 and 26 (MINVER sets the deployment target).
 set -uo pipefail
 SRC=$1; OUT=$2; mkdir -p "$OUT/NVRMFB.kext/Contents/MacOS"
