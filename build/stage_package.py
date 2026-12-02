@@ -34,6 +34,10 @@ WINE = RUNTIME / "wine"
 VIDEO_RECORDS = RUNTIME / "video"
 VIDEO_ADDON = PLUGIN / "Contents/MacOS/libnvencvt.dylib"
 SEQUOIA_RUNTIME_MINIMUM = "15.5"
+MODESET_ABI = b"nvrm-modeset-abi:620.70.06:130:1088:4228\0"
+# The published v3.0.5 core was verified to read these fields at the matching
+# offsets. Its binary predates the embedded ABI marker.
+V305_NVRM_SHA256 = "d9de450b312982a72add805eb64ef11f29e5ed62624de5c2bab5ad189f77da0e"
 
 
 def require(condition, message):
@@ -88,6 +92,17 @@ def bundle(path, executable):
     with (path / "Contents/Info.plist").open("rb") as stream:
         info = plistlib.load(stream)
     require(info.get("CFBundleExecutable") == executable, "unexpected bundle executable: " + str(path))
+
+
+def validate_modeset_abi(root):
+    framebuffer = root / FRAMEBUFFER / "Contents/MacOS/NVRMFB"
+    core = root / NVRM / "Contents/MacOS/NVRM"
+    regular(framebuffer)
+    regular(core)
+    require(MODESET_ABI in framebuffer.read_bytes(),
+            "NVRMFB lacks the patched NVIDIA modeset ABI. Rebuild it with the fork's patched headers.")
+    require(MODESET_ABI in core.read_bytes() or digest(core) == V305_NVRM_SHA256,
+            "NVRM does not match the patched NVRMFB modeset ABI. Rebuild the pair using the same patched headers.")
 
 
 def native_gld_metadata(info):
@@ -643,6 +658,7 @@ def stage(args):
             (work / name).chmod(0o755)
         validate_links(work)
         validate_native_gld(work)
+        validate_modeset_abi(work)
         write_manifest(work)
         require(not output.exists() and not output.is_symlink(), "output appeared while staging; refusing to replace it")
         work.rename(output)

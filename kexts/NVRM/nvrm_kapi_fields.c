@@ -5,6 +5,7 @@
  */
 
 #include "nvkms-kapi-internal.h"
+#include "nvrm_modeset_abi.h"
 
 unsigned int nvrm_kapi_mem_handle(const void *mem)
 {

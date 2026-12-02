@@ -142,6 +142,7 @@ def stage(base, zink, output, components=None, native_gld=False, records=None, w
         base_tools.regular(base / name)
     for name in ('NVRM', 'NVRMFB', 'NVRMAGDC', 'NVAccel'):
         base_tools.bundle(base / 'Library/Extensions' / (name + '.kext'), name)
+    base_tools.validate_modeset_abi(base)
     for major in ('15', '26'):
         base_tools.bundle(base / 'Library/NullMoth/kexts' / major / 'NVAccel.kext', 'NVAccel')
     for name in ('NVMTLDriver', 'NVIDIAShared'):

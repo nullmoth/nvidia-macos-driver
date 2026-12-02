@@ -86,6 +86,7 @@ extern "C" {
 #include "nvrm_gpuva_abi.h"
 }
 #pragma clang diagnostic pop
+#include "../../NVRM/nvrm_modeset_abi.h"
 #include <libkern/OSAtomic.h>
 #include "nvrm_vram_abi.h"
 #include "nvrm-dvi-modes.h"
@@ -1107,13 +1108,6 @@ static void nvrmHeadOlut(struct NvKmsKapiHeadRequestedConfig *hr, struct NvKmsKa
 // as YCbCr (4K at high refresh over HDMI 2.0) would be refused, a black screen. Through 615 the format was never
 // specified, so NVKMS tried RGB and fell back. UNKNOWN keeps that behaviour.
 static const NvU32 kNvrmColorFormatAuto = 3;
-
-// The fork's color-range patch changes the layout consumed by NVRM, even
-// when the output range is automatic. A stock header puts the flags at 0x128.
-static_assert(__builtin_offsetof(NvKmsKapiRequestedModeSetConfig, headRequestedConfig) +
-              __builtin_offsetof(NvKmsKapiHeadRequestedConfig, flags) == 0x130 &&
-              sizeof(NvKmsKapiRequestedModeSetConfig) == 0x4228,
-              "Build NVRMFB with the matching 620.70.06 NVIDIA headers and the fork's output color range patch");
 
 static void nvrmSetColorRange(NvKmsKapiHeadRequestedConfig &head, NvU32 range)
 {

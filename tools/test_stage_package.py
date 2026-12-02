@@ -144,6 +144,8 @@ class StagePackage(unittest.TestCase):
 
     def make_bundle(self, path, name, data):
         self.put(path / "Contents/Info.plist", plistlib.dumps({"CFBundleExecutable": name, "CFBundleIdentifier": "com.nullmoth." + name}))
+        if name in ("NVRM", "NVRMFB"):
+            data += STAGE.MODESET_ABI
         self.put(path / "Contents/MacOS" / name, data)
         return path
 
@@ -241,7 +243,8 @@ class StagePackage(unittest.TestCase):
             self.assertEqual((self.output / STAGE.ACCEL[major] / "Contents/MacOS/NVAccel").read_bytes(), expected)
         self.assertEqual(self.snapshot(self.output / STAGE.ACCEL["15"].parent),
                          self.snapshot(self.base / STAGE.ACCEL["15"].parent))
-        self.assertEqual((self.output / STAGE.FRAMEBUFFER / "Contents/MacOS/NVRMFB").read_bytes(), b"upstream binary")
+        self.assertEqual((self.output / STAGE.FRAMEBUFFER / "Contents/MacOS/NVRMFB").read_bytes(),
+                         (self.base / STAGE.FRAMEBUFFER / "Contents/MacOS/NVRMFB").read_bytes())
         self.assertEqual((self.output / STAGE.RUNTIME / "libvulkan_nouveau.dylib").read_bytes(), b"old NVK")
         self.assert_manifest(self.output / STAGE.ACCEL["26"].parent)
         self.assert_manifest(self.output)
@@ -310,7 +313,7 @@ class StagePackage(unittest.TestCase):
         self.seal_base()
         self.stage()
         target = self.output / STAGE.NVRM
-        self.assertEqual((target / "Contents/MacOS/NVRM").read_bytes(), b"rebuilt RM core")
+        self.assertEqual((target / "Contents/MacOS/NVRM").read_bytes(), b"rebuilt RM core" + STAGE.MODESET_ABI)
         self.assertFalse((target / "Contents/stale-resource").exists())
         self.assertEqual(plistlib.loads((target / "Contents/Info.plist").read_bytes()), info)
         self.assert_manifest(self.output)
@@ -444,6 +447,22 @@ class StagePackage(unittest.TestCase):
         self.args.framebuffer = self.make_bundle(self.build / "NVRMFB.kext", "NVRMFB", b"ARM64-only framebuffer")
         self.seal_base()
         with self.assertRaisesRegex(ValueError, "lipo failed"):
+            self.stage()
+        self.assertFalse(self.output.exists())
+        self.assert_unchanged()
+
+    def test_unmarked_inherited_framebuffer_is_rejected_even_with_valid_checksums(self):
+        (self.base / STAGE.FRAMEBUFFER / "Contents/MacOS/NVRMFB").write_bytes(b"stock ABI")
+        self.seal_base()
+        with self.assertRaisesRegex(ValueError, "NVRMFB lacks the patched NVIDIA modeset ABI"):
+            self.stage()
+        self.assertFalse(self.output.exists())
+        self.assert_unchanged()
+
+    def test_marked_framebuffer_cannot_use_an_unverified_core(self):
+        (self.base / STAGE.NVRM / "Contents/MacOS/NVRM").write_bytes(b"different NVRM core")
+        self.seal_base()
+        with self.assertRaisesRegex(ValueError, "NVRM does not match"):
             self.stage()
         self.assertFalse(self.output.exists())
         self.assert_unchanged()
