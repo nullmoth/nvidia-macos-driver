@@ -17,6 +17,9 @@ import tempfile
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(REPO / "nvk/wine-macos"))
+from component_packages import dxvk_records
+
 PLUGIN = Path("Library/GPUBundles/NVMTLDriver.bundle")
 RUNTIME = Path("Library/GPUBundles/nvmtl")
 TRANSLATOR = RUNTIME / "libnvmtl_translate.dylib"
@@ -403,15 +406,6 @@ def validate_wine_frontend(root, record_name="FRONTEND-BUILD.json"):
     return record
 
 
-def dxvk_records(dxvk):
-    require(isinstance(dxvk, dict), "missing DXVK identity")
-    if dxvk.get("version") == "3.1.1+nvk-shared-fallback":
-        return ("DXVK-BUILD.json", "dxvk/source-changes.patch")
-    require(dxvk.get("version") == "3.2" and dxvk.get("modified") is False and "patch" not in dxvk,
-            "Wine/NVK needs a qualified DXVK pair")
-    return ("DXVK-BUILD.json",)
-
-
 def validate_wine_runtime(root, checker):
     require(root.is_dir() and not root.is_symlink(), "missing Wine/NVK provider directory")
     validate_links(root.resolve())
@@ -428,7 +422,9 @@ def validate_wine_runtime(root, checker):
                 "dxvk/x64/d3d11.dll", "dxvk/x64/dxgi.dll",
                 "LICENSES/frontend-PolyForm-Noncommercial-1.0.0.txt", "LICENSES/DXVK-zlib.txt",
                 "LICENSES/Mesa-license.rst", "LICENSES/Wine-LGPL-2.1.txt"}
-    required.update(dxvk_records(fields.get("dxvk")))
+    files = fields.get("files", {})
+    require(isinstance(files, dict), "incomplete Wine/NVK provider")
+    required.update(dxvk_records(fields.get("dxvk"), files))
     if fields.get("vkd3d") is not None:
         require(isinstance(fields["vkd3d"], dict) and fields["vkd3d"].get("version") == "3.1",
                 "unexpected vkd3d-proton version")
@@ -448,8 +444,7 @@ def validate_wine_runtime(root, checker):
                 "DLSS needs the matched D3D12 component and Wine child option forwarding")
         required.update({"dlss/x64/nvapi64.dll", "dlss/x64/nvngx.dll", "dlss/x64/_nvngx.dll",
                          "DLSS-BUILD.json", "LICENSES/NVIDIA-NGX-driver-license.txt", "LICENSES/DXVK-NVAPI-MIT.txt"})
-    files = fields.get("files", {})
-    require(isinstance(files, dict) and required <= files.keys(), "incomplete Wine/NVK provider")
+    require(required <= files.keys(), "incomplete Wine/NVK provider")
     for name, sha in files.items():
         relative = Path(name)
         require(name in required or (len(relative.parts) == 2 and relative.parts[0] == "LICENSES"),

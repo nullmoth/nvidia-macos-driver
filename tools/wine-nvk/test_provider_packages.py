@@ -191,6 +191,40 @@ class ComponentPackageTests(unittest.TestCase):
         f.write_archive()
         self.assert_rejected(f, "upstream artifact hash mismatch")
 
+    def test_dxvk_hud_import_and_provider_identity_require_the_qualified_pair_and_patch(self):
+        fixture = PackageFixture(self.root, "dxvk", stock_dxvk=True)
+        path = fixture.source / fixture.runtime_file
+        original = path.read_bytes()
+        path.write_bytes(original.replace(b"sharing = 1", b"sharing = 0"))
+        patch = fixture.git("diff", "--", fixture.runtime_file)
+        path.write_bytes(original)
+        overlay = self.root / "hud.patch"
+        overlay.write_bytes(patch)
+        revision = fixture.git("rev-parse", "HEAD").decode().strip()
+        dlls = dict(fixture.spec["upstream_dlls"])
+        fixture.spec = {
+            **packages.DXVK_32_HUD_PACKAGE, "overlay": overlay, "built_dlls": dlls,
+            "source_revision": revision, "upstream_revision": revision,
+        }
+        build_record = {
+            "source_revision": revision, "runtime_modified": True,
+            "runtime_patch_sha256": packages.sha256(patch), "files": dlls,
+        }
+        fixture.files.update({
+            "source-changes.patch": patch,
+            "LICENSE": (fixture.source / "LICENSE").read_bytes(),
+            "BUILD.json": json.dumps(build_record).encode(),
+        })
+        fixture.stock_dxvk = False
+        fixture.write_archive()
+        with mock.patch.object(packages, "DXVK_32_HUD_PACKAGE", fixture.spec):
+            identity, paths = packages.import_component(fixture.output, "dxvk", fixture.archive, fixture.source)
+            hashes = {name: packages.digest(fixture.output / name) for name in paths}
+            self.assertEqual(packages.dxvk_records(identity, hashes), ("DXVK-BUILD.json", "dxvk/source-changes.patch"))
+            for relative in ("dxvk/x64/d3d11.dll", "dxvk/x64/dxgi.dll", "dxvk/source-changes.patch"):
+                with self.subTest(relative=relative), self.assertRaisesRegex(ValueError, "pair or source patch mismatch"):
+                    packages.dxvk_records(identity, {**hashes, relative: "0" * 64})
+
     def test_internal_checksum_tampering_is_rejected(self):
         for f in self.fixtures():
             f.files["source-changes.patch"] += b"changed"

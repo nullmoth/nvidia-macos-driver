@@ -17,9 +17,8 @@ import tempfile
 
 REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO / "build"))
-from stage_package import dxvk_records, validate_wine_frontend
-sys.path.insert(0, str(Path(__file__).resolve().parent))
-from component_packages import import_component
+from stage_package import validate_wine_frontend
+from component_packages import dxvk_records, import_component
 CRITICAL = (
     "lib/libnvk_wine.dylib", "lib/libnvk_renderer.dylib",
     "bin/nvk-runtime", "dxvk/x64/d3d11.dll", "dxvk/x64/dxgi.dll",
@@ -148,7 +147,7 @@ def build(base, output, vkd3d_archive=None, vkd3d_source=None, frontend=None,
         raise ValueError("Supply --nvapi-archive, --nvapi-source and --ngx-archive together")
     subprocess.run([str(base / "bin/nvk-runtime"), "check", str(base)], check=True)
     source = json.loads((base / "nvk-wine-runtime.json").read_text())
-    dxvk_metadata = dxvk_records(source["dxvk"])
+    dxvk_metadata = dxvk_records(source["dxvk"], source.get("files", {}))
     if frontend:
         validate_wine_frontend(frontend.resolve(strict=True), "BUILD.json")
     else:

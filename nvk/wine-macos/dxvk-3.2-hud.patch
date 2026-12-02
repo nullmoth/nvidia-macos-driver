@@ -1,0 +1,9 @@
+diff --git a/src/dxvk/dxvk_swapchain_blitter.cpp b/src/dxvk/dxvk_swapchain_blitter.cpp
+index 9de9003..e29b543 100644
+--- a/src/dxvk/dxvk_swapchain_blitter.cpp
++++ b/src/dxvk/dxvk_swapchain_blitter.cpp
+@@ -484,3 +484,3 @@ namespace dxvk {
+     viewInfo.usage          = VK_IMAGE_USAGE_SAMPLED_BIT;
+-    // m_hudSrv = m_hudImage->createView(viewInfo);
++    m_hudSrv = m_hudImage->createView(viewInfo);
+   }

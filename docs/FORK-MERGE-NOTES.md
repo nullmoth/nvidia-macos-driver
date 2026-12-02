@@ -2091,15 +2091,15 @@ launcher setting is required.
 Keep the shared DXVK/VKD3D importer in
 `nvk/wine-macos/component_packages.py` and the symmetric archive/source inputs in
 `provider.py`. The developer bootstrap uses that same DXVK import path. Each
-component's records identify the verified archive and DLL pair. DXVK 3.2 comes
-from the official upstream archive. VKD3D imports its fork's patch and compiler
-records.
+component's records identify the verified archive and DLL pair. The patched
+DXVK 3.2 build restores the HUD texture's sampled view for swapchains that
+composite the HUD. VKD3D imports its fork's patch and compiler records.
 Preserve archive pins, source/patch/license verification, complete matched x64
 pairs and atomic provider staging. The default inherits existing pairs and records;
 explicit inputs must retain the DXVK shared-resource and VKD3D descriptor-set
-repairs. DXVK 3.2 incorporates the former upstream. Verify the official pair's
-hashes and source revision. Retain the patch record for 3.1.1 providers.
-This tooling cleanup does not require replacing an installed provider or release.
+repairs. DXVK 3.2 incorporates the former upstream. Keep the HUD patch, tested
+DLL hashes and build record together in the provider for future builds. The
+importer still recognizes the stock 3.2 and patched 3.1.1 archives for older builds.
 
 ## Native NVK runtime for Wine / DXVK
 
