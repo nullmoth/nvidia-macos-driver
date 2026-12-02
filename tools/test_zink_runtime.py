@@ -76,6 +76,7 @@ def main():
                               'cgl_zink_front_probe',[operation],True,mode))
         cases.append(('front-auto-early-swap','cgl_zink_front_probe',['early-swap'],True,None))
         cases.append(('front-auto-shared-view','cgl_zink_front_probe',['shared-view'],True,None))
+        cases.append(('front-auto-shared-view-immediate','cgl_zink_front_probe',['shared-view-immediate'],True,None))
     results = []
     for name,binary,options,automatic,mode in cases:
         env = dict(os.environ,NVKZINK_REQUIRE_GPU='1')

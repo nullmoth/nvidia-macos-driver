@@ -11,7 +11,7 @@
 @property(strong) CAMetalLayer *layer;
 @property uint32_t deviceID;
 @property unsigned width, height;
-@property BOOL pending, opaque, displaySync, sharedAcrossWindows;
+@property BOOL pending, opaque, displaySync, sharedAcrossWindows, floatingPopup;
 @property BOOL prefetchActive, prefetchPending;
 @property uint64_t generation;
 @property(strong) id<CAMetalDrawable> readyDrawable;
@@ -108,15 +108,15 @@ void nvk_native_bind_view(CGLContextObj context, void *pointer)
          if (target.view != view) {
             NSWindow *previous = target.view.window;
             NSWindow *next = view.window;
-            /* Some toolkits render their menus with the main window's GL
-             * context. Rebinding would remove the last presented layer before
-             * the compositor can show it. Use the carrier's IOSurface path,
-             * which keeps each window's last swap visible across rebinds. */
             if (previous && next && previous != next) target.sharedAcrossWindows = YES;
             reset_prefetch(target);
             [target.layer removeFromSuperlayer]; target.layer = nil;
             target.view = view; target.width = target.height = 0;
+            target.pending = NO;
          }
+         NSWindow *window = view.window;
+         target.floatingPopup = (!mode || !strcmp(mode, "auto")) &&
+            window.level > NSNormalWindowLevel && !(window.styleMask & NSWindowStyleMaskTitled);
       }
    }
 }
@@ -140,13 +140,20 @@ void nvk_native_remove(CGLContextObj context)
 }
 
 static void configure(NVKZinkTarget *target, uint32_t vendor, uint32_t deviceID,
-                       unsigned width, unsigned height, BOOL opaque, BOOL displaySync)
+                      unsigned width, unsigned height, BOOL opaque, BOOL displaySync,
+                      BOOL carrier, uint64_t generation)
 {
    NSCAssert([NSThread isMainThread], @"Layer configuration belongs to main");
-   id<MTLDevice> device = metal_device(vendor, deviceID);
+   id<MTLDevice> device = carrier ? nil : metal_device(vendor, deviceID);
    @synchronized(target) {
+      if (target.generation != generation) return;
       NSView *view = target.view;
       target.pending = NO;
+      if (carrier) {
+         reset_prefetch(target);
+         [target.layer removeFromSuperlayer]; target.layer = nil;
+         return;
+      }
       if (!view || !device) return;
       reset_prefetch(target);
       if (!target.layer) {
@@ -199,26 +206,39 @@ int nvk_native_acquire(CGLContextObj context, uint32_t vendor, uint32_t deviceID
             @synchronized(table) { target = table[[NSValue valueWithPointer:context]]; }
          }
          if (!target) return NVK_NATIVE_NO_VIEW;
-         BOOL setup = NO;
+         BOOL setup = NO, carrier;
+         uint64_t generation;
          @synchronized(target) {
-            if (target.sharedAcrossWindows) return 0;
             if (!target.view) return NVK_NATIVE_NO_VIEW;
-            if (!target.pending && (!target.layer || target.deviceID != deviceID ||
-                                    target.width != width || target.height != height ||
-                                    target.opaque != (opaque != 0) || target.displaySync != displaySync)) {
+            /* A toolkit can rebind its context before the compositor shows a
+             * menu. The carrier keeps the popup's last swap across rebinds.
+             * Unsynchronized swaps still need native drawable prefetch. */
+            carrier = displaySync && target.sharedAcrossWindows && target.floatingPopup;
+            if (carrier && !target.layer && !target.pending) return NVK_NATIVE_USE_CARRIER;
+            BOOL needsSetup = carrier || !target.layer || target.deviceID != deviceID ||
+                              target.width != width || target.height != height ||
+                              target.opaque != (opaque != 0) || target.displaySync != displaySync;
+            generation = target.generation;
+            if (!target.pending && needsSetup) {
                target.pending = YES; setup = YES;
             }
          }
          if (setup) {
-            if ([NSThread isMainThread]) configure(target, vendor, deviceID, width, height, opaque != 0, displaySync);
-            else dispatch_async(dispatch_get_main_queue(), ^{ configure(target, vendor, deviceID, width, height, opaque != 0, displaySync); });
+            void (^update)(void) = ^{
+               configure(target, vendor, deviceID, width, height, opaque != 0, displaySync, carrier, generation);
+            };
+            if ([NSThread isMainThread]) update();
+            else dispatch_async(dispatch_get_main_queue(), update);
          }
          CAMetalLayer *layer;
          id<CAMetalDrawable> drawable = nil;
          BOOL synchronous = YES;
          @synchronized(target) {
             if (target.pending) return 2;
+            if (!target.view) return NVK_NATIVE_NO_VIEW;
+            if (carrier != (displaySync && target.sharedAcrossWindows && target.floatingPopup)) return 2;
             layer = target.layer;
+            if (carrier) return layer ? 2 : NVK_NATIVE_USE_CARRIER;
             if (!layer) return 0;
             if (target.width != width || target.height != height || target.deviceID != deviceID ||
                 target.opaque != (opaque != 0) || target.displaySync != displaySync) return 2;

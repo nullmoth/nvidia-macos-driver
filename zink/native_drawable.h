@@ -11,9 +11,10 @@ void nvk_native_bind_view(CGLContextObj, void *view);
 void nvk_native_remove(CGLContextObj);
 /* A missing view can become usable after AppKit attaches it. Auto mode may
  * use its GPU fallback meanwhile, then retry native presentation. */
-enum { NVK_NATIVE_NO_VIEW = 3, NVK_NATIVE_SKIPPED = 4 };
+enum { NVK_NATIVE_NO_VIEW = 3, NVK_NATIVE_SKIPPED = 4, NVK_NATIVE_USE_CARRIER = 5 };
 /* 1 = drawable, 2 = resize/hidden/setup pending, 3 = no view yet,
- * 4 = unsynchronized swap with no drawable ready, 0 = unsupported/failed. */
+ * 4 = unsynchronized swap with no drawable ready, 5 = use carrier for this
+ * view, 0 = unsupported/failed. */
 int nvk_native_acquire(CGLContextObj, uint32_t vendor, uint32_t device,
                        unsigned width, unsigned height, int opaque, bool can_skip,
                        void **frame, IOSurfaceRef *surface);

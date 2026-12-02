@@ -946,7 +946,7 @@ static int present_drawable(CGLContextObj context)
          if (b->native_required) return fail("Native presentation needs an AppKit view and matching NVIDIA drawable");
          /* CGL clients without an NSView retain the GPU IOSurface path.
           * Never fall back after an uncertain submission or to CPU pixels. */
-         if (acquired != NVK_NATIVE_NO_VIEW) {
+         if (acquired != NVK_NATIVE_NO_VIEW && acquired != NVK_NATIVE_USE_CARRIER) {
             nvk_native_remove(context);
             b->native_present = false;
          }
