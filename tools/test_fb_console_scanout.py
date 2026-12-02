@@ -113,7 +113,7 @@ struct FB {
     void *fDev = this, *fMem = this;
     NvKmsKapiSurface *fSurf = nullptr, *fRetiredSurf = nullptr, *fFrontSurf = nullptr;
     unsigned pixels[16]{}, fW = 4, fH = 4, fPitch = 16, fHead = 0, fIndex = 0, fBootW = 2560, fBootH = 1440;
-    unsigned headDepth = 0;
+    unsigned headDepth = 0, latchBlue = 0, latchStale = 0;
     void *fKva = pixels;
     UInt64 fMemBytes = sizeof pixels, fScanoutGeneration = 1;
     bool fHdrEnabled = true, fTenBitEnabled = false, fHdrFrameReady = false, fScanConsole = false;
@@ -135,6 +135,9 @@ struct FB {
         ++flips;
         if (rc) *rc = canFlip ? 0 : flipResult;
         if (canFlip) fFrontSurf = fSurf;
+        // What the panel shows until the frame is copied or the console draws.
+        if (canFlip && fSurf->format == 2) latchBlue = blue();
+        if (canFlip && fSurf->format == 1) latchStale = pixels[0];
         return canFlip;
     }
     void modeSet(bool hdr, bool testOnly = false) {
@@ -184,11 +187,13 @@ int main() {
     duringCopy = [] { NVRMDisplayGate otherDisplay; assert(management.depth == 1); };
     assert(head.copyScanout(frame) == kIOReturnSuccess);
     duringCopy = nullptr;
+    if (head.latchBlue) { printf("latch blue %u\n", head.latchBlue); return 5; }
     assert(head.fScan30 && head.fHdrFrameReady && head.flips == 1);
     assert(head.pixels[0] == nv_iop_bgra_to_x2b10g10r10(framePixels[0]));
     for (unsigned i = 0; i < 3; ++i) {
         const auto stale = frame;
         head.close();
+        if (head.latchStale) { printf("latch stale\n"); return 6; }
         head.pixels[0] = 0x00ffffff;
         if (head.blue() != 1020) { printf("shutdown blue %u\n", head.blue()); return 4; }
         assert(head.fScanConsole && !head.fHdrFrameReady && head.closes == int(i + 1));
@@ -196,13 +201,14 @@ int main() {
         head.restorePromotion();
         assert(head.copyScanout(stale) == kIOReturnNotReady);
         frame.generation = head.fScanoutGeneration;
-        assert(head.copyScanout(frame) == kIOReturnSuccess && head.fScan30);
+        head.pixels[0] = 0xff000000;
+        assert(head.copyScanout(frame) == kIOReturnSuccess && head.fScan30 && !head.latchBlue);
     }
     assert(head.kms.created == 2 && head.flips == 7);
-    const unsigned before = head.pixels[0];
+    assert(head.pixels[0]);
     head.canFlip = false;
     head.close();
-    assert(head.closes == 4 && head.fScan30 && head.fScanConsole && head.pixels[0] == before);
+    assert(head.closes == 4 && head.fScan30 && head.fScanConsole && !head.pixels[0]);
     head.restorePromotion();
     frame.generation = head.fScanoutGeneration;
     head.fHeadSlept = true;
@@ -260,4 +266,10 @@ boot_control = run(re.sub(r'const bool tenBit = .*?;', 'const bool tenBit = want
 assert boot_control.returncode == 3 and boot_control.stdout.strip() == 'boot blue 1008', boot_control
 close_control = run(decision, methods.replace('if (managesScanoutCopy()) demoteScanout();', ''))
 assert close_control.returncode == 4 and close_control.stdout.strip() == 'shutdown blue 15', close_control
-print('PASS: controls reproduce blue boot background and yellow shutdown text')
+clear = '    nvu_zero_wide(fKva, (size_t)fPitch * fH);\n'
+assert methods.count(clear) == 1
+flash_control = run(decision, methods.replace(clear, '    if (!on)' + clear))
+assert flash_control.returncode == 5 and flash_control.stdout.strip() == 'latch blue 1008', flash_control
+stale_control = run(decision, methods.replace(clear, '    if (on)' + clear))
+assert stale_control.returncode == 6 and stale_control.stdout.strip() == 'latch stale', stale_control
+print('PASS: controls reproduce blue boot background, blue flash, rainbow at shutdown and yellow shutdown text')

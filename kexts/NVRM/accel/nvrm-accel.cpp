@@ -1119,7 +1119,6 @@ IOAccelMemory *NVDisplayPipe::initFramebufferResource(unsigned int index, IOAcce
         ret = fn ? fb->callPlatformFunction(fn, false, &r, nullptr, nullptr, nullptr) : kIOReturnNoMemory;
         OSSafeReleaseNULL(fn);
     } else ret = a->askFramebufferForScanout(&r, fb);
-    if (ret == kIOReturnSuccess && (r.flags & NVRM_VRAM_SCANOUT_MANAGED_COPY)) return nullptr;
     if (ret == kIOReturnSuccess && r.kva && !r.phys) {
         // Another GPU's panel (NMIntelFB on a laptop without a MUX): its scanout is Intel memory with a CPU mapping and
         // no NVIDIA VRAM address. No vidmem may stand for it (addToAperture/getApertureMemoryDescriptor would hand
