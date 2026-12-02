@@ -11,7 +11,7 @@
 @property(strong) CAMetalLayer *layer;
 @property uint32_t deviceID;
 @property unsigned width, height;
-@property BOOL pending, opaque, displaySync;
+@property BOOL pending, opaque, displaySync, sharedAcrossWindows;
 @property BOOL prefetchActive, prefetchPending;
 @property uint64_t generation;
 @property(strong) id<CAMetalDrawable> readyDrawable;
@@ -106,6 +106,13 @@ void nvk_native_bind_view(CGLContextObj context, void *pointer)
       if (!target && view) { target = [NVKZinkTarget new]; table[key] = target; }
       @synchronized(target) {
          if (target.view != view) {
+            NSWindow *previous = target.view.window;
+            NSWindow *next = view.window;
+            /* Some toolkits render their menus with the main window's GL
+             * context. Rebinding would remove the last presented layer before
+             * the compositor can show it. Use the carrier's IOSurface path,
+             * which keeps each window's last swap visible across rebinds. */
+            if (previous && next && previous != next) target.sharedAcrossWindows = YES;
             reset_prefetch(target);
             [target.layer removeFromSuperlayer]; target.layer = nil;
             target.view = view; target.width = target.height = 0;
@@ -194,6 +201,7 @@ int nvk_native_acquire(CGLContextObj context, uint32_t vendor, uint32_t deviceID
          if (!target) return NVK_NATIVE_NO_VIEW;
          BOOL setup = NO;
          @synchronized(target) {
+            if (target.sharedAcrossWindows) return 0;
             if (!target.view) return NVK_NATIVE_NO_VIEW;
             if (!target.pending && (!target.layer || target.deviceID != deviceID ||
                                     target.width != width || target.height != height ||

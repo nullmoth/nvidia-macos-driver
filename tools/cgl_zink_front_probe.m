@@ -85,14 +85,15 @@ static void expect_back(unsigned color)
 int main(int argc, char **argv)
 {
    @autoreleasepool {
-      if (argc != 2) { fprintf(stderr,"usage: %s flush|finish|flush-apple|finish-apple|double|worker|noncurrent|other|apple-other|late-view\n",argv[0]); return 2; }
+      if (argc != 2) { fprintf(stderr,"usage: %s flush|finish|flush-apple|finish-apple|double|worker|noncurrent|other|apple-other|late-view|early-swap|shared-view\n",argv[0]); return 2; }
       setvbuf(stdout,NULL,_IOLBF,0);
       if (!CGPreflightScreenCaptureAccess()) { puts("SKIP: screen-recording permission not granted"); return 77; }
       BOOL noncurrent = !strcmp(argv[1],"noncurrent") || !strcmp(argv[1],"other") || !strcmp(argv[1],"apple-other");
       BOOL other = !strcmp(argv[1],"other") || !strcmp(argv[1],"apple-other");
       BOOL apple = !strcmp(argv[1],"apple-other");
       BOOL late_view = !strcmp(argv[1],"late-view"), early_swap = !strcmp(argv[1],"early-swap");
-      BOOL doubled = !strcmp(argv[1],"double") || noncurrent || late_view || early_swap;
+      BOOL shared_view = !strcmp(argv[1],"shared-view");
+      BOOL doubled = !strcmp(argv[1],"double") || noncurrent || late_view || early_swap || shared_view;
       BOOL worker = !strcmp(argv[1],"worker");
       const char *selected_mode=getenv("NVKZINK_PRESENT");
       char *saved_mode=selected_mode?strdup(selected_mode):NULL;
@@ -138,6 +139,27 @@ int main(int argc, char **argv)
        * compositor check. With the repair, verify restoration before any
        * public GL adapter could lazily repair the Mesa binding itself. */
       void *(*mesa_current)(void)=dlsym(library,"nvk_zink_get_current");
+      if (shared_view) {
+         void (*set_observer)(nvk_zink_present_observer)=dlsym(library,"nvk_zink_set_present_observer");
+         CHECK(set_observer);
+         set_observer(observe);
+         draw(0,1); CHECK(present(context.CGLContextObj)); expect_window(window,0,1);
+         CHECK(native_copies == 1);
+         NSWindow *popup = [[NSWindow alloc] initWithContentRect:NSMakeRect(410,50,320,160)
+            styleMask:NSWindowStyleMaskBorderless backing:NSBackingStoreBuffered defer:NO];
+         popup.level = NSFloatingWindowLevel;
+         [popup orderFront:nil]; pump();
+         /* A single CGL context can render two viewports in one event-loop turn. */
+         context.view = popup.contentView; [context update];
+         draw(2,3); CHECK(present(context.CGLContextObj));
+         context.view = view; [context update];
+         draw(4,5); CHECK(present(context.CGLContextObj));
+         expect_window(window,4,5); expect_window(popup,2,3);
+         CHECK(native_copies == 1); set_observer(NULL);
+         [popup orderOut:nil]; [window orderOut:nil];
+         [NSOpenGLContext clearCurrentContext]; dlclose(library); free(saved_mode);
+         puts("PASS: one context presents to two windows across view switches"); return 0;
+      }
       if (early_swap) {
          void (*set_observer)(nvk_zink_present_observer)=dlsym(library,"nvk_zink_set_present_observer"); CHECK(set_observer);
          set_observer(observe); glViewport(0,0,320,160);

@@ -126,22 +126,22 @@ class NativeGLDInstall(Install):
         self.assertEqual(plistlib.loads(info.read_bytes())['IOKitPersonalities']['NVAccel']['IOGLBundleName'], 'NVKZinkGLDriver')
         self.assertEqual((self.root/'Library/GPUBundles/NVKZinkGLDriver.bundle/Contents/MacOS/NVKZinkGLDriver').read_bytes(),self.new_gld)
 
-    def external_extension(self):
-        # Model an approved macFUSE-style bundle outside /Library/Extensions.
-        source = self.root / 'external drivers' / 'External.kext'
+    def external_extension(self, relative='external drivers/External.kext', identifier='org.test.External'):
+        source = self.root / relative
         (source / 'Contents').mkdir(parents=True)
         (source / 'Contents/Info.plist').write_bytes(plistlib.dumps({
-            'CFBundleIdentifier': 'org.test.External', 'CFBundleVersion': '1'}))
+            'CFBundleIdentifier': identifier, 'CFBundleVersion': '1'}))
+        old_member = f'{identifier}\t1\t{source}'
+        new_member = f'{identifier} 1'
         tool = self.bin / 'kmutil'
-        tool.write_text(tool.read_text() + '''
+        tool.write_text(tool.read_text() + f'''
 if name=='kmutil' and a[0]=='inspect':
  p=Path(a[a.index('-A')+1])
- source=r/'external drivers'/'External.kext'
  if p==r/'Library/KernelCollections/AuxiliaryKernelExtensions.kc':
-  print('org.test.External\\t1\\t'+str(source))
+  print({old_member!r})
  elif os.environ.get('FAKE_DROP_EXTERNAL')!='all' and not (
       os.environ.get('FAKE_DROP_EXTERNAL')=='live' and str(p).endswith('.nullmoth-install-new')):
-  print('org.test.External 1')
+  print({new_member!r})
 ''')
         return source
 
@@ -157,6 +157,18 @@ if name=='kmutil' and a[0]=='inspect':
             self.assertIn('-p', row)
             self.assertIn(str(source.resolve()), row)
         self.assertTrue((source/'Contents/Info.plist').is_file())
+
+    def test_apple_addon_is_passed_to_both_kernel_collection_builds(self):
+        import json
+        source = self.external_extension(
+            'Library/Apple/System/Library/Extensions/RemoteVirtualInterface.kext', 'com.apple.nke.rvi')
+        result = self.run_install()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assert_creates(2)
+        for line in (self.root/'calls.jsonl').read_text().splitlines():
+            command = json.loads(line)
+            if command[:2] == ['kmutil', 'create']:
+                self.assertEqual(command[command.index('-p') + 1], str(source.resolve()))
 
     def test_external_extension_missing_from_live_collection_rolls_back(self):
         self.external_extension()
