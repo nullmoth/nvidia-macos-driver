@@ -1338,6 +1338,7 @@ public:
 static int    gNvIop = 0;
 static SInt64 gCntIopOk, gCntIopFail, gCntIopEmpty, gCntIopSrcRes, gCntIopSrcSurf, gCntIopBlank;
 static SInt64 gCntIopOkHead[kNvMaxFB];
+static SInt64 gCntIopL10rFlip;
 static SInt64 gCntIopL10r;                 // login/lock frames narrowed to the existing 8-bit scanout
 // Optional Intel-panel copies, adapted from kitsuneislife/nmx-intel. All knobs
 // default off and the fast path requires the matched frame-lease ABI.
@@ -1450,7 +1451,7 @@ bool NVDisplayPipe::isTransactionComplete(IOAccelDisplayPipeTransaction2 *)
 static void nvAccelSurfScanoutSync(IOSurface *s);
 static bool nvAccelSurfCopyReady(IOSurface *s, unsigned head, bool strict = false);
 static bool nvAccelIopFlip(IOService *fb, unsigned head, IOSurface *s, void *pipe);
-static bool nvSurfWaitReady(unsigned int id);
+static bool nvSurfWaitReady(unsigned int id, bool keepPending = false);
 static void nvAccelIopHome(IOService *fb, unsigned head);
 IOReturn NVDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *txn)
 {
@@ -1699,6 +1700,7 @@ NVACCEL_CNT(nvaccel_iop_fail,         gCntIopFail,        "K3: transactions refu
 NVACCEL_CNT(nvaccel_iop_empty,        gCntIopEmpty,       "K3: transactions with no plane (gamma/options only)");
 NVACCEL_CNT(nvaccel_iop_src_res,      gCntIopSrcRes,      "K3: frames sourced from our VRAM resource");
 NVACCEL_CNT(nvaccel_iop_src_surf,     gCntIopSrcSurf,     "K3: frames sourced from the IOSurface memory");
+NVACCEL_CNT(nvaccel_iop_l10r_flips,   gCntIopL10rFlip,    "completed direct l10r scanout flips");
 NVACCEL_CNT(nvaccel_iop_l10r,         gCntIopL10r,        "frames narrowed from 10-bit l10r to the 8-bit scanout");
 NVACCEL_CNT(nvaccel_iop_blank,        gCntIopBlank,       "K6: frames copied whose 64 samples were all ONE colour (a blank frame)");
 static SInt64 gCntIopCopySkip;
@@ -1776,7 +1778,7 @@ static void nvSurfMark(unsigned int id, bool pending)
     IOLockUnlock(l);
     OSAddAtomic64(1, &gCntSurfMarks);
 }
-static bool nvSurfWaitReady(unsigned int id)
+static bool nvSurfWaitReady(unsigned int id, bool keepPending)
 {
     IOLock *l = gSurfPendLock;
     if (!l || !id || !gSurfGpuOn) return true;   // switched off: marks left from before never hold a swap
@@ -1788,7 +1790,7 @@ static bool nvSurfWaitReady(unsigned int id)
         unsigned i = 0;
         while (i < 32 && gSurfPend[i].id != id) i++;
         if (i == 32) break;
-        if (mach_absolute_time() >= deadline) { gSurfPend[i].id = 0; ready = false; break; }
+        if (mach_absolute_time() >= deadline) { if (!keepPending) gSurfPend[i].id = 0; ready = false; break; }
         waited = true;
         IOLockSleepDeadline(l, gSurfPend, deadline, THREAD_UNINT);
     }
@@ -1866,6 +1868,7 @@ static void nvaccelInstallSysctl(void)
     sysctl_register_oid(&sysctl__debug_nvaccel_iop_empty);
     sysctl_register_oid(&sysctl__debug_nvaccel_iop_src_res);    sysctl_register_oid(&sysctl__debug_nvaccel_iop_src_surf);
     sysctl_register_oid(&sysctl__debug_nvaccel_iop_l10r);
+    sysctl_register_oid(&sysctl__debug_nvaccel_iop_l10r_flips);
     sysctl_register_oid(&sysctl__debug_nvaccel_iop_blank);      sysctl_register_oid(&sysctl__debug_nvaccel_iop_copy_skip);
     sysctl_register_oid(&sysctl__debug_nvaccel_iop_flip);       sysctl_register_oid(&sysctl__debug_nvaccel_iop_flips);
     sysctl_register_oid(&sysctl__debug_nvaccel_iop_flip_home);  sysctl_register_oid(&sysctl__debug_nvaccel_iop_flip_lock);
@@ -2462,9 +2465,10 @@ static uint64_t nvAccelFlipWaitUs(IOService *fb)
 }
 // What the framebuffer's answer to a flip means for the frame: on the panel, kept (busy: the flip before it is still
 // landing, the next present follows it), or refused (copied, and three in a row turn the asynchronous swap off).
-enum { kNvFlipShown = 0, kNvFlipKept = 1, kNvFlipRefused = 2 };
+enum { kNvFlipShown = 0, kNvFlipKept = 1, kNvFlipRefused = 2, kNvFlipAsleep = 3 };
 static int nvAccelFlipOutcome(IOReturn rr)
 {
+    if (rr == kIOReturnNotReady) return kNvFlipAsleep;
     return rr == kIOReturnSuccess ? kNvFlipShown : rr == kIOReturnBusy ? kNvFlipKept : kNvFlipRefused;
 }
 static bool nvAccelIopAsyncBusy(const void *pipe)
@@ -2479,21 +2483,28 @@ static void nvAccelIopAsyncRun(void *p0, void *)
     const unsigned head = (unsigned)(e - gIopAs);
     IOSurface *s = e->s; e->s = nullptr;
   again:
-    nvSurfWaitReady(s->getSurfaceID());   // WindowServer did not wait for this composite; the flip does, off its thread
-    const OSSymbol *sym = OSSymbol::withCStringNoCopy("nvFlipToSurfacePure");
-    IOReturn rr = sym ? e->fb->callPlatformFunction(sym, false, &e->f, nullptr, nullptr, nullptr) : kIOReturnNoMemory;
-    if (sym) sym->release();
+    const bool l10r = (e->f.flags & NVRM_FLIP_FLAG_L10R) != 0;
+    const bool ready = nvSurfWaitReady(s->getSurfaceID(), l10r);
+    IOReturn rr = kIOReturnBusy;
+    if (ready || !l10r) {
+        const OSSymbol *sym = OSSymbol::withCStringNoCopy(l10r ? NVRM_FLIP_L10R_FN : "nvFlipToSurfacePure");
+        rr = sym ? e->fb->callPlatformFunction(sym, false, &e->f, nullptr, nullptr, nullptr) : kIOReturnNoMemory;
+        if (sym) sym->release();
+    }
     const int outcome = nvAccelFlipOutcome(rr);
     if (outcome == kNvFlipShown) {
         gIopAsyncRefuseRun = 0;
         if (gIopFlipPrev[head]) ((OSObject *)gIopFlipPrev[head])->release();
         gIopFlipPrev[head] = gIopFlipFront[head]; gIopFlipFront[head] = s; gIopFlipped[head] = true;
+        if (l10r) OSAddAtomic64(1, &gCntIopL10rFlip);
         const SInt64 n = OSAddAtomic64(1, &gCntIopFlip); OSAddAtomic64(1, &gCntIopAsync);
         if (n < 4 || n == 600 || (n & 0xffff) == 0)
             ALOG("iop: ASYNC swap #%lld head %u: surface 0x%x %ux%u pitch %u scanned out of its own VRAM (flipResult %d)",
                  (long long)n + 1, head, s->getSurfaceID(), e->f.width, e->f.height, e->f.pitch, e->f.flipResult);
     } else if (outcome == kNvFlipKept) {
         OSAddAtomic64(1, &gCntIopLate);
+        ((OSObject *)s)->release();
+    } else if (outcome == kNvFlipAsleep) {
         ((OSObject *)s)->release();
     } else {
         OSAddAtomic64(1, &gCntIopAsyncRefused); OSAddAtomic64(1, &gCntIopFlipNo[7]);
@@ -2570,13 +2581,17 @@ static bool nvAccelIopFlip(IOService *fb, unsigned head, IOSurface *s, void *pip
     if (!fb->metaCast("NVRMNVDAFramebuffer")) return false;
     NVAccel *a = NVAccel::gAccel;
     if (!a) return nvAccelIopFlipNo(1);
-    if (s->getPixelFormat() != 0x42475241u) return nvAccelIopFlipNo(2);
-    // Do not queue an asynchronous BGRA flip for a head that requires conversion.
-    if (gIopAsync && pipe && fb->getProperty("NVRMManagedScanoutCopy") == kOSBooleanTrue) {
+    const unsigned format = s->getPixelFormat();
+    const bool l10r = format == NV_IOP_FMT_L10R;
+    if (format != NV_IOP_FMT_BGRA && (!l10r || fb->getProperty("NVRML10rFlipEnabled") != kOSBooleanTrue))
+        return nvAccelIopFlipNo(2);
+    // A 30-bit head still needs the copy path for BGRA.
+    if (l10r || (gIopAsync && pipe && fb->getProperty("NVRMManagedScanoutCopy") == kOSBooleanTrue)) {
         NVRMVramRequest scanout = {};
         scanout.version = NVRM_VRAM_ABI_VERSION;
-        if (a->askFramebufferForScanout(&scanout, fb) != kIOReturnSuccess ||
-            (scanout.flags & NVRM_VRAM_SCANOUT_COPY_ONLY)) return false;
+        if (a->askFramebufferForScanout(&scanout, fb) != kIOReturnSuccess) return false;
+        if (l10r ? !(scanout.flags & NVRM_VRAM_SCANOUT_L10R_FLIP) : (scanout.flags & NVRM_VRAM_SCANOUT_COPY_ONLY))
+            return false;
     }
     NVResource *res = nullptr; NVVidMemory *vm = nullptr; void *kmem = nullptr; unsigned long long bytes = 0;
     if (nvAccelIopCacheGet(s, &res, &vm, &kmem, &bytes)) {
@@ -2611,12 +2626,17 @@ static bool nvAccelIopFlip(IOService *fb, unsigned head, IOSurface *s, void *pip
     if (!W || !H || P < 4 * W || H * P > bytes) return nvAccelIopFlipNo(6);
     struct NVRMFlipRequest f; nvSVZero(&f, sizeof f);
     f.version = NVRM_FLIP_ABI_VERSION; f.kapiMemory = kmem; f.allocationCookie = vm->fAllocationCookie; f.width = (unsigned)W; f.height = (unsigned)H; f.pitch = (unsigned)P;
+    if (l10r) f.flags = NVRM_FLIP_FLAG_L10R;
     if (gIopAsync && pipe) return nvAccelIopAsyncStart(pipe, fb, head, s, &f);
-    nvSurfWaitReady(s->getSurfaceID());
-    const OSSymbol *sym = OSSymbol::withCStringNoCopy("nvFlipToSurfacePure");
+    if (!nvSurfWaitReady(s->getSurfaceID(), l10r) && l10r) {
+        OSAddAtomic64(1, &gCntIopLate);
+        return true;
+    }
+    const OSSymbol *sym = OSSymbol::withCStringNoCopy(l10r ? NVRM_FLIP_L10R_FN : "nvFlipToSurfacePure");
     IOReturn rr = sym ? fb->callPlatformFunction(sym, false, &f, nullptr, nullptr, nullptr) : kIOReturnNoMemory;
     if (sym) sym->release();
     if (nvAccelFlipOutcome(rr) == kNvFlipKept) { OSAddAtomic64(1, &gCntIopLate); return true; }   // the frame on the panel stays
+    if (nvAccelFlipOutcome(rr) == kNvFlipAsleep) return true;
     if (rr != kIOReturnSuccess) {
         if (gIopFlipLogs < 8) { gIopFlipLogs++; ALOG("iop: flip REFUSED (0x%x, flipResult %d) head %u %llux%llu pitch %llu -- copying",
                                                      (unsigned)rr, f.flipResult, head, W, H, P); }
@@ -2625,6 +2645,7 @@ static bool nvAccelIopFlip(IOService *fb, unsigned head, IOSurface *s, void *pip
     ((OSObject *)s)->retain();
     if (gIopFlipPrev[head]) ((OSObject *)gIopFlipPrev[head])->release();
     gIopFlipPrev[head] = gIopFlipFront[head]; gIopFlipFront[head] = s; gIopFlipped[head] = true;
+    if (l10r) OSAddAtomic64(1, &gCntIopL10rFlip);
     const SInt64 n = OSAddAtomic64(1, &gCntIopFlip);
     if (n < 4 || n == 600 || (n & 0xffff) == 0)
         ALOG("iop: zero-copy swap #%lld head %u: surface 0x%x %llux%llu pitch %llu scanned out of its own VRAM (flipResult %d)",

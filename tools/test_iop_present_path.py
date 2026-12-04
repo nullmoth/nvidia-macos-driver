@@ -38,32 +38,38 @@ fixture = r'''
 #include <cstdio>
 #include <cstring>
 typedef int IOReturn; typedef int32_t SInt32; typedef int64_t SInt64;
-enum : int { kIOReturnSuccess = 0, kIOReturnBusy = (int)0xe00002d5, kIOReturnIOError = (int)0xe00002ca, kIOReturnNoMemory = (int)0xe00002bd, kIOReturnNotReady = (int)0xe00002d4 };
+enum : int { kIOReturnSuccess = 0, kIOReturnBusy = (int)0xe00002d5, kIOReturnIOError = (int)0xe00002ca, kIOReturnNoMemory = (int)0xe00002bd, kIOReturnNotReady = (int)0xe00002d8 };
 #define ALOG(...) ((void)0)
 #define NVRM_FLIP_ABI_VERSION 1
+#define NVRM_FLIP_FLAG_L10R 2u
+#define NVRM_FLIP_L10R_FN "nvFlipToSurfaceL10r"
 struct NVRMFlipRequest { unsigned int version, flags; void *kapiMemory; unsigned int width, height, pitch; int flipResult; unsigned long long allocationCookie; };
 static void nvSVZero(void *p, size_t n) { memset(p, 0, n); }
 struct OSObject { int rc = 1; virtual ~OSObject() {} void retain() { rc++; } void release() { rc--; } };
 struct OSNumber : OSObject { uint64_t v = 0; uint64_t unsigned64BitValue() const { return v; } };
 template <class T> static T *nvCast(OSObject *o) { return dynamic_cast<T *>(o); }
 #define OSDynamicCast(T, o) nvCast<T>(o)
-struct OSSymbol : OSObject { static const OSSymbol *withCStringNoCopy(const char *) { static OSSymbol s; s.rc = 1000; return &s; }
+struct OSSymbol : OSObject {
+    const char *name = nullptr;
+    static const OSSymbol *withCStringNoCopy(const char *name) { static OSSymbol s; s.rc = 1000; s.name = name; return &s; }
                              void release() const {} };
 struct IOService : OSObject {
     IOReturn answer = kIOReturnSuccess; int calls = 0, homeCalls = 0; OSNumber period; int copies = 0;
-    IOReturn callPlatformFunction(const OSSymbol *, bool, void *p1, void *, void *, void *) {
-        calls++; NVRMFlipRequest *f = (NVRMFlipRequest *)p1; if (f->flags & 1u) homeCalls++; return answer; }
+    const char *lastMethod = nullptr;
+    IOReturn callPlatformFunction(const OSSymbol *method, bool, void *p1, void *, void *, void *) {
+        lastMethod = method->name; calls++; NVRMFlipRequest *f = (NVRMFlipRequest *)p1; if (f->flags & 1u) homeCalls++; return answer; }
     OSObject *copyProperty(const char *k) { if (strcmp(k, "NVRMFlipWaitUs")) return nullptr; copies++; period.retain(); return &period; }
     bool metaCast(const char *) { return true; }
 };
 struct IOSurface : OSObject { unsigned id = 0; unsigned getSurfaceID() const { return id; } };
-static bool nvSurfWaitReady(unsigned) { return true; }
+static bool l10rReady = true;
+static bool nvSurfWaitReady(unsigned, bool l10r) { return !l10r || l10rReady; }
 static const unsigned kNvMaxFB = 5;
 static IOSurface *gIopFlipFront[kNvMaxFB], *gIopFlipPrev[kNvMaxFB];
 static bool gIopFlipped[kNvMaxFB];
 static unsigned gIopFlipLogs;
 static int gIopAsync = 1;
-static SInt64 gCntIopFlip, gCntIopAsync, gCntIopLate, gCntIopAsyncRefused, gCntIopFlipNo[8], gCntIopAsyncDrop, gCntIopFlipHome;
+static SInt64 gCntIopFlip, gCntIopAsync, gCntIopLate, gCntIopAsyncRefused, gCntIopFlipNo[8], gCntIopAsyncDrop, gCntIopFlipHome, gCntIopL10rFlip;
 static SInt64 OSAddAtomic64(SInt64 v, SInt64 *p) { SInt64 o = *p; *p += v; return o; }
 static int64_t gClock = 0;
 static uint64_t mach_absolute_time() { gClock += 1000; return (uint64_t)gClock; }
@@ -141,6 +147,19 @@ int main() {
     assert(!gIopFlipped[0] && "HOME on the panel clears the flag");
     gIopFlipped[0] = true; fb.answer = kIOReturnIOError; nvAccelIopHome(&fb, 0);
     assert(!gIopFlipped[0] && "a refused HOME clears the flag, as before");
+    // A 10-bit surface waits for its producer and uses the dedicated request.
+    f.flags = NVRM_FLIP_FLAG_L10R;
+    fb.answer = kIOReturnSuccess;
+    l10rReady = false;
+    const int beforeL10r = fb.calls;
+    assert(nvAccelIopAsyncStart(&pipe, &fb, 0, &E, &f));
+    runWorker();
+    assert(fb.calls == beforeL10r && gCntIopL10rFlip == 0);
+    l10rReady = true;
+    assert(nvAccelIopAsyncStart(&pipe, &fb, 0, &E, &f));
+    runWorker();
+    assert(fb.calls == beforeL10r + 1 && gCntIopL10rFlip == 1);
+    assert(strcmp(fb.lastMethod, NVRM_FLIP_L10R_FN) == 0);
     printf("OK\n");
     return 0;
 }

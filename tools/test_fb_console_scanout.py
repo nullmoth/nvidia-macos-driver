@@ -31,7 +31,7 @@ assert 'commit < (testOnly ? 1 : 2)' in modeset
 assert modeset.index('if (testOnly) {') < modeset.index('fHdrActive = hdr;')
 assert 'if (!waitForLatch && gFlipLatch == 2 && !surround)' in fb
 assert 'restorePromotion();' in method('IOReturn NVRMNVDAFramebuffer::newUserClient(')
-assert 'if (fScan30 || fScanWant30 || fScanConsole) return false;' in method('bool NVRMNVDAFramebuffer::flipToMemory(')
+assert 'if (l10r ? !canFlipL10r() : (fScan30 || fScanWant30 || fScanConsole)) return false;' in method('bool NVRMNVDAFramebuffer::flipToMemory(')
 
 fixture = r'''
 #include <cassert>
@@ -117,6 +117,8 @@ struct FB {
     void *fKva = pixels;
     UInt64 fMemBytes = sizeof pixels, fScanoutGeneration = 1;
     bool fHdrEnabled = true, fTenBitEnabled = false, fHdrFrameReady = false, fScanConsole = false;
+    bool fL10rFlipEnabled = false;
+    unsigned depth = 0;
     bool fScan30 = false, fScanWant30 = false, fScanDemoted = false, fDviModeValidation = false;
     bool fModeSet = true, fConsoleCopied = false, fConsoleAperture = false;
     bool fHeadSlept = false, fDpyLost = false, fSubmissionFaulted = false, fSurActive = false, fHidden = false;
