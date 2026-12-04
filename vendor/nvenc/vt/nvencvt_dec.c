@@ -10,6 +10,7 @@
 #include "nv_floor.h"
 #include "vp9dec.h"
 #include "av1dec.h"
+#include "nvdec_class.h"
 #include "hevcdec.h"
 #include "mpeg2dec.h"
 #include "mpeg4dec.h"
@@ -977,7 +978,10 @@ OSStatus NVDecVT_Register(int rating)
     // Blackwell (4): H.264 alone. Its channel and NVDEC classes and the layout of its decoded planes are public
     // (open-gpu-kernel-modules, Mesa NIL) and the H.264 picture setup is nvdec_drv.h's, but no public header lists the
     // methods of class 0xcfb0, and the other codecs' decoders here untile every plane as Turing's.
-    const bool h264Only = gNvencvtGpu == 4;
+    // NVENCVT_BLACKWELL_AV1DEC=1 lets Blackwell register the AV1 and VP9 decoders too: opt-in, because no public header lists
+    // the methods of class 0xcfb0 and these two decoders have not run on a card yet
+    const bool blackwellAv1 = nvdec_blackwell_optin(getenv("NVENCVT_BLACKWELL_AV1DEC"));
+    const bool h264Only = gNvencvtGpu == 4;   // the other codecs stay out: they untile every plane as Turing's
     typedef OSStatus (*RegFn)(FourCharCode, CFDictionaryRef, void *);
     RegFn reg = (RegFn)dlsym(RTLD_DEFAULT, "VTRegisterVideoDecoderWithInfo");
     if (!reg) { DLOG("VTRegisterVideoDecoderWithInfo not found"); return kVTCouldNotFindVideoDecoderErr; }
@@ -999,7 +1003,7 @@ OSStatus NVDecVT_Register(int rating)
         CFRelease(ih);
         DLOG("registered %s -> %d (rating %d)", DECODER_ID_HEVC, (int)sh, rating);
     }
-    if (!h264Only && !getenv("NVENCVT_NO_VP9DEC")) {
+    if ((!h264Only || blackwellAv1) && !getenv("NVENCVT_NO_VP9DEC")) {
         const void *v9[] = { CFSTR(DECODER_ID_VP9), CFSTR("NVDEC - VP9 - mickys/nvenc"), nr, kCFBooleanTrue };
         CFDictionaryRef i9 = CFDictionaryCreate(NULL, k, v9, 4, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
         OSStatus s9 = reg(CODEC_VP9, i9, (void *)NVDecVT_CreateInstance);
@@ -1017,7 +1021,7 @@ OSStatus NVDecVT_Register(int rating)
     // Ada's and Turing's class is known from the card (the PCI device ID), so RM is asked only for GA10x and for cards the
     // registry does not name - and RM answering 0 (no driver) means no AV1 decoder at all.
     const NvU32 nvcls = gNvencvtGpu == 1 ? 0xc9b0 : gNvencvtGpu == 2 || gNvencvtGpu == 5 ? 0xc4b0 : gNvencvtGpu == 4 ? 0xcfb0 : nvdec_class();
-    const bool hasAv1 = nvcls == 0xc7b0 || nvcls == 0xc9b0;
+    const bool hasAv1 = nvdec_class_av1(nvcls, blackwellAv1);
     DLOG("NVDEC class 0x%x%s", nvcls, hasAv1 ? " (AV1)" : " (no AV1)");
     if (!getenv("NVENCVT_NO_AV1DEC") && hasAv1) {   // AV1 likewise (NVENCVT_NO_AV1DEC=1 leaves it out)
         const void *va[] = { CFSTR(DECODER_ID_AV1), CFSTR("NVDEC - AV1 - mickys/nvenc"), nr, kCFBooleanTrue };

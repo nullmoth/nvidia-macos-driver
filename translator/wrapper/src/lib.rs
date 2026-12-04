@@ -3,9 +3,46 @@ use std::ffi::CStr;
 use std::os::raw::c_char;
 use std::sync::atomic::{AtomicU32, Ordering};
 
+// Every exported function runs inside guarded!: a panic must not unwind through the C ABI (that aborts the host process,
+// and the host here is the window server). A panic becomes the function's failure value plus a message in the caller's
+// error buffer, and the thread-local settings the next call would inherit are cleared. Do not build this crate with
+// panic = "abort": the guard would then do nothing.
+fn panic_text(p: &(dyn std::any::Any + Send)) -> String {
+    if let Some(s) = p.downcast_ref::<&str>() { (*s).to_string() }
+    else if let Some(s) = p.downcast_ref::<String>() { s.clone() }
+    else { "unknown panic".to_string() }
+}
+unsafe fn write_err_text(err: *mut c_char, err_len: usize, msg: &str) {
+    if !err.is_null() && err_len > 0 {
+        let b = msg.as_bytes();
+        let n = b.len().min(err_len - 1);
+        std::ptr::copy_nonoverlapping(b.as_ptr(), err as *mut u8, n);
+        *err.add(n) = 0;
+    }
+}
+fn reset_thread_state() {
+    let _ = TG_LEN.try_with(|s| { if let Ok(mut l) = s.try_borrow_mut() { l.fill(0); } });
+    let _ = RSC.try_with(|c| c.set(0));
+    let _ = STAGE_IN.try_with(|c| c.set(Default::default()));
+}
+fn report_panic(err: *mut c_char, err_len: usize, p: &(dyn std::any::Any + Send)) {
+    let msg = format!("translator panic: {}", panic_text(p));
+    eprintln!("nvmtl_translate: {msg}");
+    unsafe { write_err_text(err, err_len, &msg); }
+    reset_thread_state();
+}
+macro_rules! guarded {
+    ($fail:expr, $err:expr, $err_len:expr, $body:block) => {
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| $body)) {
+            Ok(v) => v,
+            Err(p) => { report_panic($err, $err_len, &*p); $fail }
+        }
+    };
+}
+
 static CAPS: AtomicU32 = AtomicU32::new(0);
 #[no_mangle]
-pub extern "C" fn nvmtl_translate_set_caps(caps: u32) { CAPS.store(caps, Ordering::Relaxed); }
+pub extern "C" fn nvmtl_translate_set_caps(caps: u32) { guarded!((), std::ptr::null_mut::<c_char>(), 0usize, { CAPS.store(caps, Ordering::Relaxed); }) }
 
 const NVMTL_TG_MAX: usize = 32;
 thread_local! {
@@ -15,7 +52,7 @@ thread_local! {
 }
 
 #[no_mangle]
-pub extern "C" fn nvmtl_translate_set_threadgroup_lengths(lens: *const u32, count: u32) {
+pub extern "C" fn nvmtl_translate_set_threadgroup_lengths(lens: *const u32, count: u32) { guarded!((), std::ptr::null_mut::<c_char>(), 0usize, {
     let n = if lens.is_null() { 0 } else { (count as usize).min(NVMTL_TG_MAX) };
     TG_LEN.with(|storage| {
         let mut lengths = storage.borrow_mut();
@@ -24,7 +61,7 @@ pub extern "C" fn nvmtl_translate_set_threadgroup_lengths(lens: *const u32, coun
             lengths[i] = unsafe { *lens.add(i) };
         }
     });
-}
+}) }
 
 fn threadgroup_lengths() -> Vec<(u32, u32)> {
     TG_LEN.with(|storage| {
@@ -40,7 +77,7 @@ fn threadgroup_lengths() -> Vec<(u32, u32)> {
 // MSAA. The plugin can name the real count for an MSAA pipeline with nvmtl_translate_set_raster_sample_count.
 thread_local! { static RSC: std::cell::Cell<u32> = const { std::cell::Cell::new(0) }; }
 #[no_mangle]
-pub extern "C" fn nvmtl_translate_set_raster_sample_count(n: u32) { RSC.with(|c| c.set(n)); }
+pub extern "C" fn nvmtl_translate_set_raster_sample_count(n: u32) { guarded!((), std::ptr::null_mut::<c_char>(), 0usize, { RSC.with(|c| c.set(n)); }) }
 fn apply_rsc(mut o: metal2vulkan::passes::TransformOptions) -> metal2vulkan::passes::TransformOptions {
     if o.raster_sample_count.is_none() {
         let n = RSC.with(|c| c.get());
@@ -55,7 +92,7 @@ fn apply_rsc(mut o: metal2vulkan::passes::TransformOptions) -> metal2vulkan::pas
 // refused (the call returns 0 and nothing is set) rather than half applied; count 0 clears it.
 thread_local! { static STAGE_IN: std::cell::Cell<metal2vulkan::passes::KernelStageIn> = std::cell::Cell::new(Default::default()); }
 #[no_mangle]
-pub extern "C" fn nvmtl_translate_set_kernel_stage_in(words: *const u32, count: u32) -> u32 {
+pub extern "C" fn nvmtl_translate_set_kernel_stage_in(words: *const u32, count: u32) -> u32 { guarded!(0, std::ptr::null_mut::<c_char>(), 0usize, {
     use metal2vulkan::passes::{KernelStageIn, StageInAttribute, StageInFormat as F, StageInLayout, StageInStep};
     if words.is_null() || count == 0 {
         STAGE_IN.with(|c| c.set(KernelStageIn::default()));
@@ -87,7 +124,7 @@ pub extern "C" fn nvmtl_translate_set_kernel_stage_in(words: *const u32, count: 
     }
     STAGE_IN.with(|c| c.set(out));
     1
-}
+}) }
 
 fn apply_tg(mut o: metal2vulkan::passes::TransformOptions) -> metal2vulkan::passes::TransformOptions {
     o = apply_rsc(o);
@@ -121,7 +158,55 @@ fn formatless_options(ll: &str, st: Stage, caps: u32) -> Option<metal2vulkan::pa
     for i in idx { if let Some(s) = o.runtime_storage_image_states.get_mut(i) { *s = Some(state); } }
     Some(o)
 }
+// The translator recurses over the shader's structure, and nvmtl_translate runs on the caller's thread: a secondary
+// thread of an application has a 512 KB stack, which a large shader can exhaust (a SIGSEGV or an EXC_GUARD report inside
+// the translator, with the application's own crash handler running on top of it). The work therefore runs on a thread
+// made for it with a large stack, and a Rust panic comes back as an error instead of unwinding into the caller. The
+// per-thread settings the plugin made before the call (threadgroup lengths, sample count, stage_in) are copied over.
+// The stack is address space only; pages are touched as the recursion goes deep.
+const TRANSLATE_STACK_BYTES: usize = 256 << 20;
+
+struct CallerSettings { tg: [u32; NVMTL_TG_MAX], rsc: u32, stage_in: metal2vulkan::passes::KernelStageIn }
+
+fn caller_settings() -> CallerSettings {
+    CallerSettings {
+        tg: TG_LEN.with(|s| *s.borrow()),
+        rsc: RSC.with(|c| c.get()),
+        stage_in: STAGE_IN.with(|c| c.get()),
+    }
+}
+
+fn install_settings(c: &CallerSettings) {
+    TG_LEN.with(|s| *s.borrow_mut() = c.tg);
+    RSC.with(|r| r.set(c.rsc));
+    STAGE_IN.with(|s| s.set(c.stage_in));
+}
+
+fn on_large_stack<R: Send>(stack_bytes: usize, f: impl FnOnce() -> R + Send) -> Result<R, String> {
+    let settings = caller_settings();
+    std::thread::scope(|scope| {
+        let handle = std::thread::Builder::new()
+            .name("nvmtl-translate".into())
+            .stack_size(stack_bytes)
+            .spawn_scoped(scope, move || {
+                install_settings(&settings);
+                f()
+            })
+            .map_err(|e| format!("could not start the translation thread: {e}"))?;
+        handle.join().map_err(|p| {
+            let what = p.downcast_ref::<&str>().map(|s| s.to_string())
+                .or_else(|| p.downcast_ref::<String>().cloned())
+                .unwrap_or_else(|| "unknown panic".to_string());
+            format!("the translator panicked: {what}")
+        })
+    })
+}
+
 fn translate_one(ll: &str, st: Stage) -> Result<Vec<u8>, String> {
+    on_large_stack(TRANSLATE_STACK_BYTES, || translate_one_here(ll, st))?
+}
+
+fn translate_one_here(ll: &str, st: Stage) -> Result<Vec<u8>, String> {
     // one parse per distinct text for the whole translation, its retries included
     metal2vulkan::with_parse_cache(|| translate_with_pointer_retry(ll, |ll| translate_one_as_written(ll, st)))
 }
@@ -142,9 +227,7 @@ fn translate_with_pointer_retry(
             || (e.contains("pointer phi") && e.contains("differing structural sources")) =>
         {
             let Some(inlined) = metal2vulkan::inline_and_forward_object_fields(ll) else { return Err(e) };
-            if let Some(path) = std::env::var_os("NVMTL_DUMP_RETRY_LL") {
-                let _ = std::fs::write(path, &inlined);
-            }
+            dump_retry_ll(&inlined);
             translate(&inlined)
                 .map_err(|retry| format!("{e}; retry with immutable local pointer fields forwarded: {retry}"))
         }
@@ -168,9 +251,7 @@ fn translate_with_pointer_retry(
             if inlined.is_none() && !e.contains("sampler operand") { return Err(e) }
             let retry = inlined.as_deref().unwrap_or(ll);
             // NVMTL_DUMP_RETRY_LL=<file>: the retry's input text, to inspect what inlining and forwarding produced
-            if let Some(path) = std::env::var_os("NVMTL_DUMP_RETRY_LL") {
-                let _ = std::fs::write(path, retry);
-            }
+            dump_retry_ll(retry);
             let how = if inlined.is_some() { "with helpers inlined and object fields forwarded" }
                       else { "with argument-buffer samplers from the sampler heap" };
             // The call-crossing failures hold no argument-buffer sampler; in the sampler-heap mode their inlined
@@ -210,7 +291,7 @@ fn translate_one_as_written(ll: &str, st: Stage) -> Result<Vec<u8>, String> {
 pub extern "C" fn nvmtl_translate(
     ll: *const c_char, stage: *const c_char, out: *mut *mut u8, out_len: *mut usize,
     err: *mut c_char, err_len: usize,
-) -> i32 {
+) -> i32 { guarded!(-1, err, err_len, {
     let set_err = |msg: &str| unsafe {
         if !err.is_null() && err_len > 0 {
             let b = msg.as_bytes();
@@ -234,10 +315,21 @@ pub extern "C" fn nvmtl_translate(
         }
         Err(e) => { dump_failed(ll, st, &e); set_err(&e); -1 }
     }
-}
+}) }
 
 // A kernel that fails inside an app (Geekbench's OpenCL convolve) cannot be reproduced offline without its AIR.
 // NVMTL_DUMP_FAILED_DIR=<dir> writes the input and the error beside it; unset, this costs one env read on failure only.
+// The two dump hooks write files named by the environment, so they exist only in debug builds and builds made with
+// the diag-dump feature; a release plugin never writes where its environment points.
+#[cfg(any(debug_assertions, feature = "diag-dump"))]
+fn dump_retry_ll(text: &str) {
+    if let Some(path) = std::env::var_os("NVMTL_DUMP_RETRY_LL") { let _ = std::fs::write(path, text); }
+}
+#[cfg(not(any(debug_assertions, feature = "diag-dump")))]
+fn dump_retry_ll(_text: &str) {}
+#[cfg(not(any(debug_assertions, feature = "diag-dump")))]
+fn dump_failed(_ll: &str, _st: Stage, _e: &str) {}
+#[cfg(any(debug_assertions, feature = "diag-dump"))]
 fn dump_failed(ll: &str, st: Stage, e: &str) {
     let Some(dir) = std::env::var_os("NVMTL_DUMP_FAILED_DIR") else { return };
     use std::hash::{Hash, Hasher};
@@ -250,14 +342,14 @@ fn dump_failed(ll: &str, st: Stage, e: &str) {
 }
 
 #[no_mangle]
-pub extern "C" fn nvmtl_translate_free(p: *mut u8, len: usize) {
+pub extern "C" fn nvmtl_translate_free(p: *mut u8, len: usize) { guarded!((), std::ptr::null_mut::<c_char>(), 0usize, {
     if !p.is_null() { unsafe { drop(Box::from_raw(std::slice::from_raw_parts_mut(p, len))); } }
-}
+}) }
 
 #[no_mangle]
 pub extern "C" fn nvmtl_visible_refs(
     ll: *const c_char, out: *mut *mut u8, out_len: *mut usize, err: *mut c_char, err_len: usize,
-) -> i32 {
+) -> i32 { guarded!(-1, err, err_len, {
     let set_err = |msg: &str| unsafe {
         if !err.is_null() && err_len > 0 {
             let b = msg.as_bytes();
@@ -276,14 +368,14 @@ pub extern "C" fn nvmtl_visible_refs(
     unsafe { *out = b.as_mut_ptr(); *out_len = b.len(); }
     std::mem::forget(b);
     0
-}
+}) }
 
 #[no_mangle]
 pub extern "C" fn nvmtl_link_visible(
     ll: *const c_char, stage: *const c_char,
     syms: *const *const c_char, mods: *const *const c_char, n: usize,
     out: *mut *mut u8, out_len: *mut usize, err: *mut c_char, err_len: usize,
-) -> i32 {
+) -> i32 { guarded!(-1, err, err_len, {
     let set_err = |msg: &str| unsafe {
         if !err.is_null() && err_len > 0 {
             let b = msg.as_bytes();
@@ -315,13 +407,13 @@ pub extern "C" fn nvmtl_link_visible(
     unsafe { *out = b.as_mut_ptr(); *out_len = b.len(); }
     std::mem::forget(b);
     0
-}
+}) }
 
 #[no_mangle]
 pub extern "C" fn nvmtl_link_externs(
     ll: *const c_char, mods: *const *const c_char, n: usize,
     out: *mut *mut u8, out_len: *mut usize, err: *mut c_char, err_len: usize,
-) -> i32 {
+) -> i32 { guarded!(-1, err, err_len, {
     let set_err = |msg: &str| unsafe {
         if !err.is_null() && err_len > 0 {
             let b = msg.as_bytes();
@@ -346,14 +438,14 @@ pub extern "C" fn nvmtl_link_externs(
     unsafe { *out = b.as_mut_ptr(); *out_len = b.len(); }
     std::mem::forget(b);
     0
-}
+}) }
 
 #[no_mangle]
 pub extern "C" fn nvmtl_lower_mesh(
     ll: *const c_char, entry: *const c_char,
     out_k: *mut *mut u8, out_k_len: *mut usize, out_v: *mut *mut u8, out_v_len: *mut usize,
     layout: *mut u32, err: *mut c_char, err_len: usize,
-) -> i32 {
+) -> i32 { guarded!(-1, err, err_len, {
     let set_err = |msg: &str| unsafe {
         if !err.is_null() && err_len > 0 {
             let b = msg.as_bytes();
@@ -377,7 +469,7 @@ pub extern "C" fn nvmtl_lower_mesh(
     give(m.kernel_ll, out_k, out_k_len);
     give(m.vertex_ll, out_v, out_v_len);
     0
-}
+}) }
 
 #[no_mangle]
 pub extern "C" fn nvmtl_lower_mesh2(
@@ -386,7 +478,7 @@ pub extern "C" fn nvmtl_lower_mesh2(
     out_o: *mut *mut u8, out_o_len: *mut usize,
     out_k: *mut *mut u8, out_k_len: *mut usize, out_v: *mut *mut u8, out_v_len: *mut usize,
     layout: *mut u32, err: *mut c_char, err_len: usize,
-) -> i32 {
+) -> i32 { guarded!(-1, err, err_len, {
     use metal2vulkan::mesh_lower::*;
     let set_err = |msg: &str| unsafe {
         if !err.is_null() && err_len > 0 {
@@ -440,7 +532,7 @@ pub extern "C" fn nvmtl_lower_mesh2(
     give(m.kernel_ll, out_k, out_k_len);
     give(m.vertex_ll, out_v, out_v_len);
     0
-}
+}) }
 
 #[no_mangle]
 pub extern "C" fn nvmtl_link_runtime(
@@ -448,7 +540,7 @@ pub extern "C" fn nvmtl_link_runtime(
     refs: *const *const c_char, ref_mods: *const *const c_char, nref: usize,
     cands: *const *const c_char, cand_mods: *const *const c_char, ncand: usize,
     out: *mut *mut u8, out_len: *mut usize, err: *mut c_char, err_len: usize,
-) -> i32 {
+) -> i32 { guarded!(-1, err, err_len, {
     let set_err = |msg: &str| unsafe {
         if !err.is_null() && err_len > 0 {
             let b = msg.as_bytes();
@@ -490,7 +582,7 @@ pub extern "C" fn nvmtl_link_runtime(
     unsafe { *out = b.as_mut_ptr(); *out_len = b.len(); }
     std::mem::forget(b);
     0
-}
+}) }
 
 #[no_mangle]
 pub extern "C" fn nvmtl_translate_fc(
@@ -498,7 +590,7 @@ pub extern "C" fn nvmtl_translate_fc(
     indices: *const u32, sizes: *const u32, payloads: *const *const u8, n: usize,
     out: *mut *mut u8, out_len: *mut usize,
     err: *mut c_char, err_len: usize,
-) -> i32 {
+) -> i32 { guarded!(-1, err, err_len, {
     let set_err = |msg: &str| unsafe {
         if !err.is_null() && err_len > 0 {
             let b = msg.as_bytes();
@@ -550,7 +642,7 @@ pub extern "C" fn nvmtl_translate_fc(
         }
         Err(e) => { set_err(&e); -1 }
     }
-}
+}) }
 
 /// Fixes the function-constant values of a module made by nvmtl_translate_spec (no translation, one pass over the words).
 /// `table` is the table nvmtl_translate_spec returned for that module, `table_len` its length in BYTES; the values are the
@@ -560,7 +652,7 @@ pub extern "C" fn nvmtl_spec_apply(
     spv: *const u8, spv_len: usize, table: *const u8, table_len: usize,
     indices: *const u32, sizes: *const u32, payloads: *const *const u8, n: usize,
     out: *mut *mut u8, out_len: *mut usize, err: *mut c_char, err_len: usize,
-) -> i32 {
+) -> i32 { guarded!(-1, err, err_len, {
     let set_err = |msg: &str| unsafe {
         if !err.is_null() && err_len > 0 {
             let b = msg.as_bytes();
@@ -590,7 +682,7 @@ pub extern "C" fn nvmtl_spec_apply(
         }
         Err(e) => { set_err(&e); -1 }
     }
-}
+}) }
 
 /// Translates AIR once, whatever its function constants will be, into SPIR-V whose function constants are
 /// specialization constants (see `specialize_function_constants_as_spec_ids`). `table` receives five u32 per constant:
@@ -602,7 +694,7 @@ pub extern "C" fn nvmtl_translate_spec(
     ll: *const c_char, stage: *const c_char,
     out: *mut *mut u8, out_len: *mut usize, table: *mut *mut u8, table_len: *mut usize,
     err: *mut c_char, err_len: usize,
-) -> i32 {
+) -> i32 { guarded!(-1, err, err_len, {
     let set_err = |msg: &str| unsafe {
         if !err.is_null() && err_len > 0 {
             let b = msg.as_bytes();
@@ -639,14 +731,14 @@ pub extern "C" fn nvmtl_translate_spec(
     std::mem::forget(b);
     std::mem::forget(t);
     0
-}
+}) }
 
 #[no_mangle]
 pub extern "C" fn nvmtl_reflect(
     ll: *const c_char, stage: *const c_char,
     out: *mut *mut u8, out_len: *mut usize,
     err: *mut c_char, err_len: usize,
-) -> i32 {
+) -> i32 { guarded!(-1, err, err_len, {
     let set_err = |msg: &str| unsafe {
         if !err.is_null() && err_len > 0 {
             let b = msg.as_bytes();
@@ -670,7 +762,7 @@ pub extern "C" fn nvmtl_reflect(
     unsafe { *out = b.as_mut_ptr(); *out_len = b.len(); }
     std::mem::forget(b);
     0
-}
+}) }
 
 #[no_mangle]
 pub extern "C" fn nvmtl_reflect_fc(
@@ -678,7 +770,7 @@ pub extern "C" fn nvmtl_reflect_fc(
     indices: *const u32, sizes: *const u32, payloads: *const *const u8, n: usize,
     out: *mut *mut u8, out_len: *mut usize,
     err: *mut c_char, err_len: usize,
-) -> i32 {
+) -> i32 { guarded!(-1, err, err_len, {
     let set_err = |msg: &str| unsafe {
         if !err.is_null() && err_len > 0 {
             let b = msg.as_bytes();
@@ -715,7 +807,7 @@ pub extern "C" fn nvmtl_reflect_fc(
     unsafe { *out = b.as_mut_ptr(); *out_len = b.len(); }
     std::mem::forget(b);
     0
-}
+}) }
 
 mod buffer_addresses;
 mod wide_loads;
@@ -732,7 +824,7 @@ pub unsafe extern "C" fn nvmtl_promote_gl_uniform(
     data: *const u8, len: usize, binding: u32, limit: u32,
     out: *mut *mut u8, out_len: *mut usize, extent: *mut u32,
     err: *mut c_char, err_len: usize,
-) -> i32 {
+) -> i32 { guarded!(-1, err, err_len, {
     if data.is_null() || out.is_null() || out_len.is_null() || extent.is_null() { return -1; }
     *out = std::ptr::null_mut(); *out_len = 0; *extent = 0;
     match uniform_cbuf::promote(std::slice::from_raw_parts(data, len), binding, limit) {
@@ -749,7 +841,7 @@ pub unsafe extern "C" fn nvmtl_promote_gl_uniform(
             -1
         }
     }
-}
+}) }
 
 #[cfg(test)]
 mod gl_translation_tests {
@@ -818,29 +910,29 @@ mod storage_caps_tests {
 pub unsafe extern "C" fn nvmtl_lower_buffer_addresses(
     data: *const u8, len: usize, out: *mut *mut u8, out_len: *mut usize,
     err: *mut c_char, err_len: usize,
-) -> i32 {
+) -> i32 { guarded!(-1, err, err_len, {
     if data.is_null() || out.is_null() || out_len.is_null() { return -1; }
     match buffer_addresses::lower(std::slice::from_raw_parts(data,len)) {
         Ok(v) => { let mut b=v.into_boxed_slice(); *out=b.as_mut_ptr(); *out_len=b.len(); std::mem::forget(b); 0 }
         Err(e) => { if !err.is_null() && err_len>0 { let n=e.len().min(err_len-1); std::ptr::copy_nonoverlapping(e.as_ptr(),err.cast(),n); *err.add(n)=0; } -1 }
     }
-}
+}) }
 #[no_mangle]
 pub unsafe extern "C" fn nvmtl_table_to_uniform(
     data: *const u8, len: usize, out: *mut *mut u8, out_len: *mut usize,
     err: *mut c_char, err_len: usize,
-) -> i32 {
+) -> i32 { guarded!(-1, err, err_len, {
     if data.is_null() || out.is_null() || out_len.is_null() { return -1; }
     match table_ubo::convert(std::slice::from_raw_parts(data,len)) {
         Ok(v) => { let mut b=v.into_boxed_slice(); *out=b.as_mut_ptr(); *out_len=b.len(); std::mem::forget(b); 0 }
         Err(e) => { if !err.is_null() && err_len>0 { let n=e.len().min(err_len-1); std::ptr::copy_nonoverlapping(e.as_ptr(),err.cast(),n); *err.add(n)=0; } -1 }
     }
-}
+}) }
 #[no_mangle]
 pub unsafe extern "C" fn nvmtl_lower_buffer_addresses_ex(
     data: *const u8, len: usize, flags: u32, out: *mut *mut u8, out_len: *mut usize, info: *mut u32,
     err: *mut c_char, err_len: usize,
-) -> i32 {
+) -> i32 { guarded!(-1, err, err_len, {
     if data.is_null() || out.is_null() || out_len.is_null() { return -1; }
     let r = buffer_addresses::lower(std::slice::from_raw_parts(data,len))
         .and_then(|v| if flags & 2 != 0 { table_ubo::convert(&v) } else { Ok(v) })
@@ -852,12 +944,12 @@ pub unsafe extern "C" fn nvmtl_lower_buffer_addresses_ex(
         }
         Err(e) => { if !err.is_null() && err_len>0 { let n=e.len().min(err_len-1); std::ptr::copy_nonoverlapping(e.as_ptr(),err.cast(),n); *err.add(n)=0; } -1 }
     }
-}
+}) }
 #[no_mangle]
 pub unsafe extern "C" fn nvmtl_lower_buffer_addresses_g2(
     data: *const u8, len: usize, flags: u32, mask: u32, out: *mut *mut u8, out_len: *mut usize, info: *mut u32,
     err: *mut c_char, err_len: usize,
-) -> i32 {
+) -> i32 { guarded!(-1, err, err_len, {
     if data.is_null() || out.is_null() || out_len.is_null() { return -1; }
     let mut eligible = 0u32;
     let r = buffer_addresses::lower(std::slice::from_raw_parts(data,len))
@@ -871,12 +963,12 @@ pub unsafe extern "C" fn nvmtl_lower_buffer_addresses_g2(
         }
         Err(e) => { if !err.is_null() && err_len>0 { let n=e.len().min(err_len-1); std::ptr::copy_nonoverlapping(e.as_ptr(),err.cast(),n); *err.add(n)=0; } -1 }
     }
-}
+}) }
 #[no_mangle]
 pub unsafe extern "C" fn nvmtl_translate_samplers(
     ll:*const c_char, stage:*const c_char, json:*const c_char,
     out:*mut *mut u8, out_len:*mut usize, err:*mut c_char, err_len:usize,
-)->i32 {
+)->i32 { guarded!(-1, err, err_len, {
     let result=(|| -> Result<Vec<u8>,String> {
         if ll.is_null()||stage.is_null()||json.is_null()||out.is_null()||out_len.is_null(){return Err("null sampler argument".into())}
         let ll=CStr::from_ptr(ll).to_str().map_err(|e|e.to_string())?;
@@ -911,14 +1003,23 @@ pub unsafe extern "C" fn nvmtl_translate_samplers(
         Ok(bytes)=>{let mut b=bytes.into_boxed_slice();*out=b.as_mut_ptr();*out_len=b.len();std::mem::forget(b);0}
         Err(e)=>{if !err.is_null()&&err_len>0{let n=e.len().min(err_len-1);std::ptr::copy_nonoverlapping(e.as_ptr(),err.cast(),n);*err.add(n)=0;}-1}
     }
+}) }
+// The k7-diagnostic fixtures (GPUPass.ll, named-*.spv) are not in the repository. The tests that read them are #[ignore]d and
+// take the directory from NVMTL_K7_FIXTURES (run them with `cargo test -- --ignored`). A path written as a shell variable inside
+// a Rust string is never expanded, so every run of those tests ended in NotFound.
+#[cfg(test)]
+fn k7_fixture(file: &str) -> std::path::PathBuf {
+    let dir = std::env::var("NVMTL_K7_FIXTURES").unwrap_or_else(|_| panic!("NVMTL_K7_FIXTURES is not set: it names the directory holding {file}"));
+    std::path::PathBuf::from(dir).join(file)
 }
 #[cfg(test)]
 mod pixel_sampler_checks {
  use super::*;
  use spirv_tools::val::Validator;
  #[test]
+ #[ignore = "needs the k7-diagnostic fixtures; set NVMTL_K7_FIXTURES"]
  fn compositor_pixel_sampler_spirv_validates() {
-  let ll=std::fs::read_to_string("$HOME/nvmtl-tests/k7-diagnostic/GPUPass.ll").unwrap();
+  let ll=std::fs::read_to_string(k7_fixture("GPUPass.ll")).unwrap();
   let ll=std::ffi::CString::new(ll).unwrap();let stage=std::ffi::CString::new("fragment").unwrap();
   for filter in ["Nearest","Linear"] { for gamma in [0u8,4] {
    let state=serde_json::json!({"min_filter":filter,"mag_filter":filter,"mip_filter":"None","address_mode_s":"ClampToEdge","address_mode_t":"ClampToEdge","address_mode_r":"ClampToEdge","coordinates":"Pixel","compare_function":"None","max_anisotropy":1,"lod_min_clamp":0.0,"lod_max_clamp":1000.0,"border_color":"TransparentBlack","reduction":"WeightedAverage","lod_bias":0.0});
@@ -936,10 +1037,13 @@ mod pixel_sampler_checks {
 }
 #[cfg(test)]
 mod ca_named_checks {
+ use crate::k7_fixture;
  use spirv_tools::val::Validator;
- #[test] fn ca_named_modules_validate() {
+ #[test]
+ #[ignore = "needs the k7-diagnostic fixtures; set NVMTL_K7_FIXTURES"]
+ fn ca_named_modules_validate() {
   for name in ["fixed_vert_lpf_spc","fixed_frag_lpf_cpf"] {
-   let b=std::fs::read(format!("$HOME/nvmtl-tests/k7-diagnostic/named-{name}.spv")).unwrap();
+   let b=std::fs::read(k7_fixture(&format!("named-{name}.spv"))).unwrap();
    let w:Vec<u32>=b.chunks_exact(4).map(|c|u32::from_le_bytes(c.try_into().unwrap())).collect();
    spirv_tools::val::create(Some(spirv_tools::TargetEnv::Vulkan_1_2)).validate(&w,None).unwrap();
    println!("PASS CoreAnimation {name}: named scalar/vector specialization validates");
@@ -1153,7 +1257,7 @@ attributes #0 = { nounwind }
 pub unsafe extern "C" fn nvmtl_tile_rewrite(
     ll: *const c_char, tile_w: u32, tile_h: u32, samples: u32,
     out: *mut *mut u8, out_len: *mut usize, err: *mut c_char, err_len: usize,
-) -> i32 {
+) -> i32 { guarded!(-1, err, err_len, {
     let result = (|| -> Result<String, String> {
         if ll.is_null() || out.is_null() || out_len.is_null() { return Err("null tile argument".into()) }
         if tile_w == 0 || tile_h == 0 || tile_w > 1024 || tile_h > 1024 { return Err(format!("tile {tile_w}x{tile_h} is outside 1..1024")) }
@@ -1165,7 +1269,7 @@ pub unsafe extern "C" fn nvmtl_tile_rewrite(
         Ok(text) => { let mut b = text.into_bytes().into_boxed_slice(); *out = b.as_mut_ptr(); *out_len = b.len(); std::mem::forget(b); 0 }
         Err(e) => { if !err.is_null() && err_len > 0 { let n = e.len().min(err_len - 1); std::ptr::copy_nonoverlapping(e.as_ptr(), err.cast(), n); *err.add(n) = 0; } -1 }
     }
-}
+}) }
 
 #[cfg(test)]
 mod tile_function_constant_tests {
@@ -1225,5 +1329,113 @@ define internal void @_GLOBAL__sub_I_fc.metal() #3 section "air.static_init" {
         let (on, off) = (translate(&text, Some(1)).expect("boost = true"), translate(&text, Some(0)).expect("boost = false"));
         for m in [&on, &off] { spirv_tools::val::create(Some(spirv_tools::TargetEnv::Vulkan_1_2)).validate(m, None).expect("valid"); }
         assert_ne!(on, off, "the two constant values must give two different kernels");
+    }
+}
+
+// No Rust source under translator/ may hold a path that begins with the shell variable HOME followed by a slash: Rust does not
+// expand it, and a test reading such a path can only fail. The literal is assembled here so this file does not match itself.
+#[cfg(test)]
+mod no_unexpanded_home {
+ fn needle() -> String { format!("{}HOME/", '$') }
+ fn has_hit(text: &str) -> bool { text.contains(&needle()) }
+ fn walk(dir: &std::path::Path, hits: &mut Vec<String>) {
+  for e in std::fs::read_dir(dir).unwrap() {
+   let p = e.unwrap().path();
+   if p.is_dir() { if p.file_name().map_or(false, |n| n != "target" && n != ".git") { walk(&p, hits); } }
+   else if p.extension().map_or(false, |x| x == "rs") {
+    if let Ok(t) = std::fs::read_to_string(&p) { if has_hit(&t) { hits.push(p.display().to_string()); } }
+   }
+  }
+ }
+ #[test] fn the_scan_finds_a_planted_literal() {
+  assert!(has_hit(&format!("read(\"{}HOME/x/y.ll\")", '$')), "the scan must see a planted hit");
+  assert!(!has_hit("std::env::var(\"HOME\")"), "an env lookup is not a hit");
+ }
+ #[test] fn no_rust_source_under_translator_holds_it() {
+  let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+  let mut hits = Vec::new(); walk(root, &mut hits);
+  assert!(hits.is_empty(), "unexpanded HOME path in: {hits:?}");
+ }
+}
+#[cfg(test)]
+mod large_stack_tests {
+    use super::*;
+
+    // Each frame holds 4 KB the optimiser cannot drop; 2,000 of them is 8 MB, far over a 512 KB thread stack.
+    #[inline(never)]
+    fn deep(n: u32) -> u32 {
+        let pad = [n as u8; 4096];
+        let pad = std::hint::black_box(pad);
+        if n == 0 { pad[0] as u32 } else { deep(n - 1) + pad[7] as u32 * 0 + 1 }
+    }
+
+    #[test]
+    fn recursion_that_overflows_a_small_stack_runs_on_the_translation_stack() {
+        let r = std::thread::Builder::new().stack_size(512 << 10)
+            .spawn(|| on_large_stack(TRANSLATE_STACK_BYTES, || deep(2000)))
+            .unwrap().join().expect("the caller thread must survive");
+        assert_eq!(r, Ok(2000));
+    }
+
+    #[test]
+    fn a_panic_in_the_translator_comes_back_as_an_error() {
+        let r: Result<(), String> = on_large_stack(TRANSLATE_STACK_BYTES, || panic!("shape the parser did not expect"));
+        let e = r.unwrap_err();
+        assert!(e.contains("the translator panicked") && e.contains("shape the parser did not expect"), "{e}");
+    }
+
+    #[test]
+    fn settings_made_on_the_caller_thread_reach_the_translation_thread() {
+        let lens = [64u32, 8720];
+        nvmtl_translate_set_threadgroup_lengths(lens.as_ptr(), 2);
+        nvmtl_translate_set_raster_sample_count(4);
+        let seen = on_large_stack(1 << 20, || (threadgroup_lengths(), RSC.with(|c| c.get()))).unwrap();
+        nvmtl_translate_set_threadgroup_lengths(std::ptr::null(), 0);
+        nvmtl_translate_set_raster_sample_count(0);
+        assert_eq!(seen, (vec![(0, 64), (1, 8720)], 4));
+    }
+}
+#[cfg(test)]
+mod ffi_guard_tests {
+    use super::*;
+
+    extern "C" fn forced_panic(err: *mut c_char, err_len: usize) -> i32 { guarded!(-1, err, err_len, { panic!("forced for the test") }) }
+    extern "C" fn no_panic(err: *mut c_char, err_len: usize) -> i32 { guarded!(-1, err, err_len, { 0 }) }
+
+    fn text(buf: &[c_char]) -> String { unsafe { CStr::from_ptr(buf.as_ptr()) }.to_string_lossy().into_owned() }
+
+    #[test]
+    fn a_panic_in_an_export_returns_failure_with_a_message() {
+        let mut err = [0 as c_char; 256];
+        assert_eq!(forced_panic(err.as_mut_ptr(), err.len()), -1);
+        assert_eq!(text(&err), "translator panic: forced for the test");
+        // the control: a body that does not panic is returned untouched and writes no message
+        let mut quiet = [0 as c_char; 16];
+        assert_eq!(no_panic(quiet.as_mut_ptr(), quiet.len()), 0);
+        assert_eq!(text(&quiet), "");
+    }
+
+    #[test]
+    fn a_panic_clears_the_settings_the_next_call_would_inherit() {
+        nvmtl_translate_set_raster_sample_count(8);
+        let lens = [5u32, 6];
+        nvmtl_translate_set_threadgroup_lengths(lens.as_ptr(), 2);
+        let mut err = [0 as c_char; 64];
+        forced_panic(err.as_mut_ptr(), err.len());
+        assert_eq!(RSC.with(|c| c.get()), 0);
+        assert!(threadgroup_lengths().is_empty());
+    }
+
+    #[test]
+    fn junk_input_returns_a_status_and_never_aborts() {
+        let mut err = [0 as c_char; 256];
+        let (mut out, mut len) = (std::ptr::null_mut::<u8>(), 0usize);
+        for junk in ["", "define", "\u{0}garbage ; ModuleID = '", "%%%%\n!!!!"] {
+            let ll = std::ffi::CString::new(junk.replace('\u{0}', "")).unwrap();
+            let stage = std::ffi::CString::new("fragment").unwrap();
+            let rc = nvmtl_translate(ll.as_ptr(), stage.as_ptr(), &mut out, &mut len, err.as_mut_ptr(), err.len());
+            assert!(rc == 0 || rc == -1, "translate returned {rc}");
+            if rc == 0 { nvmtl_translate_free(out, len); }
+        }
     }
 }

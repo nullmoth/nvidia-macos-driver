@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import plistlib
+import shutil
 import struct
 import subprocess
 import sys
@@ -58,8 +59,15 @@ class Install(unittest.TestCase):
     def setUpClass(cls):
         cls.guard_temp=tempfile.TemporaryDirectory()
         cls.guard=Path(cls.guard_temp.name)/'runtime-check'
-        cls.guard.write_text("#!/bin/bash\ncase \"$1\" in 15.4.*) echo 'requires macOS 15.5.0';exit 1;;esac\ncase \"$2\" in *.dylib) exit 0;;*) exit 3;;esac\n")
+        cls.guard.write_text("#!/bin/bash\ncase \"$1\" in 15.4.*) echo 'requires macOS 15.5.0';exit 1;;esac\ncase \"$2\" in *.dylib|*/Contents/MacOS/NVMTLDriver) exit 0;;*) exit 3;;esac\n")
         cls.guard.chmod(0o755)
+        # install.sh reads the plugin's Mach-O load commands and its release marker: the fixture plugin is a real tiny x86_64
+        # program carrying the marker. Without a compiler the arms are UNKNOWN, so they skip rather than pass.
+        cls.plugin=Path(cls.guard_temp.name)/'NVMTLDriver'
+        src=Path(cls.guard_temp.name)/'plug.c'
+        src.write_text('const char nvmtl_build_flavor[]="NVMTL_FLAVOR=release"; int main(void){return nvmtl_build_flavor[0];}\n')
+        r=subprocess.run(['cc','-arch','x86_64','-mmacosx-version-min=11.0','-o',str(cls.plugin),str(src)],capture_output=True,text=True)
+        if r.returncode:raise unittest.SkipTest('UNKNOWN: no C compiler for the fixture plugin: '+r.stderr[:200])
     @classmethod
     def tearDownClass(cls):cls.guard_temp.cleanup()
     def setUp(self):
@@ -74,6 +82,7 @@ class Install(unittest.TestCase):
         for b in ['NVMTLDriver.bundle','nvmtl']:   # the package carries no NVIDIAShared.bundle; the old install below does
             p=self.payload/'Library/GPUBundles'/b;p.mkdir(parents=True);(p/'fixture').write_text('new-'+b)
         lib=self.payload/'Library/GPUBundles/NVMTLDriver.bundle/Contents/MacOS/libnvencvt.dylib';lib.parent.mkdir(parents=True);lib.write_text('new-codecs')
+        shutil.copy(self.plugin,lib.parent/'NVMTLDriver')   # install.sh refuses a plugin without the release marker
         (self.payload/'Library/GPUBundles/nvmtl-allow.txt').write_text('new-allow')
         load=struct.pack('<6I',0x32,24,1,0x000f0500,0x000f0500,0)
         runtime=self.payload/'Library/GPUBundles/nvmtl/libvulkan_nouveau.dylib'

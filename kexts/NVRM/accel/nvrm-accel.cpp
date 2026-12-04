@@ -59,7 +59,12 @@ static void               nvAccelWriteStamp(int index, unsigned int value);
 #else
 #define NV_LOG_TAG "NVAccel: "
 #endif
-#define ALOG(fmt, ...) do { kprintf(NV_LOG_TAG fmt "\n", ##__VA_ARGS__); IOLog(NV_LOG_TAG fmt "\n", ##__VA_ARGS__); } while (0)
+// Every ALOG goes through the rate cap (nvrm_lograte.h): 200 lines a second, and the line after a flood says how many were
+// dropped. -nvaccelverbose lifts the cap. nvAccelLogGate is defined with the kernel declarations below (first use is later).
+static bool nvAccelLogGate(uint32_t *dropped);
+#define ALOG(fmt, ...) do { uint32_t _dr = 0; if (nvAccelLogGate(&_dr)) { \
+    if (_dr) { kprintf(NV_LOG_TAG "%u log lines dropped by the rate cap (-nvaccelverbose lifts it)\n", _dr); IOLog(NV_LOG_TAG "%u log lines dropped by the rate cap\n", _dr); } \
+    kprintf(NV_LOG_TAG fmt "\n", ##__VA_ARGS__); IOLog(NV_LOG_TAG fmt "\n", ##__VA_ARGS__); } } while (0)
 // Per-allocation lines: WindowServer and every Metal app create resources continuously, and logging each one filled the
 // system log (#242). They print only with the -nvaccelverbose boot-arg.
 static bool nvaccel_verbose() { static int v = -1; if (v < 0) { int x = 0; v = PE_parse_boot_argn("-nvaccelverbose", &x, sizeof x) ? 1 : 0; } return v == 1; }
@@ -113,6 +118,14 @@ uint64_t mach_absolute_time(void);
 uint64_t mach_continuous_time(void);
 void absolutetime_to_nanoseconds(uint64_t abstime, uint64_t *result);
 void proc_selfname(char *buf, int size);
+}
+#include "nvrm_lograte.h"
+static bool nvAccelLogGate(uint32_t *dropped)
+{
+    static struct NvLogRate gLogRate;
+    if (nvaccel_verbose()) { *dropped = 0; return true; }
+    uint64_t ns = 0; absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+    return nvLogRateAllow(&gLogRate, ns / 1000000ULL, 200, dropped) != 0;
 }
 static volatile SInt64 gCntVmAlloc, gCntVmAllocBytes, gCntVmDealloc, gCntVmDeallocBytes, gCntVmRefused,
                        gCntResNew, gCntResFree, gCntMapCommit, gCntMapRelease, gCntMapFree;
@@ -624,7 +637,7 @@ public:
             IOService *fb = fFBs[i];
             if (!fb) {
                 // The Intel panel (index 4, NMIntelFB) does not wait for NVIDIA heads that never publish: a machine with one
-                // monitor publishes only head 0, and the walk stopped there, so the Intel head got no pipe (measured 10-10,
+                // monitor publishes only head 0, and the walk stopped there, so the Intel head got no pipe (measured,
                 // published 0x11 registered 0x1). Pipes are found by their framebuffer pointer, not their number.
                 if (gNvIgpu && i < 4 && ((gNvHeadsPublished >> 4) & 1)) { i = 3; continue; }
                 if (gNvHeadsPublished >> i)

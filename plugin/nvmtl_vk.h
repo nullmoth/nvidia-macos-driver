@@ -7,6 +7,14 @@
 #pragma once
 #include <stdint.h>
 #include <stddef.h>
+#include <stdio.h>
+
+/* The one writer of the plugin log (NVMTLDevice.m). nvmtl_logf appends one formatted record; nvmtl_log_begin/end bracket a
+   multi-line record under one lock. A log that cannot be opened is skipped silently. */
+const char *nvmtl_log_path(void);
+void nvmtl_logf(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+FILE *nvmtl_log_begin(void);
+void nvmtl_log_end(FILE *f);
 const char *nvmtl_image_ident(const void *addr, char *out, size_t n);
 // bind_lost: a sparse rebind AND its restore were both refused, so we do not know which allocation the
 // page tables name. Neither is safe to free, so the destroy path keeps both and counts the bytes.

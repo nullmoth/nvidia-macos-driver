@@ -54,6 +54,13 @@ static char g_app_edit_ps_key;
 #ifndef NVMTL_RELEASE
 #define NVMTL_RELEASE 0
 #endif
+// A string the package build and install.sh look for, so a plugin built without NVMTL_RELEASE (it reads request files in
+// /tmp and writes frame dumps there) is refused before it can ship or be installed.
+#if NVMTL_RELEASE
+__attribute__((used)) const char nvmtl_build_flavor[] = "NVMTL_FLAVOR=release";
+#else
+__attribute__((used)) const char nvmtl_build_flavor[] = "NVMTL_FLAVOR=dev";
+#endif
 #if NVMTL_RELEASE
 #include <fcntl.h>
 static inline int nvmtl_rel_devpath(const char *p) {
@@ -140,6 +147,30 @@ const char *nvmtl_log_path(void) {
     }
     return path;
 }
+// NVMTL_LOGF_BEGIN: the one writer of the plugin log. A multi-line writer holds the lock between begin and end so its lines
+// stay together; a failed open leaves the lock free and returns NULL (callers stay silent, as they always did).
+static pthread_mutex_t g_logf_lock = PTHREAD_MUTEX_INITIALIZER;   // not recursive: nothing may log through nvlog between begin and end
+FILE *nvmtl_log_begin(void) {
+    pthread_mutex_lock(&g_logf_lock);
+    FILE *f = fopen(nvmtl_log_path(), "a");
+    if (!f) pthread_mutex_unlock(&g_logf_lock);
+    return f;
+}
+void nvmtl_log_end(FILE *f) {
+    if (!f) return;
+    fclose(f);
+    pthread_mutex_unlock(&g_logf_lock);
+}
+// The format check rides on the first declaration: nvmtl_vk.h is imported after this definition, and clang ignores an
+// attribute added after a definition (-Wignored-attributes, a warning the plugin build refuses).
+void nvmtl_logf(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+void nvmtl_logf(const char *fmt, ...) {
+    FILE *f = nvmtl_log_begin();
+    if (!f) return;
+    va_list a; va_start(a, fmt); vfprintf(f, fmt, a); va_end(a);
+    nvmtl_log_end(f);
+}
+// NVMTL_LOGF_END
 static void nvlog_line(const char *t);
 void nvlog(const char *fmt, ...) {
     uint64_t rep; if (nvlog_dropped(fmt, &rep)) return;
@@ -162,7 +193,7 @@ static void nvlog_line(const char *t) {
 #else
     syslog(LOG_NOTICE, "NVMTL: %s", t);
 #endif
-    FILE *f = fopen(nvmtl_log_path(), "a"); if (f) { fprintf(f, "pid %d NVMTL: %s\n", getpid(), t); fclose(f); }
+    nvmtl_logf("pid %d NVMTL: %s\n", getpid(), t);
 }
 
 #define NVMTL_OOM_STREAK      32
@@ -2719,11 +2750,11 @@ static void nvmtl_log_compute_descriptor(MTLComputePipelineDescriptor *d) {
     //    function - the latter reaches the relink below with nil linked functions, so its handles can
     //    never resolve. rgs_reference_wavefront_trace asks for 8 handles and gets nil on exactly that path.
     {
-        FILE *lg = fopen(nvmtl_log_path(), "a");
+        FILE *lg = nvmtl_log_begin();
         if (lg) {
             fprintf(lg, "pid %d NVMTL: computePipelineFromFunction: \"%s\" needsLink=%s\n", getpid(),
                     f ? f->_fname.UTF8String : "(nil)", (f && f->_needsLink) ? "YES" : "no");
-            fclose(lg);
+            nvmtl_log_end(lg);
         }
     }
     if (f && f->_needsLink) { NSError *le = nil; id<MTLFunction> lk = nvmtl_link_stage(fn, nil, nil, &le); if (!lk) { if (err) *err = le; return nil; } f = (NVMTLFunction *)lk; fn = lk; }

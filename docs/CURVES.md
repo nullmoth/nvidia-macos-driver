@@ -81,7 +81,7 @@ half-width equal to the radius, facing the ray. This is an approximation of the 
   Residual in the sweeps: the side views agree to within 40 of 4,096 rays per batch (at the rim of the half disc, one batch of Bezier-4 has
   40, B-spline-4 13); the head-on views (ray along the end tangent, where a ribbon has no orientation) differ by up to 15 percent of
   the rays that hit (t of the near disc against the far end's), not matched, and not a configuration the oracle's cases reach.
-- M4 mini (macOS 26.5.1): the same. One short oracle process on the M4 (24 cases, then the probe), 120 s alarm, scratch directory, removed afterwards:
+- Apple M4 test machine (macOS 26.5.1): the same. One short oracle process on the M4 (24 cases, then the probe), 120 s alarm, scratch directory, removed afterwards:
   all 24 cases accepted, no refusal, no hiccup. `oracle/fixtures/fixture_apple_m4.txt` and `fixture_apple_m4_probe.txt` are the dumps. Against the
   model it passes and fails the same 22 and 2 cases as the M6. M4 against M6, ray by ray: identical hit type, primitive id and parameter on all
   13,824 rays of the 24-case run except 3 rays whose distance differs in the last bit (`408b2bc1` against `408b2bc2`), and 11 of the 1,728

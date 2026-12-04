@@ -3,10 +3,17 @@ set -u
 # runs as root: tools resolve through a fixed PATH, never one the caller exported
 PATH=/usr/bin:/bin:/usr/sbin:/sbin; export PATH
 HERE=$(cd "$(dirname "$0")" && pwd)
-if [ "${1:-}" = --payload ]; then
-  [ "$#" = 2 ] && [ -d "$2" ] || { echo "STOP: --payload requires an existing package directory" >&2; exit 2; }
-  HERE=$(cd "$2" && pwd) || exit 2
-elif [ "$#" != 0 ]; then echo "STOP: expected --payload directory or no arguments" >&2; exit 2; fi
+# --audio-only installs the audio driver (NMXAudio) alone, for a PC with no NVIDIA card or one whose NVIDIA driver is not
+# wanted: no card check, no GPU kexts, bundles or firmware, and nothing of an NVIDIA install already there is changed.
+AUDIO_ONLY=0
+while [ "$#" != 0 ]; do
+  case "$1" in
+    --payload) [ "$#" -ge 2 ] && [ -d "$2" ] || { echo "STOP: --payload requires an existing package directory" >&2; exit 2; }
+               HERE=$(cd "$2" && pwd) || exit 2; shift 2;;
+    --audio-only) AUDIO_ONLY=1; shift;;
+    *) echo "STOP: expected --payload directory and/or --audio-only, or no arguments" >&2; exit 2;;
+  esac
+done
 KEXTS="NVRM NVAccel NVRMFB NVRMAGDC"
 EXT=/Library/Extensions; GB=/Library/GPUBundles; FW=/Library/NullMoth/nvfw; FWOLD=/Users/Shared/nvfw
 KC=/Library/KernelCollections/AuxiliaryKernelExtensions.kc
@@ -35,6 +42,17 @@ release_install_lock() {
 
 rollback_install() {
   local failed=0 k b restore_kexts="$KEXTS"
+  # An audio-only install changed the audio kext and the collection and nothing else, so only those go back. The marker
+  # in the backup says so to a later process that recovers a stale guard: the full restore below deletes the GPU bundles,
+  # the firmware and the cached accelerators, which an audio-only backup never held.
+  if [ "$AUDIO_ONLY" = 1 ] || [ -f "$BK/audio-only" ]; then
+    [ -z "$NEWKC" ] || rm -f "$NEWKC" || failed=1
+    rm -rf "$EXT/NMXAudio.kext" || failed=1
+    [ ! -e "$BK/NMXAudio.kext" ] || ditto "$BK/NMXAudio.kext" "$EXT/NMXAudio.kext" || failed=1
+    if [ -f "$BK/AuxiliaryKernelExtensions.kc" ]; then cp -p "$BK/AuxiliaryKernelExtensions.kc" "$KC" || failed=1
+    else rm -f "$KC" || failed=1; fi
+    return "$failed"
+  fi
   # A later process recovering a stale guard has not detected PRIMARY yet.
   if [ -f "$BK/primary-selector-used" ]; then
     case " $restore_kexts " in *' NVPrimarySelector '*) ;; *) restore_kexts="$restore_kexts NVPrimarySelector";; esac
@@ -135,7 +153,7 @@ printf '%s\n' "$BUILD" | grep -Eq '^[0-9]+[A-Za-z][A-Za-z0-9]+$' || die "cannot 
 case $MAJ in 15|26) ;; *) die "This driver is built for macOS 15 and 26 (this is $v); no changes made";; esac
 # NVAccel is the one kext built per macOS: Tahoe made the IOAcceleratorFamily2 methods it inherits private (see
 # kexts/NVRM/accel/gen_tahoe_fwd.py). The other three kexts are the same binaries on 15 and 26.
-VAR="$HERE/Library/NullMoth/kexts/$MAJ"; [ -d "$VAR/NVAccel.kext" ] || die "this package has no NVAccel for macOS $MAJ"
+VAR="$HERE/Library/NullMoth/kexts/$MAJ"; [ "$AUDIO_ONLY" = 1 ] || [ -d "$VAR/NVAccel.kext" ] || die "this package has no NVAccel for macOS $MAJ"
 kpath() {
   case "$1" in
     NVAccel) echo "$VAR/NVAccel.kext";;
@@ -143,6 +161,9 @@ kpath() {
     *) echo "$HERE/Library/Extensions/$1.kext";;
   esac
 }
+if [ "$AUDIO_ONLY" = 1 ]; then
+ok "macOS $v, x86_64 (audio driver only: no NVIDIA card is needed)"
+else
 ioreg -r -c IOPCIDevice -d 1 | grep -q '"vendor-id" = <de100000>' || die "no NVIDIA GPU found on PCI"
 # The driver runs the cards NVIDIA's GSP firmware supports (Turing and later). The same list the Windows builder uses
 # (open-gpu-kernel-modules 620.70.06: 615's list + 2BBD RTX PRO 5500 Blackwell, 2E13 RTX Spark N1X, and the two data-centre cards that carry
@@ -168,8 +189,9 @@ CARD=""; for i in $NV_IDS; do case " $(echo $SUPPORTED_IDS) " in *" $i "*) CARD=
 # Every device id from 1E00 up is Turing or newer (TU102 is 1E02; Volta and older sit below it), which RM drives through GSP.
 # The list above names the GeForce/RTX ids measured so far; a Quadro T1200 laptop (1FBC) was refused as "older".
 [ -n "$CARD" ] || for i in $NV_IDS; do case $i in *[!0-9A-F]*|"") ;; *) [ $((16#$i)) -ge $((16#1E00)) ] && CARD=$i;; esac; done
-[ -n "$CARD" ] || die "this NVIDIA card (device $(echo $NV_IDS)) is older than the driver supports (Turing and newer: GTX 16, RTX 20 and later); GTX 900/10, TITAN X/Xp/V and Kepler cards are not supported, see docs/CARD-SUPPORT.md. macOS keeps running on it in basic display, with no changes made"
+[ -n "$CARD" ] || die "this NVIDIA card (device $(echo $NV_IDS)) is not supported by the NullMoth driver: it needs a Turing, RTX 20, or newer card (GTX 16, RTX 20 and later). Kepler, Maxwell and Pascal cards (GTX 600 to 10 series, TITAN X/Xp/V) are not supported, see docs/CARD-SUPPORT.md. macOS installs and runs on the firmware framebuffer: the desktop and apps work, with no graphics acceleration, and no changes were made"
 ok "macOS $v, x86_64, NVIDIA GPU present"
+fi
 
 step "2. package integrity"
 # The extracted package is usually writable by the logged-in user, so a process running as that user could swap a kext
@@ -194,13 +216,14 @@ VAR="$HERE/Library/NullMoth/kexts/$MAJ"
   || die "this package does not carry a verified sums_complete.sh: re-download the package"
 bash "$HERE/sums_complete.sh" "$HERE" || die "the package holds files SHA256SUMS does not list: re-download the package"
 for target in 15 26; do
+  [ "$AUDIO_ONLY" = 1 ] && continue   # the accelerators are the GPU driver's
   [ -f "$HERE/Library/NullMoth/kexts/$target/NVAccel.kext/Contents/MacOS/NVAccel" ] && \
     [ -f "$HERE/Library/NullMoth/kexts/$target/NVAccel.kext/Contents/Info.plist" ] || die "this package lacks the complete macOS $target accelerator"
 done
 ok "every file matches SHA256SUMS and both OS accelerators are present"
 RUNTIME_PREFLIGHT="$SELF/nullmoth-runtime-check.sh"
-[ -x "$RUNTIME_PREFLIGHT" ] || die "runtime compatibility checker is missing"
-/bin/bash "$RUNTIME_PREFLIGHT" "$HERE" "$v" || die "userland runtime cannot load on this macOS version"
+[ "$AUDIO_ONLY" = 1 ] || [ -x "$RUNTIME_PREFLIGHT" ] || die "runtime compatibility checker is missing"
+[ "$AUDIO_ONLY" = 1 ] || /bin/bash "$RUNTIME_PREFLIGHT" "$HERE" "$v" || die "userland runtime cannot load on this macOS version"   # the GPU userland's check
 
 require_install_directory() {
   local metadata permissions entry listing grants
@@ -242,6 +265,52 @@ if [ "${CHECK:-0}" != 1 ]; then
   LOCK_ID=$(stat -f '%d:%i' "$LOCKDIR" 2>/dev/null) || die "cannot record installer guard identity"
   printf '%s\n' "$LOCK_ID" | grep -Eq '^[0-9]+:[0-9]+$' || die "installer guard identity is unavailable"
 fi
+
+# --audio-only: the audio driver alone. It takes the same backup, test collection, collection build and check as a full
+# install, but only for NMXAudio and the collection, and it ends here: no card, GPU kexts, bundles, firmware, boot-args
+# or fallback job are touched, so an NVIDIA driver already installed is left exactly as it is.
+# >>> audio-only
+if [ "$AUDIO_ONLY" = 1 ]; then
+  step "3. audio driver only"
+  [ "$MAJ" -ge 26 ] || die "the audio driver is installed on macOS 26 and later; macOS $MAJ has Apple's own HD Audio driver. No changes made"
+  ioreg -r -c IOPCIDevice -l -w0 2>/dev/null | grep -q '"class-code" = <00030400>' \
+    || die "no HD Audio controller (PCI class 0403) on this PC, so there is nothing for the audio driver to attach to. No changes made"
+  [ -f "$HERE/Library/Extensions/NMXAudio.kext/Contents/MacOS/NMXAudio" ] || die "this package carries no audio driver. No changes made"
+  KEXTS="NMXAudio"
+  T=$(mktemp -d /var/tmp/nullmoth.XXXX) && [ -n "$T" ] && mkdir -p "$T/repo" || die "create private preflight directory"
+  for x in "$EXT"/*.kext; do [ -d "$x" ] || continue; n=$(basename "$x" .kext); [ "$n" = NMXAudio ] || cp -R "$x" "$T/repo/" || die "stage installed $n"; done
+  cp -R "$HERE/Library/Extensions/NMXAudio.kext" "$T/repo/" || die "copy NMXAudio"
+  chown -R root:wheel "$T/repo" && chmod -R go-w "$T/repo" || die "preflight kext permissions"
+  kmutil create -n aux --volume-root / ${KARG[@]+"${KARG[@]}"} -B $KB -S $KS --repository "$T/repo" -A "$T/aux.kc" -z >"$T/kmutil.log" 2>&1 \
+    || { tail -n 15 "$T/kmutil.log" >&2; die "the audio driver does not link into the kernel collection on this macOS. No changes made"; }
+  [ -s "$T/aux.kc" ] || die "test kernel collection build produced no output. No changes made"
+  kmutil inspect -a x86_64 -A "$T/aux.kc" 2>/dev/null | grep -oE 'com\.nullmoth\.NMXAudio' | grep -Fxq com.nullmoth.NMXAudio \
+    || die "the audio driver is not in the test kernel collection. No changes made"
+  ok "the audio driver links into a test collection"
+  if [ "${CHECK:-0}" = 1 ]; then echo "Audio: check only; nothing was installed."; rm -rf "$T"; exit 0; fi
+  BK=$(mktemp -d "/Library/NullMoth/backup-$(date +%Y%m%d-%H%M%S).XXXXXX") && [ -n "$BK" ] && [ -d "$BK" ] || die "create unique backup directory"
+  printf 'bk=%s\n' "$BK" >> "$LOCKDIR/owner" || die "cannot record the backup in the installer guard"
+  : > "$BK/audio-only" || die "mark the backup as audio-only"
+  printf '%s\n' "$BUILD" > "$BK/macos-build" || die "record backup macOS build"
+  [ ! -e "$EXT/NMXAudio.kext" ] || backup_copy NMXAudio ditto "$EXT/NMXAudio.kext" "$BK/NMXAudio.kext"
+  [ ! -f "$KC" ] || backup_copy "kernel collection" cp -p "$KC" "$BK/AuxiliaryKernelExtensions.kc"
+  INSTALLING=1; : > "$LOCKDIR/installing"
+  rm -rf "$EXT/NMXAudio.kext" && ditto "$HERE/Library/Extensions/NMXAudio.kext" "$EXT/NMXAudio.kext" || die "copy NMXAudio (restore from $BK)"
+  chown -R root:wheel "$EXT/NMXAudio.kext" && chmod -R 755 "$EXT/NMXAudio.kext" || die "permissions for NMXAudio"
+  NEWKC="$KC.nullmoth-install-new"; rm -f "$NEWKC"
+  kmutil create -n aux --volume-root / ${KARG[@]+"${KARG[@]}"} -B $KB -S $KS --repository "$EXT" -A "$NEWKC" -z >"$T/kmutil2.log" 2>&1 \
+    || die "live kernel collection build failed (restore from $BK)"
+  [ -s "$NEWKC" ] || die "live kernel collection build produced no output (restore from $BK)"
+  kmutil inspect -a x86_64 -A "$NEWKC" 2>/dev/null | grep -oE 'com\.nullmoth\.NMXAudio' | grep -Fxq com.nullmoth.NMXAudio \
+    || die "the audio driver is not in the new kernel collection (restore from $BK)"
+  mv -f "$NEWKC" "$KC" || die "cannot publish the new kernel collection (restore from $BK)"
+  INSTALLING=0
+  rm -rf "$T"
+  ok "installed"
+  echo "Audio: the audio driver is installed. Restart to load it. To undo, run uninstall.sh (it removes NMXAudio with the rest)."
+  exit 0
+fi
+# <<< audio-only
 
 primary_bundle_id() {
  if [ "$1" = NVPrimarySelector ]; then echo org.hackintosh.experimental.NVPrimarySelector
@@ -311,6 +380,10 @@ fi
 # silently leave Ada without a hardware encoder and Safari on the wrong decoder, so the install stops before it changes anything.
 [ -f "$HERE/Library/GPUBundles/NVMTLDriver.bundle/Contents/MacOS/libnvencvt.dylib" ] || \
   die "this package has no libnvencvt.dylib in NVMTLDriver.bundle (the video codecs); rebuild it with package/stage_nvencvt.sh"
+# A plugin built without NVMTL_RELEASE reads request files in /tmp and writes frame dumps there. Refuse it before anything changes.
+PLUGBIN="$HERE/Library/GPUBundles/NVMTLDriver.bundle/Contents/MacOS/NVMTLDriver"
+{ [ -f "$PLUGBIN" ] && LC_ALL=C grep -aq 'NVMTL_FLAVOR=release' "$PLUGBIN" && ! LC_ALL=C grep -aq 'NVMTL_FLAVOR=dev' "$PLUGBIN"; } || \
+  die "the graphics plugin in this package is not a release build (no NVMTL_FLAVOR=release marker); rebuild the package with build/build_plugin_release.sh"
 # kmutil builds the auxiliary collection from every kext in /Library/Extensions, so one that names a dependency this
 # macOS lacks stops the build for all of them. 2.5.3 report: a Realtek USB Wi-Fi kext (RtWlanU1827) needed
 # com.apple.iokit.IOUSBFamily, which macOS 15 no longer has, and the stop said only "test kernel collection build

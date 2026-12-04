@@ -851,7 +851,25 @@ static BOOL nvmtl_air_unroll_wanted(NSData *air) {
 // before it gets there: a library over the cap falls through to the out-of-process path below, where a
 // crash costs a failed translation instead of the app.
 #define NVMTL_AIR_MAX_BYTES (64u * 1024u * 1024u)
+static NSString *nvmtl_air_in_memory_unlocked(NSData *air);
+// MPSCore builds its neural-network libraries on several queues at once, and each library goes through the bundled libLLVM
+// (parse, the unroll pipeline, print). One library at a time: a translation is a one-off per library (the text is cached),
+// so serialising costs nothing a second launch pays, and it removes concurrent use of the pass pipeline as a cause of a
+// crash inside the analysis manager (a Photoshop 2027 launch crashed there on a CoreML model load).
+static pthread_mutex_t gAirLLVMLock = PTHREAD_MUTEX_INITIALIZER;
 static NSString *nvmtl_air_in_memory(NSData *air) {
+    // Field diagnostic for a crash inside the bundled libLLVM: the log names each library entering and leaving the reader
+    // (size, thread) and whether it had to wait for another one, so a report that ends mid-translation shows which
+    // library the crashing thread held and what else was queued behind it.
+    BOOL waited = pthread_mutex_trylock(&gAirLLVMLock) != 0;
+    if (waited) pthread_mutex_lock(&gAirLLVMLock);
+    nvlog("library: reader enter %lu bytes thread %p%s", (unsigned long)air.length, (void *)pthread_self(), waited ? " (waited)" : "");
+    NSString *result = nvmtl_air_in_memory_unlocked(air);
+    nvlog("library: reader leave %lu bytes thread %p %s", (unsigned long)air.length, (void *)pthread_self(), result ? "ok" : "no text");
+    pthread_mutex_unlock(&gAirLLVMLock);
+    return result;
+}
+static NSString *nvmtl_air_in_memory_unlocked(NSData *air) {
     if (!nvmtl_bitcode_reader_ready()) return nil;
     if (air.length < 4 || air.length > NVMTL_AIR_MAX_BYTES) {
         nvlog("library: bitcode blob is %lu bytes - outside [4, %u], not read in process",
@@ -1763,7 +1781,8 @@ NSData *nvmtl_translate_with_fc(NSString *ll, NSString *stage, const uint32_t *i
  * translator, so a warmed file is the file a live miss would have written. NVMTL_FCWARM_OFF=1 turns it off. */
 #define NVMTL_FCWARM_RECORD_MS 100      // chosen: a cached variant costs < 5 ms; the uber-shader variants cost 300-2000
 #define NVMTL_FCWARM_MAX_RECORDS 1024   // chosen: WindowServer held 67 such variants; bounds the file at ~1 MB
-#define NVMTL_FCWARM_JOIN_SEC 60        // chosen: longer than any measured translation (3.2 s), shorter than a hang
+#define NVMTL_FCWARM_JOIN_SEC 15        // chosen: ~5x the longest measured translation (3.2 s), well inside WindowServer's 40 s
+                                        // watchdog; only a set already being translated is waited for (see nvmtl_fcwarm_join)
 static int nvmtl_fcwarm_on(void) {
     static int on = -1;
     if (on < 0) { const char *e = getenv("NVMTL_FCWARM_OFF"); on = (e && *e && *e != '0') ? 0 : 1; }
@@ -1843,11 +1862,31 @@ static dispatch_queue_t nvmtl_fcwarm_queue(void) {
     dispatch_once(&once, ^{ q = dispatch_queue_create("nvmtl.fc-warm", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_CONCURRENT, QOS_CLASS_UTILITY, 0)); });
     return q;
 }
-static dispatch_semaphore_t nvmtl_fcwarm_slots(void) {
-    // two at a time: each translation of an uber-shader holds a few hundred MB, and WindowServer keeps the other cores
-    static dispatch_semaphore_t s; static dispatch_once_t once;
-    dispatch_once(&once, ^{ s = dispatch_semaphore_create(2); });
-    return s;
+// Two at a time: each translation of an uber-shader holds a few hundred MB, and WindowServer keeps the other cores. Sets
+// not started yet wait in a list, not in blocks: a block waiting on a semaphore parked one GCD worker thread per queued
+// set, and WindowServer records ~120 variants of fixed_frag (~60 parked threads were seen, near the worker pool's limit).
+#define NVMTL_FCWARM_WORKERS 2
+static NSMutableArray<NSString *> *gFcWarmPending;                     // cache paths not started yet, in order
+static NSMutableDictionary<NSString *, dispatch_block_t> *gFcWarmJob;  // path -> its translation, while it waits
+static unsigned gFcWarmWorkers;                                         // drain loops running (all three: gFcWarmLock)
+static void nvmtl_fcwarm_drain(void) {
+    for (;;) {
+        os_unfair_lock_lock(&gFcWarmLock);
+        NSString *path = gFcWarmPending.firstObject;
+        dispatch_block_t job = path ? gFcWarmJob[path] : nil;
+        if (path) { [gFcWarmPending removeObjectAtIndex:0]; [gFcWarmJob removeObjectForKey:path]; }
+        else gFcWarmWorkers--;
+        os_unfair_lock_unlock(&gFcWarmLock);
+        if (!path) return;
+        @autoreleasepool { if (job) job(); }
+    }
+}
+// Queues one set with gFcWarmLock held. The group is entered here and left when the job ends or the set is taken back.
+static void nvmtl_fcwarm_enqueue_locked(NSString *path, dispatch_group_t g, dispatch_block_t job) {
+    if (!gFcWarmPending) { gFcWarmPending = [NSMutableArray array]; gFcWarmJob = [NSMutableDictionary dictionary]; }
+    dispatch_group_enter(g);
+    [gFcWarmPending addObject:path]; gFcWarmJob[path] = [job copy];
+    if (gFcWarmWorkers < NVMTL_FCWARM_WORKERS) { gFcWarmWorkers++; dispatch_async(nvmtl_fcwarm_queue(), ^{ nvmtl_fcwarm_drain(); }); }
 }
 // First variant of this AIR text in this process: translate every recorded sibling whose cache file is missing. The
 // caller's own set (mine) is left to the caller, which translates it at once instead of queueing behind the others.
@@ -1876,14 +1915,7 @@ static void nvmtl_fcwarm_kick(NSString *ll, NVMTLAirDigest *ad, NSString *mine) 
         NSString *stage = nil; NSMutableData *packed = nil; size_t n = 0;
         if (!nvmtl_fcwarm_unpack(key, &stage, &packed, &n)) continue;
         dispatch_group_t g = dispatch_group_create();
-        os_unfair_lock_lock(&gFcWarmLock);
-        const BOOL taken = gFcWarmInFlight[path] != nil;
-        if (!taken) gFcWarmInFlight[path] = g;
-        os_unfair_lock_unlock(&gFcWarmLock);
-        if (taken) continue;
-        queued++;
-        dispatch_group_async(g, nvmtl_fcwarm_queue(), ^{
-            dispatch_semaphore_wait(nvmtl_fcwarm_slots(), DISPATCH_TIME_FOREVER);
+        dispatch_block_t job = ^{
             const uint32_t *idx = packed.bytes, *sz = idx + n;
             const uint8_t *const *pay = (const uint8_t *const *)(sz + n);
             NSString *e = nil;
@@ -1892,21 +1924,32 @@ static void nvmtl_fcwarm_kick(NSString *ll, NVMTLAirDigest *ad, NSString *mine) 
             // written here, not on the cache-io queue, so the file is there when the group finishes
             if (spv && nvmtl_is_spirv(spv) && nvmtl_cache_write(path, spv) == 0) gFcStored++;   // same framed format the reader proves
             else if (!spv && e) nvlog("fc warm-up: a recorded set no longer translates: %s", e.UTF8String);
-            dispatch_semaphore_signal(nvmtl_fcwarm_slots());
             os_unfair_lock_lock(&gFcWarmLock);
-            [gFcWarmInFlight removeObjectForKey:path];
+            if (gFcWarmInFlight[path] == g) [gFcWarmInFlight removeObjectForKey:path];
             os_unfair_lock_unlock(&gFcWarmLock);
-        });
+            dispatch_group_leave(g);
+        };
+        os_unfair_lock_lock(&gFcWarmLock);
+        const BOOL taken = gFcWarmInFlight[path] != nil;
+        if (!taken) { gFcWarmInFlight[path] = g; nvmtl_fcwarm_enqueue_locked(path, g, job); }
+        os_unfair_lock_unlock(&gFcWarmLock);
+        if (taken) continue;
+        queued++;
     }
     if (queued) nvlog("fc warm-up: %u recorded variant(s) of this function translating in the background", queued);
 }
-// A miss whose file a background translation is writing waits for it rather than translating again.
+// A miss whose file a background translation is writing waits for it rather than translating again. A set still waiting
+// in the list is taken back instead and translated by the caller at once: after a translator update WindowServer's main
+// thread waited on a set ~50 deep in the queue, past its 40 s watchdog, and was killed.
 static BOOL nvmtl_fcwarm_join(NSString *path) {
     if (!path || !nvmtl_fcwarm_on()) return NO;
     os_unfair_lock_lock(&gFcWarmLock);
     dispatch_group_t g = gFcWarmInFlight[path];
+    const BOOL waiting = g && gFcWarmJob[path] != nil;
+    if (waiting) { [gFcWarmPending removeObject:path]; [gFcWarmJob removeObjectForKey:path]; [gFcWarmInFlight removeObjectForKey:path]; }
     os_unfair_lock_unlock(&gFcWarmLock);
     if (!g) return NO;
+    if (waiting) { dispatch_group_leave(g); nvlog("fc warm-up: TOOK BACK a set nobody had started; translating it here"); return NO; }
     const long timedOut = dispatch_group_wait(g, dispatch_time(DISPATCH_TIME_NOW, (int64_t)NVMTL_FCWARM_JOIN_SEC * NSEC_PER_SEC));
     nvlog("fc warm-up: JOINED the background translation%s", timedOut ? " - it did not finish in time, translating here" : "");
     return !timedOut;
@@ -3047,11 +3090,11 @@ id<MTLFunction> nvmtl_link_stage(id<MTLFunction> kIn, MTLLinkedFunctions *lfIn, 
                 [handleFns addObject:c];
         if (handleFns.count && !objc_getAssociatedObject(k, &kNVMTLTableFns)) {
             objc_setAssociatedObject(k, &kNVMTLTableFns, [handleFns copy], OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-            FILE *lg = fopen(nvmtl_log_path(), "a");
+            FILE *lg = nvmtl_log_begin();
             if (lg) {
                 fprintf(lg, "pid %d NVMTL: link: \"%s\" needs no link but carries %lu linked function(s) for its handles\n",
                         getpid(), fn->_fname.UTF8String, (unsigned long)handleFns.count);
-                fclose(lg);
+                nvmtl_log_end(lg);
             }
         }
         return k;
@@ -3082,7 +3125,7 @@ id<MTLFunction> nvmtl_link_stage(id<MTLFunction> kIn, MTLLinkedFunctions *lfIn, 
     //    the descriptor line only ever showed cs_main_ - the RT pipelines came later and were dropped -
     //    and it would silently do the same here, which already made one run read as "never linked".
     {
-        FILE *lg = fopen(nvmtl_log_path(), "a");
+        FILE *lg = nvmtl_log_begin();
         if (lg) {
             fprintf(lg, "pid %d NVMTL: link: \"%s\" given linkedFunctions=%s functions=%lu private=%lu binary=%lu groups=%lu, %lu dylib(s)\n",
                     getpid(), ((NVMTLFunction *)kIn)->_fname.UTF8String, lf ? "YES" : "nil",
@@ -3091,7 +3134,7 @@ id<MTLFunction> nvmtl_link_stage(id<MTLFunction> kIn, MTLLinkedFunctions *lfIn, 
                                     ? [(NSArray *)[(id)lf valueForKey:@"privateFunctions"] count] : 0),
                     (unsigned long)NVMTL_SINCE(11.0, NSUInteger, lf.binaryFunctions.count, 0), (unsigned long)lf.groups.count,
                     (unsigned long)[dylibs count]);
-            fclose(lg);
+            nvmtl_log_end(lg);
         }
     }
     if (lf.functions) [cands addObjectsFromArray:lf.functions];
@@ -3295,7 +3338,7 @@ id<MTLFunction> nvmtl_link_stage(id<MTLFunction> kIn, MTLLinkedFunctions *lfIn, 
 @end
 @implementation NVMTLVisibleFunctionTable
 - (void)setFunction:(id<MTLFunctionHandle>)f atIndex:(NSUInteger)i {
-    { static _Atomic unsigned n; if (atomic_fetch_add(&n, 1) < 8) { FILE *lg = fopen(nvmtl_log_path(), "a"); if (lg) { fprintf(lg, "pid %d NVMTL: RTBIND visible table setFunction slot %lu <- %s id %llu\n", getpid(), (unsigned long)i, f ? [[f name] UTF8String] : "nil", f && [(id)f isKindOfClass:[NVMTLFunctionHandle class]] ? (unsigned long long)((NVMTLFunctionHandle *)f)->_id : 0ull); fclose(lg); } } }
+    { static _Atomic unsigned n; if (atomic_fetch_add(&n, 1) < 8) { FILE *lg = nvmtl_log_begin(); if (lg) { fprintf(lg, "pid %d NVMTL: RTBIND visible table setFunction slot %lu <- %s id %llu\n", getpid(), (unsigned long)i, f ? [[f name] UTF8String] : "nil", f && [(id)f isKindOfClass:[NVMTLFunctionHandle class]] ? (unsigned long long)((NVMTLFunctionHandle *)f)->_id : 0ull); nvmtl_log_end(lg); } } }
     if (i >= _n) { nvlog("visible function table: setFunction atIndex:%lu beyond %lu slots - IGNORED", (unsigned long)i, (unsigned long)_n); return; }
     if (f && ![(id)f isKindOfClass:[NVMTLFunctionHandle class]]) { nvlog("visible function table: foreign handle %s - slot %lu set NULL", NSStringFromClass([(id)f class]).UTF8String, (unsigned long)i); f = nil; }
     ((uint64_t *)_buf.contents)[i] = f ? ((NVMTLFunctionHandle *)f)->_id : 0;

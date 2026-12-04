@@ -14,7 +14,7 @@ INC=( -I"$KHDR" -I"$SRC/NVRMFB" -I"$SRC/NVRMFB/fb"
 # NVCPU_X86_64 comes from NVIDIA's cpuopsys.h for an x86_64 target; defining it here too only redefined it
 CFLAGS=( -arch x86_64 -mmacosx-version-min=${MINVER:-15.0} -fapple-kext -mkernel -nostdinc "${INC[@]}" -DKERNEL -DKERNEL_PRIVATE -DDRIVER_PRIVATE -DAPPLE -DNeXT
   -std=c++17 -fno-rtti -fno-exceptions -fno-builtin -fno-common
-  -Wall -Wno-unused-parameter -Wno-inconsistent-missing-override -Wno-unused-function -O2 ${FB_DEFS:-} )
+  -Wall -Wno-unused-parameter -Wno-inconsistent-missing-override -Wno-unused-function -Wframe-larger-than=8192 -O2 ${FB_DEFS:-} )
 xcrun clang++ "${CFLAGS[@]}" -c "$SRC/NVRMFB/fb/nvrm-fb.cpp" -o "$OUT/nvrm-fb.o" 2>"$OUT/fb.err" || { grep error "$OUT/fb.err" | head -20; exit 1; }
 bash "$(dirname "$0")/warn_ceiling.sh" nvrmfb "$(grep -c ': warning:' "$OUT/fb.err")" "$OUT/fb.err" || exit 4
 xcrun clang++ -arch x86_64 -mmacosx-version-min=${MINVER:-15.0} -fapple-kext -nostdlib -Xlinker -kext -lkmodc++ -lkmod -lcc_kext "$OUT/nvrm-fb.o" \

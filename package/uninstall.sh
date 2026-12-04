@@ -126,5 +126,11 @@ if [ -f "$KC" ]; then
   printf '%s\n' "$FINAL_INS" | grep -Eq 'com\.nullmoth|org\.hackintosh\.experimental\.NVPrimarySelector' && die "the kernel collection still lists the NVIDIA driver or selector"
 fi
 REMOVING=0
+# State the installer and its start-up jobs write that no rollback needs: the recorded macOS major, the "previous driver
+# restored" marker, the two job logs, and the boot guard's WindowServer loop counter in NVRAM. Left behind they made a
+# removed driver look half installed. Never touched: /Library/NullMoth/backup-* (the pre-install copies the user may still
+# want) and gpu-userland (another product's drivers).
+rm -f /Library/NullMoth/os-major /Library/NullMoth/driver-restored /Library/NullMoth/bootguard.log /Library/NullMoth/lastgood.log
+nvram -d 7C436110-AB2A-4BBB-A880-FE41995C9F82:nullmoth-ws-loop 2>/dev/null || true
 rm -rf "$RB"
 echo "Driver removed. Reboot now: sudo shutdown -r now"

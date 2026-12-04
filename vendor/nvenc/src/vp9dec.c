@@ -3,6 +3,7 @@
 #include "nv_floor.h"
 #include "vp9tables.h"
 #include "blocklinear.h"
+#include "nvdec_class.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -20,7 +21,10 @@ int vp9dec_open(Vp9Dec *d, Rm *rm, unsigned maxW, unsigned maxH, int bit_depth)
     memset(d, 0, sizeof *d);
     d->rm = rm; d->maxW = (maxW + 63) & ~63u; d->maxH = (maxH + 63) & ~63u;
     d->bit_depth = bit_depth; d->bps = bit_depth > 8 ? 2 : 1;
-    d->turing = rm_class(rm, RM_CLS_NVDEC) == 0xc4b0;
+    const NvU32 cls = rm_class(rm, RM_CLS_NVDEC);
+    d->turing = cls == 0xc4b0;
+    d->blackwell = nvdec_class_blackwell(cls);
+    d->gobY = gob_layout_for(cls, (unsigned)d->bps); d->gobC = gob_layout_for(cls, 2u * (unsigned)d->bps);
     d->pitch = (size_t)d->maxW * (size_t)d->bps;
     for (int i = 0; i < 8; i++) d->ref[i] = -1;
     vp9_init(&d->st);
@@ -64,14 +68,20 @@ void vp9dec_close(Vp9Dec *d)
 
 void vp9dec_release(Vp9Dec *d, int surf) { if (surf >= 0 && surf < VP9_SURFACES) d->busy[surf] = false; }
 
-static void copy_plane(uint8_t *dst, size_t dpitch, const uint8_t *src, size_t spitch, size_t bytes, size_t rows)
+// bytes that lie together in a plane of this layout and in the picture (blocklinear.h: Blackwell's 8-bit plane keeps 8, the
+// others 16). A copy or fill that goes in 16s over a Blackwell8 plane would run across two runs, which are not adjacent.
+static size_t run_of(int layout) { return layout == GOB_BLACKWELL8 ? 8 : 16; }
+
+static void copy_plane(uint8_t *dst, size_t dpitch, const uint8_t *src, size_t spitch, size_t bytes, size_t rows, int layout)
 {
-    for (size_t y = 0; y < rows; y++) for (size_t x = 0; x < bytes; x += 16) memcpy(dst + nvenc_in_offset(x, y, dpitch), src + nvenc_in_offset(x, y, spitch), 16);
+    const size_t run = run_of(layout);
+    for (size_t y = 0; y < rows; y++) for (size_t x = 0; x < bytes; x += run) memcpy(dst + gob_offset(layout, x, y, dpitch), src + gob_offset(layout, x, y, spitch), run);
 }
 
 int vp9dec_migrate(Vp9Dec *to, const Vp9Dec *from)
 {
     if (to->bit_depth != from->bit_depth || to->maxW < from->maxW || to->maxH < from->maxH) return -1;
+    if (to->gobY != from->gobY || to->gobC != from->gobC) return -1;   // two sessions on one GPU share a layout; never mix
     to->st = from->st;
     to->have_last = from->have_last; to->last_w = from->last_w; to->last_h = from->last_h; to->last_show = from->last_show;
     // every surface a slot refers to, with its padding (the decoded size rounded up to superblocks)
@@ -81,8 +91,8 @@ int vp9dec_migrate(Vp9Dec *to, const Vp9Dec *from)
         for (int k = 0; k < 8; k++) used |= from->ref[k] == sfc;
         if (!used) continue;
         const size_t bytes = (size_t)((from->w[sfc] + 63) & ~63u) * (size_t)from->bps, rows = (from->h[sfc] + 63) & ~63u;
-        copy_plane(to->luma[sfc].cpu, to->pitch, from->luma[sfc].cpu, from->pitch, bytes, rows);
-        copy_plane(to->chroma[sfc].cpu, to->pitch, from->chroma[sfc].cpu, from->pitch, bytes, rows / 2);
+        copy_plane(to->luma[sfc].cpu, to->pitch, from->luma[sfc].cpu, from->pitch, bytes, rows, to->gobY);
+        copy_plane(to->chroma[sfc].cpu, to->pitch, from->chroma[sfc].cpu, from->pitch, bytes, rows / 2, to->gobC);
         to->w[sfc] = from->w[sfc]; to->h[sfc] = from->h[sfc];
     }
     // the segmentation map and column MVs only matter for a frame of the same size, which this one will not be
@@ -93,14 +103,19 @@ int vp9dec_migrate(Vp9Dec *to, const Vp9Dec *from)
 void vp9dec_read_nv12(Vp9Dec *d, int surf, uint8_t *y, size_t ystride, uint8_t *uv, size_t uvstride, unsigned w, unsigned h)
 {
     const size_t b = (size_t)d->bps;
+    if (d->blackwell) {
+        gob_untile_plane(d->gobY, y, ystride, d->luma[surf].cpu, w * b, h, d->pitch);
+        gob_untile_plane(d->gobC, uv, uvstride, d->chroma[surf].cpu, ((w + 1) & ~1u) * b, (h + 1) / 2, d->pitch);
+        return;
+    }
     nvenc_in_untile_plane(y, ystride, d->luma[surf].cpu, w * b, h, d->pitch);
     nvenc_in_untile_plane(uv, uvstride, d->chroma[surf].cpu, ((w + 1) & ~1u) * b, (h + 1) / 2, d->pitch);
 }
 
-static unsigned sample(const uint8_t *p, size_t x, size_t y, size_t pitch, int bps, int shift)
+static unsigned sample(const uint8_t *p, int layout, size_t x, size_t y, size_t pitch, int bps, int shift)
 {
-    if (bps == 1) return p[nvenc_in_offset(x, y, pitch)];
-    const size_t o = nvenc_in_offset(2 * x, y, pitch);      // a 16-bit sample never straddles a 16-byte run
+    if (bps == 1) return p[gob_offset(layout, x, y, pitch)];
+    const size_t o = gob_offset(layout, 2 * x, y, pitch);      // a 16-bit sample never straddles a 16-byte run
     return (unsigned)(p[o] | p[o + 1] << 8) >> shift;
 }
 
@@ -111,10 +126,10 @@ void vp9dec_read_i420(Vp9Dec *d, int surf, uint8_t *dst, unsigned w, unsigned h)
     const int b = d->bps, sh = b == 2 ? 16 - d->bit_depth : 0;   // the engine writes 10/12-bit samples MSB-aligned (like P010)
     #define PUT(i, v) do { if (b == 1) dst[i] = (uint8_t)(v); else { dst[2 * (i)] = (uint8_t)(v); dst[2 * (i) + 1] = (uint8_t)((v) >> 8); } } while (0)
     const size_t U = (size_t)w * h, V = U + (size_t)cw * ch;
-    for (unsigned y = 0; y < h; y++) for (unsigned x = 0; x < w; x++) PUT((size_t)y * w + x, sample(L, x, y, d->pitch, b, sh));
+    for (unsigned y = 0; y < h; y++) for (unsigned x = 0; x < w; x++) PUT((size_t)y * w + x, sample(L, d->gobY, x, y, d->pitch, b, sh));
     for (unsigned y = 0; y < ch; y++) for (unsigned x = 0; x < cw; x++) {
-        PUT(U + (size_t)y * cw + x, sample(C, 2 * x, y, d->pitch, b, sh));
-        PUT(V + (size_t)y * cw + x, sample(C, 2 * x + 1, y, d->pitch, b, sh));
+        PUT(U + (size_t)y * cw + x, sample(C, d->gobC, 2 * x, y, d->pitch, b, sh));
+        PUT(V + (size_t)y * cw + x, sample(C, d->gobC, 2 * x + 1, y, d->pitch, b, sh));
     }
     #undef PUT
 }
@@ -161,15 +176,19 @@ static void pack_probs(nvdec_vp9EntropyProbs_t *e, const Vp9Probs *p, const Vp9F
 // The engine reads reference samples up to the superblock-aligned size and does not clamp them at the frame edge, which
 // the spec does (8.5.2.4: every read is clipped to the last row / column), so the right and bottom padding of each
 // reference must repeat the edge (T10.03: the 8x8 and 66x66 test vectors). g = bytes per sample (pair, for chroma).
-static void extend_plane(uint8_t *p, size_t pitch, unsigned w, unsigned h, unsigned aw, unsigned ah, unsigned g)
+// `layout` is how the plane's bytes lie (blocklinear.h); the offsets of every byte go through gob_offset, so the padding lands
+// on padding and the edge is read from the edge in Blackwell's layouts as in Turing's.
+static void extend_plane(uint8_t *p, int layout, size_t pitch, unsigned w, unsigned h, unsigned aw, unsigned ah, unsigned g)
 {
     if (aw > w)
         for (unsigned y = 0; y < h; y++) {
-            const uint8_t *src = p + nvenc_in_offset((size_t)(w - 1) * g, y, pitch);   // a whole group: g divides 16
-            for (size_t x = (size_t)w * g; x < (size_t)aw * g; x++) p[nvenc_in_offset(x, y, pitch)] = src[x % g];
+            uint8_t grp[4];                                                            // the last whole group (g <= 4), byte by byte
+            for (unsigned k = 0; k < g; k++) grp[k] = p[gob_offset(layout, (size_t)(w - 1) * g + k, y, pitch)];
+            for (size_t x = (size_t)w * g; x < (size_t)aw * g; x++) p[gob_offset(layout, x, y, pitch)] = grp[x % g];
         }
+    const size_t run = run_of(layout);
     for (unsigned y = h; y < ah; y++)
-        for (size_t x = 0; x < (size_t)aw * g; x += 16) memcpy(p + nvenc_in_offset(x, y, pitch), p + nvenc_in_offset(x, h - 1, pitch), 16);
+        for (size_t x = 0; x < (size_t)aw * g; x += run) memcpy(p + gob_offset(layout, x, y, pitch), p + gob_offset(layout, x, h - 1, pitch), run);
 }
 
 static void extend_edges(Vp9Dec *d, int surf, unsigned w, unsigned h)
@@ -177,8 +196,8 @@ static void extend_edges(Vp9Dec *d, int surf, unsigned w, unsigned h)
     const unsigned aw = (w + 63) & ~63u, ah = (h + 63) & ~63u;
     if (aw == w && ah == h) return;
     const unsigned b = (unsigned)d->bps;
-    extend_plane(d->luma[surf].cpu, d->pitch, w, h, aw, ah, b);
-    extend_plane(d->chroma[surf].cpu, d->pitch, (w + 1) / 2, (h + 1) / 2, aw / 2, ah / 2, 2 * b);
+    extend_plane(d->luma[surf].cpu, d->gobY, d->pitch, w, h, aw, ah, b);
+    extend_plane(d->chroma[surf].cpu, d->gobC, d->pitch, (w + 1) / 2, (h + 1) / 2, aw / 2, ah / 2, 2 * b);
 }
 
 static int tile_offset(int n, int mis, int log2) { int sbs = (mis + 7) >> 3, o = ((n * sbs) >> log2) << 3; return o < mis ? o : mis; }

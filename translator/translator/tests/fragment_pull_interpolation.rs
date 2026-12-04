@@ -22,6 +22,7 @@ define <4 x float> @frag(<4 x float> %0, ptr addrspace(1) %1) {{
 declare <2 x float> @air.interpolate_offset_{perspective}.v2f32(ptr addrspace(1), <2 x float>)
 declare <2 x float> @air.interpolate_sample_{perspective}.v2f32(ptr addrspace(1), i32)
 declare <2 x float> @air.interpolate_centroid_{perspective}.v2f32(ptr addrspace(1))
+declare <2 x float> @air.interpolate_center_{perspective}.v2f32(ptr addrspace(1))
 
 !air.fragment = !{{!9}}
 !air.version = !{{!19}}
@@ -82,5 +83,18 @@ fn a_value_asked_for_at_a_sample_of_a_no_perspective_input_keeps_that_interpolat
     );
     assert_eq!(asm.matches("InterpolateAtSample").count(), 1, "{asm}");
     assert!(asm.contains("NoPerspective"), "{asm}");
+    spirv_val(&spv);
+}
+
+#[test]
+fn a_value_asked_for_at_the_pixel_centre_is_a_load_of_the_input_variable() {
+    // World of Warcraft's fragment shaders call air.interpolate_center_perspective; the translator refused the whole library.
+    let (asm, spv) = translate(
+        "  %a = call <2 x float> @air.interpolate_center_perspective.v2f32(ptr addrspace(1) %1)\n  %c = shufflevector <2 x float> %a, <2 x float> %a, <4 x i32> <i32 0, i32 1, i32 0, i32 1>\n  ret <4 x float> %c",
+        "perspective",
+    );
+    assert!(!asm.contains("InterpolateAt"), "the centre needs no interpolation instruction:\n{asm}");
+    assert!(asm.contains("OpLoad"), "{asm}");
+    assert!(!asm.contains("NoPerspective"), "{asm}");
     spirv_val(&spv);
 }

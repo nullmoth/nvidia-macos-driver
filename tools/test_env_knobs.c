@@ -3,6 +3,8 @@
    Exit status 0 when every arm holds. Each arm is a sentence about a failure the rule must produce or refuse. */
 #define NVMTL_RELEASE 1   /* the release rule for library paths */
 #include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
 #include <unistd.h>
 /* privilege is faked so the test runs as anyone: the header asks issetugid() and geteuid() */
 static int fake_ugid, fake_root;
@@ -13,8 +15,23 @@ static int fake_ugid, fake_root;
 extern char **environ;
 static int fails;
 static void arm(const char *what, int ok) { printf("%s  %s\n", ok ? "ok  " : "FAIL", what); if (!ok) fails++; }
+/* The arms count what the rule forgot, so the process environment must hold none of the names it forgets except the ones an arm
+   plants: a build host exports NVMTL_VULKAN_INCLUDE and the like. Every variable with one of the rule's prefixes is removed first. */
+static const char *const PFX[] = { "NVMTL_", "NVK_", "NAK_", "NVRM_", "METAL2VULKAN_", "MESA_", "NIR_", "RADV_", "ACO_", "ELFHOST_" };
+static void scrub(void)
+{
+    char **snap = NULL; size_t n = 0;
+    for (char **e = environ; e && *e; e++) { snap = realloc(snap, (n + 1) * sizeof *snap); snap[n++] = strdup(*e); }
+    for (size_t i = 0; i < n; i++) {
+        for (size_t k = 0; k < sizeof PFX / sizeof *PFX; k++)
+            if (!strncmp(snap[i], PFX[k], strlen(PFX[k]))) { char *eq = strchr(snap[i], '='); if (eq) { *eq = 0; unsetenv(snap[i]); } break; }
+        free(snap[i]);
+    }
+    free(snap);
+}
 static void fresh(void)
 {
+    scrub();
     unsetenv("NVMTL_PROCESS_ENV");
     setenv("NVMTL_SHARED_VRAM", "1", 1); setenv("NVMTL_GSUB_INFLIGHT", "2", 1); setenv("NVK_LOCAL_MAP_SYSMEM", "0", 1);
     setenv("NAK_DEBUG", "print", 1); setenv("NVRM_EVENT_WAIT", "1", 1);
@@ -24,7 +41,10 @@ static void fresh(void)
 
 int main(void)
 {
+    setenv("NVMTL_STRAY_HOST_VAR", "1", 1); setenv("NVK_STRAY_HOST_VAR", "1", 1); setenv("MESA_STRAY_HOST_VAR", "1", 1);   /* what a build host exports */
     fresh();
+    arm("a stray host variable with a forgotten prefix is scrubbed before the arms, so they count only what they plant",
+        !getenv("NVMTL_STRAY_HOST_VAR") && !getenv("NVK_STRAY_HOST_VAR") && !getenv("MESA_STRAY_HOST_VAR"));
     unsigned n = nvmtl_release_forget_env(environ);
     arm("without the opt-in, a release plugin forgets every inherited NVMTL_/NVK_/NAK_/NVRM_ knob",
         !getenv("NVMTL_SHARED_VRAM") && !getenv("NVMTL_GSUB_INFLIGHT") && !getenv("NVK_LOCAL_MAP_SYSMEM") && !getenv("NAK_DEBUG") && !getenv("NVRM_EVENT_WAIT"));

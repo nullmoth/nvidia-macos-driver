@@ -181,7 +181,8 @@ class Finish(unittest.TestCase):
         m = self.root / "Library/GPUBundles/NVMTLDriver.bundle/Contents"
         m.joinpath("Info.plist").write_bytes(plistlib.dumps({"CFBundleIdentifier": "com.nullmoth.test", "CFBundleExecutable": "NVMTLDriver",
                                                              "CFBundlePackageType": "BNDL"}))
-        shutil.copy(self.t / "nvmtl-boost", m / "MacOS/NVMTLDriver")
+        (self.t / "plug.c").write_text('const char nvmtl_build_flavor[] = "NVMTL_FLAVOR=release"; int main(void){return nvmtl_build_flavor[0];}\n')   # the marker the package gate reads
+        subprocess.run(["clang", "-arch", "x86_64", "-o", str(m / "MacOS/NVMTLDriver"), str(self.t / "plug.c")], check=True, capture_output=True)
         listing(self.root, ["install.sh", "Library/GPUBundles/NVMTLDriver.bundle/Contents/Info.plist",
                             "Library/GPUBundles/NVMTLDriver.bundle/Contents/MacOS/NVMTLDriver"])
         r = self.finish()
@@ -194,6 +195,31 @@ class Finish(unittest.TestCase):
         bad = run(PKG / "check_package.sh", self.root)
         self.assertNotEqual(bad.returncode, 0)
         self.assertIn("seal does not verify", bad.stdout)
+
+    def _plugin_with(self, source):
+        m = self.root / "Library/GPUBundles/NVMTLDriver.bundle/Contents"
+        m.joinpath("Info.plist").write_bytes(plistlib.dumps({"CFBundleIdentifier": "com.nullmoth.test", "CFBundleExecutable": "NVMTLDriver",
+                                                             "CFBundlePackageType": "BNDL"}))
+        (self.t / "plug.c").write_text(source)
+        subprocess.run(["clang", "-arch", "x86_64", "-o", str(m / "MacOS/NVMTLDriver"), str(self.t / "plug.c")], check=True, capture_output=True)
+        listing(self.root, ["install.sh", "Library/GPUBundles/NVMTLDriver.bundle/Contents/Info.plist",
+                            "Library/GPUBundles/NVMTLDriver.bundle/Contents/MacOS/NVMTLDriver"])
+        return self.finish()
+
+    def test_a_dev_flavour_plugin_is_refused(self):
+        r = self._plugin_with('const char f[] = "NVMTL_FLAVOR=dev"; int main(void){return f[0];}\n')
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("not a release build", r.stdout)
+
+    def test_a_plugin_with_no_flavour_marker_is_refused(self):
+        r = self._plugin_with('int main(void){return 0;}\n')
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("not a release build", r.stdout)
+
+    def test_a_plugin_carrying_both_markers_is_refused(self):
+        r = self._plugin_with('const char a[] = "NVMTL_FLAVOR=release"; const char b[] = "NVMTL_FLAVOR=dev"; int main(void){return a[0]+b[0];}\n')
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("not a release build", r.stdout)
 
     def test_an_unsigned_program_is_refused(self):
         rel = "dlss/nm_unzstd"

@@ -272,7 +272,9 @@ pub(crate) fn inline_and_forward_object_fields(san_ll: &str) -> Option<String> {
 
 /// See stencil_export: a fragment stencil export lowered to a per-bit discard the driver replays.
 pub(crate) fn lower_stencil_export_module(module: &mut crate::spirv_module::Module) -> bool {
-    stencil_export::lower_stencil_export(module)
+    // A module the per-bit lowering cannot take (it already has push constants, for one) still must not reach NAK with the
+    // stencil-export capability: NAK hard-asserts on it and the app hangs on its first frame (#193). Its stencil write is dropped.
+    stencil_export::lower_stencil_export(module) || stencil_export::drop_stencil_export(module)
 }
 
 /// See short_access_chain: an access chain that stops short of its result pointee by first-member descent only.

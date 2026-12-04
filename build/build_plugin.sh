@@ -5,6 +5,8 @@ N=$HOME/nvmtl-build; S=$N/LIVE/plugin; L=$N/build.lock
 cd $S || exit 2
 [ -z "$(git status --porcelain)" ] || { echo "STOP: LIVE/plugin has uncommitted edits — commit them first:"; git status --short | head; exit 3; }
 C=$(git rev-parse --short HEAD); O=$N/LIVE/out/plugin-$C${RELEASE:+-release}; mkdir -p $O
+# Release is the default; DEV=1 builds the diagnostic flavour (request files and frame dumps in /tmp).
+[ -n "${DEV:-}" ] || RELEASE=1
 RDEF=""; [ -n "${RELEASE:-}" ] && RDEF="-DNVMTL_RELEASE=1"
 until mkdir $L 2>/dev/null; do sleep 5; done; echo "build_plugin $C $$" > $L/owner; trap 'rm -rf "$L"' EXIT
 xcrun clang -arch x86_64 -bundle -fobjc-arc -O1 $RDEF -Wno-protocol -Wno-incomplete-implementation \
@@ -16,7 +18,7 @@ miss=0
 while IFS='|' read -r feat pat; do
   [ -z "$feat" ] && continue
   n=$(strings -a $O/NVMTLDriver | grep -c -- "$pat")
-  case "$feat" in "fps file"|"passtime instrument") if [ -n "${RELEASE:-}" ]; then [ "$n" -eq 0 ] || { echo "  LEAKED diagnostic $feat  ($pat)"; miss=$((miss+1)); }; continue; fi;; esac
+  case "$feat" in "fps file"|"passtime instrument"|"dump request"|"trace request"|"noseed request") if [ -n "${RELEASE:-}" ]; then [ "$n" -eq 0 ] || { echo "  LEAKED diagnostic $feat  ($pat)"; miss=$((miss+1)); }; continue; fi;; esac
   [ "$n" -ge 1 ] || { echo "  MISSING $feat  ($pat)"; miss=$((miss+1)); }
 done <<'M'
 vendor compiler lane (NVIDIAShared)|NVIDIAShared
@@ -28,6 +30,9 @@ fullclear (Apple whole-attachment clear)|begin_render: fullclear
 per-stage binding mask (gfx-bmask)|gmask
 fps file|nvmtl-fps-
 passtime instrument|nvmtl-passtime-request
+dump request|nvmtl-dump-request
+trace request|nvmtl-trace-request
+noseed request|nvmtl-noseed
 library key memo (xlate)|library key memo: hit
 res2-evict (Apple order: newest wins the card)|on the allocating thread
 DLSS behind the MetalFX temporal scaler|served by DLSS

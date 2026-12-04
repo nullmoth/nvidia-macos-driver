@@ -39,6 +39,9 @@ HARNESS = r'''
 static _Atomic unsigned long gRes2Tick;
 static _Atomic long gRefs, gMade, gGone;
 static inline void nvmtl_resref(id o, int d) { atomic_fetch_add(&gRefs, d); }
+// the argument guard (BUG-07) has its own oracle (b8 patches bug07_resset_guard_oracle); these tests are about the set, so it accepts everything
+static BOOL nvmtl_resset_arg_ok(const void *op, void *ret) __attribute__((unused));
+static BOOL nvmtl_resset_arg_ok(const void *op, void *ret) { (void)op; (void)ret; return YES; }
 @@RESSET@@
 @interface Tok : NSObject @end
 @implementation Tok

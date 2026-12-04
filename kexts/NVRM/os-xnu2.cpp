@@ -39,6 +39,7 @@
 #define NV_FIRMWARE_FOR_NAME(name) NV_XNU_FW_DIR name ".bin"
 extern "C" {
 #include "nv-firmware.h"
+#include "nvrm_caller_policy.h"
 }
 static const char *nv_xnu_fw_path(nv_firmware_type_t t, nv_firmware_chip_family_t f)
 {
@@ -417,7 +418,7 @@ struct nv_pm_ev { NvU64 t_s, phys, size, extra; NvU32 kind; };
 static nv_pm_ev nv_pm_ring[48]; static unsigned nv_pm_ring_n = 0;
 static const char *const nv_pm_kind[] = { "?", "ALIAS(first 8)", "FOREIGN-KMAP", "FREE-DEFERRED", "FREE-PINNED(leaked)",
                                           "DEVMAP-RAM-ALIASED", "DEVMAP-REFUSED", "STALE-CTX-REFUSED", "DEFERRED-RELEASED",
-                                          "MAP-OWNER-MISMATCH" };
+                                          "MAP-OWNER-MISMATCH", "BAR-MAP-UNPRIV", "PIN-CAP-REFUSED", "PIN-HALF-CAP" };
 static void nv_pm_note(NvU32 kind, NvU64 phys, NvU64 size, NvU64 extra)
 {
     NvU64 ns = 0; absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
@@ -425,7 +426,7 @@ static void nv_pm_note(NvU32 kind, NvU64 phys, NvU64 size, NvU64 extra)
     nv_pm_ev &e = nv_pm_ring[nv_pm_ring_n % 48]; nv_pm_ring_n++;
     e.t_s = ns / 1000000000ULL; e.phys = phys; e.size = size; e.extra = extra; e.kind = kind;
     if (nv_pm_lock) IOSimpleLockUnlock(nv_pm_lock);
-    kprintf("NVRM-xnu: PHYSMAP %s phys 0x%llx +0x%llx extra 0x%llx\n", kind < 10 ? nv_pm_kind[kind] : "?", phys, size, extra);
+    kprintf("NVRM-xnu: PHYSMAP %s phys 0x%llx +0x%llx extra 0x%llx\n", kind < 13 ? nv_pm_kind[kind] : "?", phys, size, extra);
 }
 static bool nv_pm_match(const nv_xnu_alloc *a, NvU64 start, NvU64 size, NvU64 *off)
 {
@@ -563,6 +564,28 @@ extern "C" IOMemoryDescriptor *nv_pm_ram_submd(NvU64 start, NvU64 size, int call
     return s;
 }
 extern "C" void nv_pm_dev_refused(NvU64 start, NvU64 size) { OSIncrementAtomic64((volatile SInt64 *)&nv_pm_dev_refused_n); nv_pm_note(6, start, size, 1); }
+// A device mapping beyond the framebuffer aperture (the register file) is for root and the window server only. Any other
+// caller is refused, logged and counted. Boot-arg nvrmbarmap=0 turns refusal off: the same caller is then logged and
+// allowed, which is the way back if a desktop component turns out to ask.
+static SInt64 nv_pm_bar_unpriv_n = 0;
+static SInt64 nv_upin_refused_n = 0;   // pins over the total cap (refused only with nvrmpincap=1)
+static bool nv_pm_bar_enforce_on(void)
+{
+    static int on = -1;
+    if (on < 0) { uint32_t v = 1; if (!PE_parse_boot_argn("nvrmbarmap", &v, sizeof v)) v = 1; on = (v == 0) ? 0 : 1; }
+    return on != 0;
+}
+extern "C" bool nv_pm_bar_map_admit(NvU64 start, NvU64 size, int pid)
+{
+    const uint32_t uid = (uint32_t)kauth_getuid();
+    const int inAny = nv_pm_is_gpu(start, size), inFb = nv_pm_is_gpu_fb(start, size);
+    const int priv = nvrm_uid_privileged(uid);
+    if (nvrm_bar_map_admit(inAny, inFb, priv, 0)) return true;   // not an unprivileged mapping beyond the framebuffer
+    OSIncrementAtomic64((volatile SInt64 *)&nv_pm_bar_unpriv_n);
+    nv_pm_note(10, start, size, ((NvU64)uid << 32) | (NvU32)pid);   // extra: uid in the high half, pid in the low
+    if (!nvrm_bar_map_admit(inAny, inFb, priv, nv_pm_bar_enforce_on())) { nv_pm_dev_refused(start, size); return false; }
+    return true;
+}
 extern "C" bool nv_xnu_chat(void)
 {
     if (OSIncrementAtomic64((volatile SInt64 *)&nv_pm_chat_n) < 1500) return true;
@@ -574,16 +597,16 @@ static int nv_pm_sysctl SYSCTL_HANDLER_ARGS
     const size_t cap = 8192; char *buf = (char *)IOMalloc(cap); if (!buf) return ENOMEM;
     size_t h = 0; int w;
     w = snprintf(buf, cap, "selftest %s\nkernel-alias %lld (live %lld) | FOREIGN-KMAP %lld | FREE-DEFERRED %lld (released %lld) | "
-                 "FREE-PINNED %lld (%lld KB leaked) | DEVMAP-RAM-ALIASED %lld | DEVMAP-REFUSED %lld | STALE-CTX %lld | MAP-OWNER-MISMATCH %lld | "
+                 "FREE-PINNED %lld (%lld KB leaked) | DEVMAP-RAM-ALIASED %lld | DEVMAP-REFUSED %lld | STALE-CTX %lld | MAP-OWNER-MISMATCH %lld | BAR-MAP-UNPRIV %lld | PIN-REFUSED %lld | "
                  "unlisted-free %lld | kprintf dropped %lld\nevents (%u):\n", nv_pm_selftest, nv_pm_alias_n, nv_pm_alias_live, nv_pm_foreign_n, nv_pm_deferred_n,
                  nv_pm_deferred_rel, nv_pm_pinned_n, nv_pm_pinned_bytes >> 10, nv_pm_dev_alias_n, nv_pm_dev_refused_n, nv_pm_stale_n,
-                 nv_pm_owner_mismatch_n, nv_pm_nolist_n, nv_pm_chat_dropped, nv_pm_ring_n);
+                 nv_pm_owner_mismatch_n, nv_pm_bar_unpriv_n, nv_upin_refused_n, nv_pm_nolist_n, nv_pm_chat_dropped, nv_pm_ring_n);
     if (w > 0) h = (size_t)w < cap ? (size_t)w : cap - 1;
     if (nv_pm_lock) IOSimpleLockLock(nv_pm_lock);
     unsigned n = nv_pm_ring_n < 48 ? nv_pm_ring_n : 48;
     for (unsigned i = 0; i < n && h < cap - 160; i++) {
         const nv_pm_ev &e = nv_pm_ring[(nv_pm_ring_n - n + i) % 48];
-        w = snprintf(buf + h, cap - h, "  t+%llus %s phys 0x%llx +0x%llx extra 0x%llx\n", e.t_s, e.kind < 10 ? nv_pm_kind[e.kind] : "?", e.phys, e.size, e.extra);
+        w = snprintf(buf + h, cap - h, "  t+%llus %s phys 0x%llx +0x%llx extra 0x%llx\n", e.t_s, e.kind < 13 ? nv_pm_kind[e.kind] : "?", e.phys, e.size, e.extra);
         if (w > 0) h += (size_t)w;
     }
     if (nv_pm_lock) IOSimpleLockUnlock(nv_pm_lock);
@@ -1808,11 +1831,43 @@ struct nv_xnu_ureg { nv_xnu_alloc a; nv_xnu_upin *pin; void *import_priv; };
 static const NvU32 kNvUpinMagic = 0x55504e31u;
 static volatile SInt64 nv_upin_live = 0, nv_upin_pages = 0, nv_upin_total = 0;
 static const NvU64 kNvUpinMaxPages = 1ULL << 20;
+// The most pages all clients may hold pinned together (a quarter of RAM, at least 1 GiB; see nvrm_caller_policy.h).
+// Unprivileged callers may use three quarters of it. A pin over the cap is logged and allowed; boot-arg nvrmpincap=1 refuses it.
+extern "C" int sysctlbyname(const char *, void *, size_t *, void *, size_t);
+static NvU64 nv_upin_cap_pages(void)
+{
+    static NvU64 cap = 0;
+    if (!cap) {
+        UInt64 mem = 0; size_t l = sizeof mem;
+        if (sysctlbyname("hw.memsize", &mem, &l, NULL, 0) != 0 || !mem) mem = 4ULL << 30;   // unreadable: the 1 GiB floor applies
+        cap = nvrm_pin_cap_pages(mem);
+    }
+    return cap;
+}
+static bool nv_upin_enforce(void)
+{
+    static int on = -1;
+    if (on < 0) { uint32_t v = 0; on = (PE_parse_boot_argn("nvrmpincap", &v, sizeof v) && v == 1) ? 1 : 0; }
+    return on != 0;
+}
 
 NV_STATUS NV_API_CALL os_lock_user_pages(void *address, NvU64 page_count, void **page_array, NvU32 flags)
 {
     if (!address || !page_count || !page_array || ((uintptr_t)address & PAGE_MASK)) return NV_ERR_INVALID_ARGUMENT;
     if (page_count > kNvUpinMaxPages) return NV_ERR_INVALID_LIMIT;
+    {
+        const NvU64 cap = nv_upin_cap_pages();
+        const int priv = nvrm_uid_privileged((uint32_t)kauth_getuid());
+        const NvU64 live = (NvU64)nv_upin_pages;
+        if (!nvrm_pin_admit(live, page_count, cap, priv)) {
+            OSIncrementAtomic64((volatile SInt64 *)&nv_upin_refused_n);
+            nv_pm_note(11, 0, page_count * PAGE_SIZE, ((NvU64)(uint32_t)kauth_getuid() << 32) | (NvU32)proc_selfpid());   // extra: uid high, pid low
+            if (nv_upin_enforce()) return NV_ERR_INVALID_LIMIT;
+        } else if (live + page_count > cap / 2) {
+            static SInt32 halfLogged;
+            if (OSIncrementAtomic(&halfLogged) < 8) nv_pm_note(12, 0, page_count * PAGE_SIZE, live * PAGE_SIZE);
+        }
+    }
     const bool write = (flags & 1u) != 0;
     IOMemoryDescriptor *md = IOMemoryDescriptor::withAddressRange((mach_vm_address_t)(uintptr_t)address,
                                                                   (mach_vm_size_t)(page_count * PAGE_SIZE),

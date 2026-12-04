@@ -8,25 +8,11 @@ license = "LGPL-3.0-or-later"
 authors = ["Anees Iqbal <hello@aneesiqbal.ai>"]
 description = "Translate Metal AIR / LLVM IR to Vulkan SPIR-V with a native Rust emitter"
 readme = "README.md"
-repository = "https://github.com/steelbrain/metal2vulkan"
-homepage = "https://github.com/steelbrain/metal2vulkan"
-documentation = "https://docs.rs/metal2vulkan"
+publish = false
+repository = "https://github.com/nullmoth/nvidia-macos-driver"
+homepage = "https://github.com/nullmoth/nvidia-macos-driver"
 keywords = ["metal", "air", "spir-v", "vulkan", "gpu"]
 categories = ["compilers", "graphics", "encoding"]
-exclude = [
-    "/.github/",
-    "/docs/",
-    "/scripts/",
-    "/target/",
-    "Cargo.lock",
-    "tests/fixtures/",
-    "m2v-old",
-    "**/*.air",
-    "**/*.metallib",
-    "**/*.mtlb",
-    "**/*.spv",
-    "**/*.spvasm",
-]
 
 [[bin]]
 name = "metal2vulkan"
@@ -45,12 +31,16 @@ path = "src/lib.rs"
 [dependencies]
 spirv = "0.4.0"
 wait-timeout = "0.2"
+# In-process SPIR-V validation (the same crate and version the wrapper already uses in its tests).
+spirv-tools = "0.13.3"
 serde = { version = "1", features = ["derive"], optional = true }
 serde_json = { version = "1", optional = true }
 
 [features]
 default = []
 serde = ["dep:serde", "dep:serde_json"]
+# Release builds run no external tool from the environment or PATH; this turns that lookup back on for a build host.
+tool-search = []
 
 [dev-dependencies]
 serde_json = "1"

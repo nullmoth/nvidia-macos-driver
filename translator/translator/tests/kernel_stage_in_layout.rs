@@ -80,3 +80,40 @@ fn without_a_descriptor_the_old_layout_stays() {
     let asm = disassemble(&spv).unwrap();
     assert!(asm.matches("OpTypeRuntimeArray").count() >= 4, "one array per member and the output as before:\n{asm}");
 }
+
+// The shape of a stage_in copy test over a packed float3 attribute (one attribute, no padding): the case that read 189 of
+// 192 components wrong before the descriptor was honoured. The element step must follow the descriptor's stride, not the
+// natural size of the attribute's type.
+const ONE_FLOAT3: &str = include_str!("fixtures/gl/kernel_stage_in_one_float3.ll");
+
+fn one_float3(stride: u32) -> Result<Vec<u8>, String> {
+    let mut s = KernelStageIn::default();
+    s.attributes[0] = Some(StageInAttribute { attribute: 0, buffer_index: 1, offset: 0, format: StageInFormat::Float3 });
+    s.layouts[0] = Some(StageInLayout { buffer_index: 1, stride, step: StageInStep::GridX, rate: 1 });
+    translate_native_no_retry_constructed_with_options(
+        ONE_FLOAT3,
+        Stage::Kernel,
+        TransformOptions { kernel_stage_in: s, ..TransformOptions::default() },
+    )
+}
+
+#[test]
+fn one_float3_in_a_12_byte_stride_is_read_three_words_per_element_from_one_buffer() {
+    let spv = one_float3(12).unwrap_or_else(|e| panic!("the layout must translate: {e}"));
+    let asm = disassemble(&spv).expect("disassemble");
+    // the kernel's output array plus one runtime array of words for the attribute buffer, and no unpack for a float attribute
+    assert_eq!(asm.matches("OpTypeRuntimeArray").count(), 2, "{asm}");
+    assert!(asm.contains("OpIMul") && asm.contains("  3\n"), "a 12-byte stride steps three words per element:\n{asm}");
+    assert!(!asm.contains("UnpackUnorm4x8"), "{asm}");
+    spirv_val(&spv);
+}
+
+#[test]
+fn the_same_float3_in_a_16_byte_stride_steps_four_words_and_is_a_different_module() {
+    let packed = one_float3(12).unwrap();
+    let padded = one_float3(16).unwrap_or_else(|e| panic!("{e}"));
+    assert_ne!(packed, padded, "the stride is part of the module");
+    let asm = disassemble(&padded).unwrap();
+    assert!(asm.contains("OpIMul") && asm.contains("  4\n"), "a 16-byte stride steps four words per element:\n{asm}");
+    spirv_val(&padded);
+}

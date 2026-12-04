@@ -1,8 +1,9 @@
 use crate::fxhash::HashMap;
 use crate::native;
 use std::path::{Path, PathBuf};
+#[cfg(any(debug_assertions, feature = "tool-search", test))]
 use std::process::Command;
-use std::sync::{Condvar, Mutex, OnceLock};
+#[cfg(any(debug_assertions, feature = "tool-search", test))]
 use std::time::Duration;
 
 pub const TOOL_TIMEOUT_SECS: u64 = 60;
@@ -11,41 +12,12 @@ pub const TIMEOUT_MARKER: &str = "timed out after";
 
 pub const NO_VERDICT_MARKER: &str = "no verdict";
 
-fn val_gate() -> &'static (Mutex<usize>, Condvar) {
-    static GATE: OnceLock<(Mutex<usize>, Condvar)> = OnceLock::new();
-    GATE.get_or_init(|| (Mutex::new(0usize), Condvar::new()))
-}
-
-fn val_par_limit() -> usize {
-    crate::env_vars::val_par()
-}
-
-struct ValPermit;
-impl ValPermit {
-    fn acquire() -> ValPermit {
-        let limit = val_par_limit();
-        let (lock, cv) = val_gate();
-        let mut n = lock.lock().unwrap();
-        while *n >= limit {
-            n = cv.wait(n).unwrap();
-        }
-        *n += 1;
-        ValPermit
-    }
-}
-impl Drop for ValPermit {
-    fn drop(&mut self) {
-        let (lock, cv) = val_gate();
-        let mut n = lock.lock().unwrap();
-        *n = n.saturating_sub(1);
-        cv.notify_one();
-    }
-}
-
+#[cfg(any(debug_assertions, feature = "tool-search", test))]
 pub fn run(cmd: &str, args: &[&str]) -> Result<(Vec<u8>, Vec<u8>), String> {
     run_with_timeout(cmd, args, TOOL_TIMEOUT_SECS)
 }
 
+#[cfg(any(debug_assertions, feature = "tool-search", test))]
 pub fn run_with_timeout(
     cmd: &str,
     args: &[&str],
@@ -107,26 +79,78 @@ pub fn run_with_timeout(
     }
 }
 
-fn tool_bin(cmd: &str) -> PathBuf {
-    if let Some(path) = crate::env_vars::tool_path_override(cmd) {
-        return PathBuf::from(path);
+/// Directories a tool may be found in. A tool is trusted only when the file is owned by root and not writable by group
+/// or others, so a planted binary in a user-writable directory is never run by a release build.
+#[cfg(any(debug_assertions, feature = "tool-search", test))]
+const TOOL_DIRS: [&str; 5] = [
+    "/usr/bin",
+    "/opt/homebrew/opt/llvm/bin",
+    "/usr/local/opt/llvm/bin",
+    "/opt/homebrew/bin",
+    "/usr/local/bin",
+];
+
+#[cfg(any(debug_assertions, feature = "tool-search", test))]
+fn trusted_tool_file(p: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    match std::fs::metadata(p) {
+        Ok(m) => m.is_file() && m.uid() == 0 && m.mode() & 0o022 == 0,
+        Err(_) => false,
     }
-    for dir in [
-        "/opt/homebrew/opt/llvm/bin",
-        "/usr/local/opt/llvm/bin",
-        "/opt/homebrew/bin",
-        "/usr/local/bin",
-    ] {
+}
+
+/// `dev` = the environment override and the PATH lookup are honoured (debug builds and the `tool-search` feature).
+/// A release build resolves only inside `dirs` and only trusted files; nothing found means a path that cannot run.
+#[cfg(any(debug_assertions, feature = "tool-search", test))]
+fn resolve_tool(
+    cmd: &str,
+    dev: bool,
+    env_override: Option<std::ffi::OsString>,
+    dirs: &[&str],
+    trusted: &dyn Fn(&Path) -> bool,
+) -> PathBuf {
+    if dev {
+        if let Some(path) = env_override {
+            return PathBuf::from(path);
+        }
+    }
+    for dir in dirs {
         let candidate = Path::new(dir).join(cmd);
-        if candidate.is_file() {
+        if if dev { candidate.is_file() } else { trusted(&candidate) } {
             return candidate;
         }
     }
-    PathBuf::from(cmd)
+    if dev {
+        PathBuf::from(cmd)
+    } else {
+        PathBuf::from("/nonexistent/nvmtl-tool").join(cmd)
+    }
+}
+
+#[cfg(any(debug_assertions, feature = "tool-search", test))]
+fn tool_bin(cmd: &str) -> PathBuf {
+    let dev = cfg!(any(debug_assertions, feature = "tool-search"));
+    let env_override = if dev { crate::env_vars::tool_path_override(cmd) } else { None };
+    resolve_tool(cmd, dev, env_override, &TOOL_DIRS, &trusted_tool_file)
 }
 
 pub const VULKAN_TARGET_ENV: &str = "vulkan1.2";
 pub const VULKAN_TRIPLE: &str = "spirv-unknown-vulkan1.2";
+
+/// Bitcode is turned into text by an external tool, which only debug builds, the `tool-search` feature and unit tests carry. A
+/// release build runs no external program on a shader: the caller hands it text.
+#[cfg(any(debug_assertions, feature = "tool-search", test))]
+fn disassemble_bitcode(src: &str, tmp: &Path) -> Result<String, String> {
+    let dir = ScratchDir::new(tmp)?;
+    let ll = dir.path("k.ll");
+    run("llvm-dis", &[src, "-o", ll.to_str().ok_or("llvm-dis: bad scratch path")?])?;
+    std::fs::read_to_string(&ll).map_err(|e| format!("read {}: {e}", ll.display()))
+}
+
+#[cfg(not(any(debug_assertions, feature = "tool-search", test)))]
+fn disassemble_bitcode(_src: &str, _tmp: &Path) -> Result<String, String> {
+    Err("this build runs no external tool: give it LLVM text (.ll), not bitcode".to_string())
+}
 
 pub fn air_to_sanitized_ll(src: &str, tmp: &Path) -> Result<String, String> {
     Ok(air_to_sanitized_ll_with_datalayout(src, tmp)?.0)
@@ -139,13 +163,7 @@ pub fn air_to_sanitized_ll_with_datalayout(
     let ll_text = if src.ends_with(".ll") {
         std::fs::read_to_string(src).map_err(|e| format!("read {src}: {e}"))?
     } else {
-        let ll = scratch_file(tmp, "k", "ll");
-        let text = (|| {
-            run("llvm-dis", &[src, "-o", ll.to_str().unwrap()])?;
-            std::fs::read_to_string(&ll).map_err(|e| format!("read {}: {e}", ll.display()))
-        })();
-        let _ = std::fs::remove_file(&ll);
-        text?
+        disassemble_bitcode(src, tmp)?
     };
 
     Ok(sanitize_ll_text_with_datalayout(&ll_text))
@@ -307,39 +325,96 @@ pub(crate) fn emit_vulkan_spirv_all_buffers_raw_bda_with_sidecar(
     )
 }
 
-pub fn spirv_val(spv_path: &str) -> Result<(), String> {
-    let _permit = ValPermit::acquire();
-    let args = ["--target-env", VULKAN_TARGET_ENV, spv_path];
-    const CAPS_SECS: [u64; 4] = [60, 120, 240, 600];
-    for (i, &cap) in CAPS_SECS.iter().enumerate() {
-        let last = i + 1 == CAPS_SECS.len();
-        match run_with_timeout("spirv-val", &args, cap) {
-            Ok(_) => return Ok(()),
-            Err(e) if (e.contains(TIMEOUT_MARKER) || e.contains(NO_VERDICT_MARKER)) && !last => {
-                continue
+/// A private scratch directory: created with mode 0700 under a random name (create_dir fails if the name exists, so a
+/// pre-planted directory or symlink is never reused), removed with everything in it when dropped.
+pub struct ScratchDir(PathBuf);
+
+impl ScratchDir {
+    pub fn new(tmp: &Path) -> Result<ScratchDir, String> {
+        use std::hash::{BuildHasher, Hasher};
+        use std::os::unix::fs::DirBuilderExt;
+        // an empty path used to mean the current directory; a scratch directory belongs in the temp directory
+        let base = if tmp.as_os_str().is_empty() { std::env::temp_dir() } else { tmp.to_path_buf() };
+        std::fs::create_dir_all(&base).map_err(|e| format!("scratch: create {}: {e}", base.display()))?;
+        for _ in 0..16 {
+            let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+            h.write_u32(std::process::id());
+            let name = format!("nvmtl-{:016x}", h.finish());
+            let dir = base.join(name);
+            match std::fs::DirBuilder::new().mode(0o700).create(&dir) {
+                Ok(()) => return Ok(ScratchDir(dir)),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(format!("scratch: create {}: {e}", dir.display())),
             }
-            Err(e) => return Err(e),
         }
+        Err("scratch: no unused directory name".to_string())
     }
-    unreachable!("CAPS_SECS is non-empty")
+
+    pub fn path(&self, name: &str) -> PathBuf {
+        self.0.join(name)
+    }
+
+    /// Creates a new file; refuses an existing one, a symlink, or anything it did not create itself.
+    pub fn write(&self, name: &str, bytes: &[u8]) -> Result<PathBuf, String> {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let path = self.path(name);
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(O_NOFOLLOW)
+            .open(&path)
+            .map_err(|e| format!("scratch: create {}: {e}", path.display()))?;
+        f.write_all(bytes).map_err(|e| format!("scratch: write {}: {e}", path.display()))?;
+        Ok(path)
+    }
 }
 
-pub fn spirv_val_bytes(spv: &[u8], tmp: &Path) -> Result<(), String> {
-    std::fs::create_dir_all(tmp).map_err(|e| format!("spirv_val_bytes create tmp: {e}"))?;
-    let path = scratch_file(tmp, "a2v_val", "spv");
-    std::fs::write(&path, spv).map_err(|e| format!("spirv_val_bytes write: {e}"))?;
-    let result = spirv_val(path.to_str().ok_or("spirv_val_bytes: bad tmp path")?);
-    let _ = std::fs::remove_file(&path);
-    result
+#[cfg(target_os = "macos")]
+const O_NOFOLLOW: i32 = 0x0100;
+#[cfg(not(target_os = "macos"))]
+const O_NOFOLLOW: i32 = 0;
+
+impl Drop for ScratchDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
 }
 
-fn scratch_file(tmp: &Path, stem: &str, extension: &str) -> PathBuf {
-    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    tmp.join(format!(
-        "{stem}_{}_{}.{extension}",
-        std::process::id(),
-        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-    ))
+/// Validates the SPIR-V file at `spv_path` with the same in-process validator (kept for callers that hold a path).
+pub fn spirv_val(spv_path: &str) -> Result<(), String> {
+    let bytes = std::fs::read(spv_path).map_err(|e| format!("spirv-val: read {spv_path}: {e}"))?;
+    spirv_val_bytes(&bytes, Path::new(""))
+}
+
+/// Validates a SPIR-V module in this process with the SPIRV-Tools library, for Vulkan 1.2 and its default options, the
+/// same target and options the spirv-val command line tool used. No external program runs and nothing is written to disk;
+/// a module that does not validate is refused here, before it can reach the Vulkan driver. The scratch directory argument
+/// is kept for the callers that already pass one.
+pub fn spirv_val_bytes(spv: &[u8], _tmp: &Path) -> Result<(), String> {
+    use spirv_tools::val::Validator;
+    if spv.len() % 4 != 0 {
+        return Err(format!("spirv-val: module length {} is not a multiple of 4", spv.len()));
+    }
+    let words: Vec<u32> = spv
+        .chunks_exact(4)
+        .map(|w| u32::from_le_bytes([w[0], w[1], w[2], w[3]]))
+        .collect();
+    spirv_tools::val::create(Some(spirv_tools::TargetEnv::Vulkan_1_2))
+        .validate(&words, None)
+        .map(|_| ())
+        .map_err(|e| format!("spirv-val: {e}"))
+}
+
+/// Assembles SPIR-V text in this process with the SPIRV-Tools library, for Vulkan 1.2. No external program runs and no file is
+/// written.
+pub fn spirv_as_bytes(asm: &str) -> Result<Vec<u8>, String> {
+    use spirv_tools::assembler::Assembler;
+    spirv_tools::assembler::create(Some(spirv_tools::TargetEnv::Vulkan_1_2))
+        .assemble(asm, Default::default())
+        .map(|binary| binary.as_bytes().to_vec())
+        .map_err(|e| format!("assemble: {e}"))
 }
 
 pub fn strip_ext(p: &str) -> String {
@@ -353,11 +428,119 @@ pub fn strip_ext(p: &str) -> String {
 mod tests {
     use super::*;
 
+    fn always(_: &Path) -> bool {
+        true
+    }
+    fn never(_: &Path) -> bool {
+        false
+    }
+
+    const VALID_MODULE: &str = "OpCapability Shader\nOpMemoryModel Logical GLSL450\nOpEntryPoint GLCompute %main \"main\"\n\
+OpExecutionMode %main LocalSize 1 1 1\n%void = OpTypeVoid\n%fn = OpTypeFunction %void\n%main = OpFunction %void None %fn\n\
+%l = OpLabel\nOpReturn\nOpFunctionEnd\n";
+
+    fn assemble(text: &str) -> Vec<u8> {
+        use spirv_tools::assembler::Assembler;
+        spirv_tools::assembler::create(Some(spirv_tools::TargetEnv::Vulkan_1_2))
+            .assemble(text, Default::default())
+            .expect("the test module assembles")
+            .as_bytes()
+            .to_vec()
+    }
+
+    #[test]
+    fn assembling_runs_in_process_and_round_trips() {
+        let bytes = spirv_as_bytes(VALID_MODULE).expect("a valid module assembles");
+        assert_eq!(&bytes[..4], &0x0723_0203u32.to_le_bytes(), "SPIR-V magic number");
+        assert!(spirv_val_bytes(&bytes, Path::new("")).is_ok());
+    }
+
+    #[test]
+    fn assembling_refuses_text_that_is_not_spirv() {
+        assert!(spirv_as_bytes("OpNoSuchInstruction %x\n").is_err());
+    }
+
+    #[test]
+    fn validation_runs_in_every_build_and_accepts_a_valid_module() {
+        assert!(spirv_val_bytes(&assemble(VALID_MODULE), Path::new("")).is_ok());
+    }
+
+    #[test]
+    fn validation_refuses_a_known_invalid_module_in_every_build() {
+        // the function body has no terminator: not valid SPIR-V, whatever the build profile
+        let bad = assemble(&VALID_MODULE.replace("OpReturn\n", ""));
+        let e = spirv_val_bytes(&bad, Path::new("")).expect_err("an unterminated block must be refused");
+        assert!(e.starts_with("spirv-val:"), "{e}");
+        assert!(spirv_val_bytes(&[1, 2, 3], Path::new("")).is_err(), "a module that is not whole words is refused");
+        assert!(spirv_val_bytes(&[0u8; 8], Path::new("")).is_err(), "a module with a bad header is refused");
+    }
+
+    #[test]
+    fn tool_bin_ignores_env_in_release() {
+        // dev = false is what a release build passes: the override must not be used even when it is set
+        let p = resolve_tool("spirv-val", false, Some("/tmp/evil".into()), &["/usr/bin"], &always);
+        assert_eq!(p, Path::new("/usr/bin").join("spirv-val"));
+        let p = resolve_tool("spirv-val", false, Some("/tmp/evil".into()), &["/usr/bin"], &never);
+        assert!(!p.starts_with("/tmp"), "an untrusted or missing tool resolves to an unrunnable path: {p:?}");
+        assert!(p.starts_with("/nonexistent"));
+        // control: a dev build does take the override
+        let p = resolve_tool("spirv-val", true, Some("/tmp/evil".into()), &["/usr/bin"], &always);
+        assert_eq!(p, Path::new("/tmp/evil"));
+    }
+
+    #[test]
+    fn tool_bin_release_never_searches_path() {
+        let p = resolve_tool("definitely-not-here", false, None, &[], &always);
+        assert!(p.starts_with("/nonexistent"), "{p:?}");
+    }
+
+    #[test]
+    fn trusted_tool_file_refuses_a_user_owned_file() {
+        let dir = std::env::temp_dir().join(format!("nvmtl_trust_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("tool");
+        std::fs::write(&f, b"x").unwrap();
+        // owned by the test user, not root
+        assert!(!trusted_tool_file(&f));
+        assert!(!trusted_tool_file(&dir.join("missing")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn scratch_refuses_existing_symlink() {
+        let sd = ScratchDir::new(&std::env::temp_dir()).unwrap();
+        let victim = std::env::temp_dir().join(format!("nvmtl_victim_{}", std::process::id()));
+        std::fs::write(&victim, b"keep").unwrap();
+        std::os::unix::fs::symlink(&victim, sd.path("module.spv")).unwrap();
+        let r = sd.write("module.spv", b"overwrite");
+        assert!(r.is_err(), "a symlink at the predicted name must be refused");
+        assert_eq!(std::fs::read(&victim).unwrap(), b"keep");
+        let _ = std::fs::remove_file(&victim);
+    }
+
+    #[test]
+    fn scratch_dir_is_private_and_removed() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir;
+        {
+            let sd = ScratchDir::new(&std::env::temp_dir()).unwrap();
+            dir = sd.path("x").parent().unwrap().to_path_buf();
+            assert_eq!(std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777, 0o700);
+            let f = sd.write("a", b"1").unwrap();
+            assert_eq!(std::fs::metadata(&f).unwrap().permissions().mode() & 0o777, 0o600);
+            assert!(sd.write("a", b"2").is_err(), "an existing file is not reused");
+        }
+        assert!(!dir.exists());
+    }
+
+    #[test]
+    fn empty_tmp_means_the_temp_directory_not_the_current_one() {
+        let sd = ScratchDir::new(Path::new("")).unwrap();
+        assert!(sd.path("x").starts_with(std::env::temp_dir()));
+    }
+
     #[test]
     fn concurrent_validations_sharing_one_scratch_directory_do_not_collide() {
-        if Command::new("spirv-val").arg("--version").output().is_err() {
-            return;
-        }
         let module = crate::translate_sanitized_native(
             r#"
 define void @k(ptr addrspace(1) %out) {

@@ -15,6 +15,18 @@ assert 'PE_parse_boot_argn("nvrmfbddc"' in fb and 'PE_parse_boot_argn("nvrmfbddc
 assert fb.index('publishDdcBus();') < fb.index('if (!super::start(provider))'), 'the bus must be published before super::start'
 assert 'isEqualTo("NVRMDdcTransfer")' in hook and 'nvrm_ddc_transfer' in hook, 'NVRM does not answer NVRMDdcTransfer'
 assert 'ddcSetPowered(ordinal != 0)' in fb, 'isPowered() is never made true'
+# #594: IOGraphics starts an IOFramebufferI2CInterface only for a bus dictionary that carries its interface id (the SDK's
+# kIOI2CInterfaceIDKey, "IOI2CInterfaceID"); without it IOFBGetI2CInterfaceCount() stays 0. Source text, with its control.
+def bus_has_id(src):
+    body = src[src.index('void NVRMNVDAFramebuffer::publishDdcBus()'):]
+    body = body[:body.index('\n}\n')]
+    return 'bus->setObject(kIOI2CInterfaceIDKey, id);' in body and 'OSSafeReleaseNULL(id)' in body
+assert bus_has_id(fb), 'the published DDC bus has no interface id (or leaks it): IOFBGetI2CInterfaceCount() would stay 0 (#594)'
+assert not bus_has_id(fb.replace('bus->setObject(kIOI2CInterfaceIDKey, id);', '')), 'control: a bus without the id must be refused by this check'
+sdk = subprocess.run(['xcrun', '--show-sdk-path'], capture_output=True, text=True).stdout.strip()
+hdr = pathlib.Path(sdk) / 'System/Library/Frameworks/IOKit.framework/Headers/i2c/IOI2CInterface.h'
+if hdr.exists():
+    assert '#define kIOI2CInterfaceIDKey            "IOI2CInterfaceID"' in hdr.read_text(), 'the SDK no longer defines kIOI2CInterfaceIDKey'
 s = fb.index('IOReturn NVRMNVDAFramebuffer::doI2CRequest(')
 method = fb[s:fb.index('\n}\n', s) + 3]
 fixture = r'''

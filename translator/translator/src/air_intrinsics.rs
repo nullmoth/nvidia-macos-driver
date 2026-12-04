@@ -545,6 +545,7 @@ pub fn air_intrinsic_disposition(name: &str) -> Option<AirIntrinsicDisposition> 
                 "air.interpolate_offset_",
                 "air.interpolate_sample_",
                 "air.interpolate_centroid_",
+                "air.interpolate_center_",
                 "air.simdgroup_matrix_8x8_load.",
                 "air.simdgroup_matrix_8x8_store.",
                 "air.simdgroup_matrix_8x8_init_diag.",

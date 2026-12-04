@@ -2,6 +2,7 @@
 #include "av1dec.h"
 #include "nv_floor.h"
 #include "blocklinear.h"
+#include "nvdec_class.h"
 #include "av1tables.h"
 #include "av1probs.h"
 #include <stdio.h>
@@ -28,8 +29,10 @@ int av1dec_open(Av1Dec *d, Rm *rm, unsigned maxW, unsigned maxH, int bit_depth)
     d->rm = rm; d->maxW = (maxW + 127) & ~127u; d->maxH = (maxH + 127) & ~127u;
     // AV1 decoding came with Ampere's NVDEC (GA10x 0xc7b0, Ada 0xc9b0); Turing (0xc4b0) and GA100 (0xc6b0) have none
     const NvU32 cls = rm_class(rm, RM_CLS_NVDEC);
-    if (cls != 0xc7b0 && cls != 0xc9b0) { fprintf(stderr, "av1dec: this GPU's NVDEC (class 0x%x) has no AV1\n", cls); return -1; }
+    if (!nvdec_class_av1(cls, nvdec_blackwell_optin(getenv("NVENCVT_BLACKWELL_AV1DEC")))) { fprintf(stderr, "av1dec: this GPU's NVDEC (class 0x%x) has no AV1\n", cls); return -1; }
     d->bit_depth = bit_depth; d->bps = bit_depth > 8 ? 2 : 1;
+    d->blackwell = nvdec_class_blackwell(cls);
+    d->gobY = gob_layout_for(cls, (unsigned)d->bps); d->gobC = gob_layout_for(cls, 2u * (unsigned)d->bps);
     d->pitch = (size_t)d->maxW * (size_t)d->bps;
     for (int i = 0; i < 8; i++) d->ref[i] = -1;
     for (int i = 0; i < AV1_SURFACES; i++) d->twin[i] = -1;
@@ -81,14 +84,19 @@ void av1dec_release(Av1Dec *d, int surf) { if (surf >= 0 && surf < AV1_SURFACES)
 void av1dec_read_nv12(Av1Dec *d, int surf, uint8_t *y, size_t ystride, uint8_t *uv, size_t uvstride, unsigned w, unsigned h)
 {
     const size_t b = (size_t)d->bps;
+    if (d->blackwell) {   // Blackwell lays a plane out differently inside a GOB (blocklinear.h); the older classes use the NVENC input layout
+        gob_untile_plane(d->gobY, y, ystride, d->luma[surf].cpu, w * b, h, d->pitch);
+        gob_untile_plane(d->gobC, uv, uvstride, d->chroma[surf].cpu, ((w + 1) & ~1u) * b, (h + 1) / 2, d->pitch);
+        return;
+    }
     nvenc_in_untile_plane(y, ystride, d->luma[surf].cpu, w * b, h, d->pitch);
     nvenc_in_untile_plane(uv, uvstride, d->chroma[surf].cpu, ((w + 1) & ~1u) * b, (h + 1) / 2, d->pitch);
 }
 
-static unsigned sample(const uint8_t *p, size_t x, size_t y, size_t pitch, int bps, int shift)
+static unsigned sample(const uint8_t *p, int layout, size_t x, size_t y, size_t pitch, int bps, int shift)
 {
-    if (bps == 1) return p[nvenc_in_offset(x, y, pitch)];
-    const size_t o = nvenc_in_offset(2 * x, y, pitch);
+    if (bps == 1) return p[gob_offset(layout, x, y, pitch)];
+    const size_t o = gob_offset(layout, 2 * x, y, pitch);
     return (unsigned)(p[o] | p[o + 1] << 8) >> shift;
 }
 
@@ -99,10 +107,10 @@ void av1dec_read_i420(Av1Dec *d, int surf, uint8_t *dst, unsigned w, unsigned h)
     const int b = d->bps, sh = b == 2 ? 16 - d->bit_depth : 0;
     #define PUT(i, v) do { if (b == 1) dst[i] = (uint8_t)(v); else { dst[2 * (i)] = (uint8_t)(v); dst[2 * (i) + 1] = (uint8_t)((v) >> 8); } } while (0)
     const size_t U = (size_t)w * h, V = U + (size_t)cw * ch;
-    for (unsigned y = 0; y < h; y++) for (unsigned x = 0; x < w; x++) PUT((size_t)y * w + x, sample(L, x, y, d->pitch, b, sh));
+    for (unsigned y = 0; y < h; y++) for (unsigned x = 0; x < w; x++) PUT((size_t)y * w + x, sample(L, d->gobY, x, y, d->pitch, b, sh));
     for (unsigned y = 0; y < ch; y++) for (unsigned x = 0; x < cw; x++) {
-        PUT(U + (size_t)y * cw + x, sample(C, 2 * x, y, d->pitch, b, sh));
-        PUT(V + (size_t)y * cw + x, sample(C, 2 * x + 1, y, d->pitch, b, sh));
+        PUT(U + (size_t)y * cw + x, sample(C, d->gobC, 2 * x, y, d->pitch, b, sh));
+        PUT(V + (size_t)y * cw + x, sample(C, d->gobC, 2 * x + 1, y, d->pitch, b, sh));
     }
     #undef PUT
 }
