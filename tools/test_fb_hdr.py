@@ -17,9 +17,16 @@ for need in ['r.supportedDynamicRangeModes |= kIORangeDynamicRangeHDR10', 'if (!
              '(d.dynamicRange == kIODynamicRangeHDR10) == fHdrActive', 'NvKmsSurfaceMemoryFormatX2B10G10R10',
              'r->flags = fScan30 ? NVRM_VRAM_SCANOUT_30BIT : 0;', 'mode.hdrInfoFrame.eotf = NVKMS_INFOFRAME_EOTF_ST2084',
              'mode.colorimetry = NVKMS_OUTPUT_COLORIMETRY_BT2100', 'nvrmHeadOlut(&head, nullptr)',
-             'head.flags.hdrInfoFrameChanged = NV_TRUE', 'if (fScan30 || fScanWant30 || fScanConsole) return false;',
+             'head.flags.hdrInfoFrameChanged = NV_TRUE',
+             # a BGRA flip never reaches a 30-bit head; only the opt-in l10r flip does, through canFlipL10r()
+             'if (l10r ? !canFlipL10r() : (fScan30 || fScanWant30 || fScanConsole)) return false;',
              'PE_parse_boot_argn("nvfbhdr"', 'PE_parse_boot_argn("nvfb10bit"']:
     assert need in fb, 'missing in NVRMFB: ' + need
+# the l10r scanout is the 30-bit SDR desktop only: never during HDR, a pending/console 30-bit switch or a rotated head
+can = fb[fb.index('bool canFlipL10r() const'):]; can = can[:can.index('}')]
+for need in ['fL10rFlipEnabled', 'fScan30', '!fScanWant30', '!fScanConsole', '!fHdrActive', '!fCurTransform', '!fHeadSlept']:
+    assert need in can, 'canFlipL10r must require ' + need
+assert 'PE_parse_boot_argn("nvfbl10rflip"' in fb and '(1ull << NvKmsSurfaceMemoryFormatA2R10G10B10)' in fb, 'l10r flip: opt-in and NVKMS support'
 def fblog_outside_members(text):
     """(line, function header) of every FBLOG / FBLOGV written in a top-level function that is not a member of
     NVRMNVDAFramebuffer. FBLOG expands to a call of the static member trace(), so one outside a member does not compile (it
