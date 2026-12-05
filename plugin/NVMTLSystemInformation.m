@@ -2,41 +2,45 @@
 #include <stdlib.h>
 #include <string.h>
 
-// CUDASlotInfo publishes a continuation of the PCI slot value. System
-// Information gives continuations the value column's hanging indent, so
-// their tab has no remaining stop. Reuse the Metal paragraph's attributes.
+static NSString *const nvmtl_cuda_report_prefix = @"\n  CUDA 支持：\t";
+
+// System Information gives a slot value's continuation the hanging indent
+// of the value column. Reuse the Metal row's attributes to align both columns.
 static void nvmtl_layout_cuda_report(NSMutableAttributedString *storage)
 {
-    NSString *text = storage.string;
-    if (![text containsString:@"NVIDIA GeForce RTX 3080"] ||
-        ![text containsString:@"\n  CUDA 支持：\t"]) return;
+    NSString *text = [storage.string copy];
+    if (![text containsString:nvmtl_cuda_report_prefix]) return;
 
-    // Require the original slot continuation and a Metal row in the
-    // same GPU section. Already formatted rows won't match a second time.
     static NSRegularExpression *rows;
     static dispatch_once_t once;
     dispatch_once(&once, ^{
+        // Only traverse two-space-indented GPU properties, stopping at
+        // section headings and nested display rows.
         rows = [NSRegularExpression regularExpressionWithPattern:
-            @"^  [^\\t\\n]+\\tSlot-[0-9]+\\n"
+            @"^  [^ \\t\\n][^\\t\\n]*\\t[^\\n]+\\n"
              "(  CUDA 支持：\\t)([0-9]{1,2}\\.[0-9]{1,2}（兼容接口）\\n)"
-             "(?:  [^\\n]+\\n){0,20}?"
-             "(  [^\\n\\t]*Metal[^\\n\\t]*\\t)(Metal [^\\n]+\\n)"
+             "(?:  [^ \\t\\n][^\\t\\n]*\\t[^\\n]*\\n)*?"
+             "(  (?=[^\\t\\n]*Metal)[^ \\t\\n][^\\t\\n]*\\t)(Metal [^\\n]+\\n)"
             options:NSRegularExpressionAnchorsMatchLines error:NULL];
     });
-    NSTextCheckingResult *match = [rows firstMatchInString:text options:0 range:NSMakeRange(0, text.length)];
-    if (!match) return;
+    NSArray<NSTextCheckingResult *> *matches =
+        [rows matchesInString:text options:0 range:NSMakeRange(0, text.length)];
+    if (matches.count == 0) return;
 
-    NSRange label = [match rangeAtIndex:1], value = [match rangeAtIndex:2];
-    NSRange metalLabel = [match rangeAtIndex:3], metalValue = [match rangeAtIndex:4];
-    NSMutableAttributedString *row = [[NSMutableAttributedString alloc]
-        initWithString:[text substringWithRange:label]
-        attributes:[storage attributesAtIndex:metalLabel.location effectiveRange:NULL]];
-    [row appendAttributedString:[[NSAttributedString alloc]
-        initWithString:[text substringWithRange:value]
-        attributes:[storage attributesAtIndex:metalValue.location effectiveRange:NULL]]];
     [storage beginEditing];
-    [storage insertAttributedString:row atIndex:NSMaxRange(metalValue)];
-    [storage deleteCharactersInRange:NSUnionRange(label, value)];
+    // Start with the last match so each earlier section keeps its offsets.
+    for (NSTextCheckingResult *match in matches.reverseObjectEnumerator) {
+        NSRange label = [match rangeAtIndex:1], value = [match rangeAtIndex:2];
+        NSRange metalLabel = [match rangeAtIndex:3], metalValue = [match rangeAtIndex:4];
+        NSMutableAttributedString *row = [[NSMutableAttributedString alloc]
+            initWithString:[text substringWithRange:label]
+            attributes:[storage attributesAtIndex:metalLabel.location effectiveRange:NULL]];
+        [row appendAttributedString:[[NSAttributedString alloc]
+            initWithString:[text substringWithRange:value]
+            attributes:[storage attributesAtIndex:metalValue.location effectiveRange:NULL]]];
+        [storage insertAttributedString:row atIndex:NSMaxRange(metalValue)];
+        [storage deleteCharactersInRange:NSUnionRange(label, value)];
+    }
     [storage endEditing];
 }
 
@@ -46,14 +50,15 @@ static void nvmtl_install_cuda_report_layout(void)
     if (!name || strcmp(name, "System Information") ||
         ![NSBundle.mainBundle.bundleIdentifier isEqualToString:@"com.apple.SystemProfiler"]) return;
 
-    // Use AppKit's public notification by name so other GPU clients do
-    // not acquire an AppKit dependency. Finish the original edit first.
+    // Refer to AppKit's notification by name so other GPU clients do not
+    // acquire an AppKit dependency. Finish the report's original edit first.
     [[NSNotificationCenter defaultCenter]
         addObserverForName:@"NSTextStorageDidProcessEditingNotification"
         object:nil queue:nil usingBlock:^(NSNotification *note) {
             if (![NSThread isMainThread]) return;
             NSMutableAttributedString *storage = note.object;
-            if (![storage.string containsString:@"\n  CUDA 支持：\t"]) return;
+            if (![storage isKindOfClass:NSMutableAttributedString.class] ||
+                ![storage.string containsString:nvmtl_cuda_report_prefix]) return;
             dispatch_async(dispatch_get_main_queue(), ^{
                 nvmtl_layout_cuda_report(storage);
             });
