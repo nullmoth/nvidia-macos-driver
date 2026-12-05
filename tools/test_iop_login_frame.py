@@ -386,7 +386,8 @@ def main():
             raise SystemExit(f"FAIL: {sum(bool(r) for r in results)} of {len(CASES)} transaction cases")
         assert 'sysctl_register_oid(&sysctl__debug_nvaccel_iop_l10r);' in source
         flip = method(source, "static bool nvAccelIopFlip(IOService *fb, unsigned head, IOSurface *s, void *pipe)")
-        assert 's->getPixelFormat() != 0x42475241u' in flip, "zero-copy flip must remain BGRA-only"
+        assert 'format != NV_IOP_FMT_BGRA && (!l10r || fb->getProperty("NVRML10rFlipEnabled") != kOSBooleanTrue)' in flip
+        assert 'l10r ? !(scanout.flags & NVRM_VRAM_SCANOUT_L10R_FLIP) : (scanout.flags & NVRM_VRAM_SCANOUT_COPY_ONLY)' in flip
         controls = (
             ("refuse-l10r", "from10 = (fmt == NV_IOP_FMT_L10R);", "from10 = false;", "l10r"),
             ("raw-l10r", "dp[x] = nv_iop_l10r_to_x8r8g8b8(sp[x]);", "dp[x] = sp[x];", "l10r"),

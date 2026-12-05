@@ -1,0 +1,59 @@
+--- a/src/nvidia-modeset/interface/nvkms-format.h
++++ b/src/nvidia-modeset/interface/nvkms-format.h
+@@ -88,7 +88,8 @@
+     NvKmsSurfaceMemoryFormatY8___U8___V8_N420 = 34,
+     NvKmsSurfaceMemoryFormatRF16GF16BF16XF16  = 35,
+     NvKmsSurfaceMemoryFormatMin = NvKmsSurfaceMemoryFormatI8,
+-    NvKmsSurfaceMemoryFormatMax = NvKmsSurfaceMemoryFormatRF16GF16BF16XF16,
++    NvKmsSurfaceMemoryFormatA2R10G10B10 = 36,
++    NvKmsSurfaceMemoryFormatMax = NvKmsSurfaceMemoryFormatA2R10G10B10,
+ };
+
+ typedef struct NvKmsSurfaceMemoryFormatInfo {
+--- a/src/nvidia-modeset/lib/nvkms-format.c
++++ b/src/nvidia-modeset/lib/nvkms-format.c
+@@ -80,6 +80,7 @@
+     RGB_ENTRY(X8R8G8B8, 24, 4),
+     RGB_ENTRY(A2B10G10R10, 32, 4),
+     RGB_ENTRY(X2B10G10R10, 30, 4),
++    RGB_ENTRY(A2R10G10B10, 32, 4),
+     RGB_ENTRY(A8B8G8R8, 32, 4),
+     RGB_ENTRY(X8B8G8R8, 24, 4),
+     RGB_ENTRY(RF16GF16BF16AF16, 64, 8),
+--- a/src/nvidia-modeset/src/nvkms-evo3.c
++++ b/src/nvidia-modeset/src/nvkms-evo3.c
+@@ -4005,6 +4005,7 @@
+     case NvKmsSurfaceMemoryFormatX8R8G8B8:
+     case NvKmsSurfaceMemoryFormatA8B8G8R8:
+     case NvKmsSurfaceMemoryFormatX8B8G8R8:
++    case NvKmsSurfaceMemoryFormatA2R10G10B10:
+     case NvKmsSurfaceMemoryFormatA2B10G10R10:
+     case NvKmsSurfaceMemoryFormatX2B10G10R10:
+     case NvKmsSurfaceMemoryFormatRF16GF16BF16AF16:
+@@ -4031,6 +4032,8 @@
+     const enum NvKmsSurfaceMemoryFormat format)
+ {
+     switch (format) {
++    case NvKmsSurfaceMemoryFormatA2R10G10B10:
++        return 0;
+     case NvKmsSurfaceMemoryFormatI8:
+         return NVC37E_SET_PARAMS_FORMAT_I8;
+     case NvKmsSurfaceMemoryFormatA1R5G5B5:
+@@ -4094,6 +4097,8 @@
+     const enum NvKmsSurfaceMemoryFormat format)
+ {
+     switch (format) {
++    case NvKmsSurfaceMemoryFormatA2R10G10B10:
++        return 0;
+     case NvKmsSurfaceMemoryFormatY8_U8__Y8_V8_N422:
+         return NVC57E_SET_PARAMS_FORMAT_Y8_U8__Y8_V8_N422;
+     case NvKmsSurfaceMemoryFormatU8_Y8__V8_Y8_N422:
+@@ -4162,6 +4167,8 @@
+         return NVC67E_SET_PARAMS_FORMAT_Y8___U8___V8_N420;
+     case NvKmsSurfaceMemoryFormatX2B10G10R10:
+         return NVC67E_SET_PARAMS_FORMAT_A2B10G10R10;
++    case NvKmsSurfaceMemoryFormatA2R10G10B10:
++        return NVC67E_SET_PARAMS_FORMAT_A2R10G10B10;
+     case NvKmsSurfaceMemoryFormatY8_U8__Y8_V8_N422:
+     case NvKmsSurfaceMemoryFormatU8_Y8__V8_Y8_N422:
+     case NvKmsSurfaceMemoryFormatY8___U8V8_N444:
