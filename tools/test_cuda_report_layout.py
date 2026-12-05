@@ -47,6 +47,27 @@ static void check(NSString *input, NSString *expected)
     NSCAssert([report.string isEqualToString:expected], @"Repeated layout changed the report");
 }
 
+static void checkPrivate(NSString *input, NSString *expected, NSString *slot, unsigned version)
+{
+    NSMutableAttributedString *report = [[NSMutableAttributedString alloc] initWithString:input];
+    for (NSUInteger start = 0; start < input.length;) {
+        NSRange value = [input rangeOfString:@"Metal 4" options:0 range:NSMakeRange(start,input.length-start)];
+        if (value.location == NSNotFound) break;
+        [report addAttribute:@"Column" value:@"value" range:value];
+        start = NSMaxRange(value);
+    }
+    nvmtl_insert_cuda_graphics_row(report, @"NVIDIA GeForce RTX 5080", slot, 0x2c02, version);
+    NSCAssert([report.string isEqualToString:expected], @"Unexpected private report: %@", report.string);
+    if (![input isEqualToString:expected]) {
+        NSRange versionText = [report.string rangeOfString:@"12.9（兼容接口）"];
+        NSCAssert(versionText.location != NSNotFound, @"CUDA version missing");
+        NSCAssert([[report attribute:@"Column" atIndex:versionText.location effectiveRange:NULL]
+                         isEqualToString:@"value"], @"CUDA row did not inherit the Metal value attributes");
+    }
+    nvmtl_insert_cuda_graphics_row(report, @"NVIDIA GeForce RTX 5080", slot, 0x2c02, version);
+    NSCAssert([report.string isEqualToString:expected], @"Duplicate CUDA row: %@", report.string);
+}
+
 int main(void)
 {
     @autoreleasepool {
@@ -67,6 +88,23 @@ int main(void)
 
         NSString *nested = [NSString stringWithFormat:@"%@%@  Displays:\n    Test:\tMetal 4\n", gpu, cudaRow];
         check(nested, nested);
+
+        NSString *pci = @"NVIDIA GeForce RTX 5080：\n  插槽：\tSlot-1\n  设备 ID：\t0x2c02\n  链接状态：\tLink up\n";
+        NSString *gpu5080 = @"NVIDIA GeForce RTX 5080：\n\n  插槽：\tSlot-1\n  设备 ID：\t0x2c02\n  Metal 支持：\tMetal 4\n";
+        NSString *preamble = @"NVIDIA GeForce RTX 3080：\n  插槽：\tSlot-2\n  设备 ID：\t0x2206\n  Metal 支持：\tMetal 4\n\n";
+        NSString *display = [gpu5080 stringByAppendingString:@"  显示器：\n"];
+        NSString *graphics = [gpu5080 stringByAppendingFormat:@"%@  显示器：\n", cudaRow];
+        checkPrivate(pci, pci, @"Slot-1", 12090);
+        checkPrivate(display, graphics, @"Slot-1", 12090);
+        checkPrivate(display, display, @"Slot-2", 12090);
+        checkPrivate(display, display, @"Slot-1", 0);
+        checkPrivate(display, display, @"Slot-1", 12091);
+        checkPrivate([preamble stringByAppendingString:display], [preamble stringByAppendingString:graphics], @"Slot-1", 12090);
+        NSString *duplicate = [gpu5080 stringByAppendingString:gpu5080];
+        checkPrivate(duplicate, duplicate, @"Slot-1", 12090);
+        NSString *mixed = [pci stringByAppendingString:preamble];
+        checkPrivate(mixed, mixed, @"Slot-1", 12090);
+
     }
 }
 '''
@@ -76,7 +114,7 @@ def main():
     with tempfile.TemporaryDirectory(prefix="cuda-report-layout-") as directory:
         probe = pathlib.Path(directory) / "test_cuda_report_layout"
         subprocess.run(
-            ["xcrun", "clang", "-fobjc-arc", "-framework", "Foundation",
+            ["xcrun", "clang", "-fobjc-arc", "-framework", "Foundation", "-framework", "IOKit",
              "-I", str(ROOT / "plugin"), "-x", "objective-c", "-", "-o", str(probe)],
             input=SOURCE, text=True, check=True,
         )
