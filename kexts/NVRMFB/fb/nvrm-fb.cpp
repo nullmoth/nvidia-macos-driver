@@ -5455,9 +5455,14 @@ IOReturn NVRMNVDAFramebuffer::getAttributeForConnection(IOIndex connectIndex, IO
         return kIOReturnSuccess;
     case kConnectionFlags:  if (value) *value = fInternal ? kIOConnectionBuiltIn : 0; return kIOReturnSuccess;
     case kConnectionColorModesSupported:       if (value) *value = 0x00000001; return kIOReturnSuccess;
-    case kConnectionColorDepthsSupported:      if (value) *value = 0x00000002; return kIOReturnSuccess;
-    case kConnectionControllerColorDepth:      if (value) *value = 0x00000002; return kIOReturnSuccess;
-    case kConnectionControllerDepthsSupported: if (value) *value = 0x00000002; return kIOReturnSuccess;
+    case kConnectionColorDepthsSupported:
+    case kConnectionControllerDepthsSupported:
+        if (value) *value = kIOBitsPerColorComponent8 |
+            ((maxDepth() || hdrAllowed()) ? kIOBitsPerColorComponent10 : 0);
+        return kIOReturnSuccess;
+    case kConnectionControllerColorDepth:
+        if (value) *value = fScan30 ? kIOBitsPerColorComponent10 : kIOBitsPerColorComponent8;
+        return kIOReturnSuccess;
     case kConnectionColorMode:                 if (value) *value = 0x00000001; return kIOReturnSuccess;
     case kConnectionDisplayFlags:              if (value) *value = 0; return kIOReturnSuccess;
     case kConnectionSupportsHLDDCSense:
