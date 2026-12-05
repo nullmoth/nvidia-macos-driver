@@ -26,6 +26,10 @@ Taken from upstream:
   the previous fork release. `NVIDIAShared.bundle` (NVIDIA's closed compiler libraries,
   used only by the `NVMTL_VENDOR_COMPILER` developer switch) is no longer shipped.
   `install.sh` backs up and removes an installed copy; rollback restores it.
+- Wine/NVK: driver packages bundle only DXVK 3.2 with the HUD fix (`3.2+nvk-hud`,
+  `d3d11.dll` `8e8430c9…`, `dxgi.dll` `b0123f58…`). Staging and packaging refuse plain
+  3.2 and 3.1.1-nvk.1. Build the provider from the patched provider or from the pinned
+  `dxvk-3.2-hud-x64.tar.gz` archive (`nvk/wine-macos/README.md`).
 
 Retained from the fork:
 

@@ -21,6 +21,11 @@ from package_layout import ZINK_REPORTS
 
 class PackageZinkTests(unittest.TestCase):
     def setUp(self):
+        # The frontend-only fixture has no DXVK pair; the HUD pin itself is tested in test_stage_package.py.
+        self.dxvk_checked = []
+        dxvk = patch.object(pkg.base_tools, 'require_release_dxvk', self.dxvk_checked.append)
+        dxvk.start()
+        self.addCleanup(dxvk.stop)
         self.temp = tempfile.TemporaryDirectory(prefix='zink package test ')
         self.root = Path(self.temp.name).resolve()
         self.base = self.root / 'base'
@@ -118,9 +123,22 @@ class PackageZinkTests(unittest.TestCase):
         if args[0] == 'sw_vers': return '26.7.1\n'
         return ''
 
-    def stage(self, native_gld=False):
-        with patch.object(pkg, 'run', side_effect=self.fake_run):
+    def stage(self, native_gld=False, release_dxvk=None):
+        check = release_dxvk or self.dxvk_checked.append
+        with patch.object(pkg, 'run', side_effect=self.fake_run), patch.object(pkg.base_tools, 'require_release_dxvk', check):
             return pkg.stage(self.base, self.zink, self.out, native_gld=native_gld, webkit_fixup_build=self.webkit)
+
+    def test_packaging_requires_the_release_dxvk_pair(self):
+        self.stage()
+        self.assertEqual(self.dxvk_checked, [self.base / pkg.BASE_RUNTIME / 'wine'])
+
+    def test_packaging_stops_without_the_release_dxvk_pair(self):
+        def refuse(provider):
+            raise ValueError('the Wine/NVK provider must bundle DXVK 3.2 with the HUD fix')
+        with self.assertRaisesRegex(ValueError, 'HUD fix'):
+            self.stage(release_dxvk=refuse)
+        self.assertFalse(self.out.exists())
+        self.unchanged()
 
     def unchanged(self):
         self.assertEqual(self.original, self.snapshot(self.base))

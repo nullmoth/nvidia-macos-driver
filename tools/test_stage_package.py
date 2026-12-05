@@ -27,6 +27,10 @@ SPEC.loader.exec_module(STAGE)
 
 class StagePackage(unittest.TestCase):
     def setUp(self):
+        # Fixture DLLs cannot carry the pinned HUD hashes; accept the fixture's DXVK identity here and test the
+        # release requirement itself in test_release_dxvk_requires_the_hud_pair.
+        self.addCleanup(setattr, STAGE, "RELEASE_DXVK_VERSIONS", STAGE.RELEASE_DXVK_VERSIONS)
+        STAGE.RELEASE_DXVK_VERSIONS = STAGE.RELEASE_DXVK_VERSIONS + ("3.1.1+nvk-shared-fallback",)
         self.temp = tempfile.TemporaryDirectory(prefix="nullmoth stage tests ")
         self.root = Path(self.temp.name).resolve()
         self.base = self.root / "upstream pkgroot"
@@ -601,6 +605,24 @@ class StagePackage(unittest.TestCase):
             self.stage()
         self.assertFalse(self.output.exists())
         self.assert_unchanged()
+
+    def test_release_dxvk_requires_the_hud_pair(self):
+        runtime = self.wine_runtime()
+        STAGE.RELEASE_DXVK_VERSIONS = (STAGE.DXVK_32_HUD_PACKAGE["version"],)
+        with self.assertRaisesRegex(ValueError, "DXVK 3.2 with the HUD fix"):
+            STAGE.require_release_dxvk(runtime)
+        fields = json.loads((runtime / "nvk-wine-runtime.json").read_text())
+        for identity in ({"version": "3.2", "modified": False},
+                         {**{k: STAGE.DXVK_32_HUD_PACKAGE[k] for k in ("version", "archive_sha256",
+                             "source_revision", "upstream_revision")}, "modified": True,
+                          "patch": "dxvk/source-changes.patch", "build_record": "DXVK-BUILD.json",
+                          "packaging_revision": STAGE.DXVK_32_HUD_PACKAGE["source_revision"]}):
+            fields["dxvk"] = identity
+            (runtime / "nvk-wine-runtime.json").write_text(json.dumps(fields))
+            # plain 3.2 is refused by version; the HUD identity with other DLL bytes by its pinned hashes
+            with self.assertRaisesRegex(ValueError, "HUD"):
+                STAGE.require_release_dxvk(runtime)
+        self.assertEqual(STAGE.RELEASE_DXVK_VERSIONS, ("3.2+nvk-hud",))
 
     def test_wine_runtime_must_support_sequoia_and_have_matching_alias(self):
         runtime = self.wine_runtime(renderer=b"MINOS26")

@@ -47,7 +47,9 @@ the repositories and artifacts that need changing.
 3. Keep `/Library/GPUBundles/nvmtl/wine` as the driver-owned Wine/NVK provider and DXVK source.
    Preserve its setup/rollback helper and the separate Minecraft runtime. A DXVK update must
    refresh both DLLs, provider identity/hashes, source/license records and checksums together,
-   and produce a matching driver release. Coordinate a YAAGL update only when its consumer
+   and produce a matching driver release. Until a newer qualified pair replaces it, every driver
+   release bundles DXVK 3.2 with the HUD fix (`nvk/wine-macos/dxvk-3.2-hud.patch`); the package
+   builder refuses any other pair. Coordinate a YAAGL update only when its consumer
    contract or launcher behavior changes.
 4. YAAGL continues to use that installed provider by default. Its archives contain launchers
    only: Wine downloads during setup, while NVK and DXVK come from the driver. Preserve this

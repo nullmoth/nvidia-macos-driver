@@ -18,7 +18,7 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO / "nvk/wine-macos"))
-from component_packages import dxvk_records
+from component_packages import DXVK_32_HUD_PACKAGE, dxvk_records
 
 PLUGIN = Path("Library/GPUBundles/NVMTLDriver.bundle")
 RUNTIME = Path("Library/GPUBundles/nvmtl")
@@ -41,6 +41,9 @@ MODESET_ABI = b"nvrm-modeset-abi:620.70.06:130:1088:4228\0"
 # The published v3.0.5 core was verified to read these fields at the matching
 # offsets. Its binary predates the embedded ABI marker.
 V305_NVRM_SHA256 = "d9de450b312982a72add805eb64ef11f29e5ed62624de5c2bab5ad189f77da0e"
+# Driver packages bundle only the qualified DXVK 3.2 pair with the HUD fix (nvk/wine-macos/dxvk-3.2-hud.patch).
+# dxvk_records() pins its DLL and patch hashes; plain 3.2 lost the HUD and 3.1.1-nvk.1 is the older pair.
+RELEASE_DXVK_VERSIONS = (DXVK_32_HUD_PACKAGE["version"],)
 
 
 def require(condition, message):
@@ -406,6 +409,18 @@ def validate_wine_frontend(root, record_name="FRONTEND-BUILD.json"):
     return record
 
 
+def require_release_dxvk(provider):
+    fields = json.loads((provider / "nvk-wine-runtime.json").read_text(encoding="utf-8"))
+    identity = fields.get("dxvk") if isinstance(fields.get("dxvk"), dict) else {}
+    files = fields.get("files") if isinstance(fields.get("files"), dict) else {}
+    require(identity.get("version") in RELEASE_DXVK_VERSIONS,
+            "the Wine/NVK provider must bundle DXVK 3.2 with the HUD fix, not " + repr(identity.get("version")))
+    dxvk_records(identity, files)
+    for name in ("dxvk/x64/d3d11.dll", "dxvk/x64/dxgi.dll", "dxvk/source-changes.patch"):
+        regular(provider / name)
+        require(digest(provider / name) == files.get(name), "DXVK HUD pair hash mismatch: " + name)
+
+
 def validate_wine_runtime(root, checker):
     require(root.is_dir() and not root.is_symlink(), "missing Wine/NVK provider directory")
     validate_links(root.resolve())
@@ -451,6 +466,7 @@ def validate_wine_runtime(root, checker):
                 "unexpected Wine/NVK provider artifact: " + name)
         regular(root / relative)
         require(digest(root / relative) == sha, "Wine/NVK hash mismatch: " + name)
+    require_release_dxvk(root)
     require(fields.get("entry", {}).get("path") == "lib/libnvk_wine.dylib"
             and fields.get("renderer", {}).get("path") == "lib/libnvk_renderer.dylib",
             "unexpected Wine/NVK library paths")
@@ -553,6 +569,7 @@ def stage(args):
     wine_files = validate_wine_runtime(wine, base / "nullmoth-runtime-check") if wine else ()
     if not wine and (base / WINE).exists():
         validate_wine_frontend(base / WINE)
+        require_release_dxvk(base / WINE)
     video = getattr(args, "video_runtime", None)
     if video:
         video = video.resolve(strict=True)
