@@ -46,7 +46,7 @@ the instructions below continue to use the verified D3D11 route.
 1. Install the matching driver and extract [YAAGL NVK](https://github.com/HighDelay/yaagl-nvk/releases).
 2. Open the game's supplied Start command; use the NVIDIA NVK backend.
 3. For ZZZ, Settings → Game exposes **D3D12 (vkd3d-proton)** and **DLSS support**
-   separately. Both default off. Enabling DLSS requires D3D12 and an RTX GPU;
+   separately. Both default off. YAAGL's DLSS setting requires D3D12 and an RTX GPU;
    select the actual DLSS quality inside the game. The launcher installs the
    matching components in its private prefix and registers NGX with backups.
 4. Settings → General → **DXVK / NVK HUD** controls the overlay on the next
@@ -298,6 +298,22 @@ env WINEPREFIX="$nvk_prefix" \
   VKD3D_CONFIG=nodxr WINE_NVK_HUD=fps,frametimes DXVK_HUD=0 \
   "$nvk_wine" ./Game.exe
 ```
+
+For a **D3D11 game**, `install-d3d12` is not needed. The DXVK pair from the
+standard setup plus `install-dlss` is enough. Omit the D3D12 DLLs and
+`VKD3D_CONFIG` from the launch:
+
+```sh
+env WINEPREFIX="$nvk_prefix" \
+  DYLD_LIBRARY_PATH="$nvk_runtime/lib" \
+  WINEDLLOVERRIDES='d3d11,dxgi,nvapi64,nvngx,_nvngx=n' \
+  DXVK_ENABLE_NVAPI=1 WINE_NVK_EXPERIMENTAL=dlss \
+  "$nvk_wine" ./Game.exe
+```
+
+D3D11 DLSS SR passed the bounded probe but has not been tested in a game. A
+game that shuts NGX down before closing may crash on exit; see
+[status](README.md#d3d12-and-dlss).
 
 Then enable DLSS and choose its quality in the game. `WINE_NVK_EXPERIMENTAL`
 reaches Wine child processes and is forwarded to Mesa before it initializes.

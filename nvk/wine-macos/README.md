@@ -27,7 +27,9 @@ CPU, but currently waits on the CPU for each presentation copy to finish.
   the installed driver provider and downloads the pinned Wine build on setup.
   The full-bundle developer builder below remains available for offline probes.
 - D3D11, with optional D3D12/DLSS in the 2.6.4 Wine/NVK provider or newer.
-  Older D3D11-only providers reject requests for the newer features.
+  Older D3D11-only providers reject requests for the newer features. DLSS SR
+  also works in D3D11 through DXVK with the 3.2-nvk provider; see
+  [D3D12 and DLSS](#d3d12-and-dlss).
 
 On RTX 2060 SUPER / Tahoe 26.7.1, real Windows Vulkan GPU readback and window
 presentation, two-window presentation, and a textured D3D11/DXVK probe passed.
@@ -137,6 +139,15 @@ ZZZ DLSS Quality and the native HUD. DLSSG is not blanket-blocked: the game and
 libraries keep their GPU checks. Frame generation, ray tracing, other GPUs,
 commercial CrossOver and sustained sessions remain unqualified. No speedup
 is claimed.
+
+D3D11 games can use DLSS SR through DXVK and DXVK-NVAPI, without vkd3d-proton.
+The D3D11 probe evaluated the same three 320×180 → 640×360 frames and checked
+4,680 colour values with no mismatches. It ran on RTX 2060 SUPER / Tahoe 26.7.3
+with the 3.2-nvk provider, YAAGL Wine 11.0-1 and a game's `nvngx_dlss.dll`.
+**Known issue:** after `NVSDK_NGX_D3D11_Shutdown1`, releasing the D3D11 device
+faults in a Wine worker thread's exit cleanup. A game that shuts NGX down
+before closing may therefore crash on exit. The D3D12 path does not show this.
+No D3D11 game has been tested with DLSS yet.
 
 The D3D12 HUD is a 224×44 cached bitmap copied by the GPU. A small CPU upload
 refreshes it up to four times per second; no game-frame CPU readback is added.

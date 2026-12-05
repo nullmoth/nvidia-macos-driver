@@ -147,8 +147,16 @@ this repository. Use `--project --evaluate` in a disposable prefix with the
 matched NGX/NVAPI DLLs, the game's original feature DLL and native DLSS flags.
 The probe uses a diagnostic project ID, not a registered game's identity.
 
+`ngx_probe_d3d11.cpp` runs the same test through D3D11, DXVK and DXVK-NVAPI.
+Link it with that object and `-ld3d11 -ldxgi -ldxguid -luser32 -lole32`. Run it
+in a prefix with the DXVK pair and `install-dlss`, using
+`WINEDLLOVERRIDES='d3d11,dxgi,nvapi64,nvngx,_nvngx=n'`. `--no-shutdown` skips
+`NVSDK_NGX_D3D11_Shutdown1`. After that call, releasing the device faulted in a
+Wine worker thread's exit with Wine 11.0-1; the evaluation itself passed.
+
 The three-frame DLSS SR test passed 320×180 → 640×360 with 4,680 checked colour
-values and no mismatches. It tests constant regions and an edge, not temporal
+values and no mismatches. The D3D11 run matched on RTX 2060 SUPER / Tahoe 26.7.3
+with the 3.2-nvk provider and DLSS SDK 310.9.16 headers. It tests constant regions and an edge, not temporal
 quality or a performance gain. `streamline_probe.cpp` separately checks the
 game's public Streamline initialization and feature requirements; its plugin
 path is supplied on the command line. Neither probe qualifies DLSSG.
