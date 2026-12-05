@@ -192,6 +192,9 @@ def stage(base, zink, output, components=None, native_gld=False, records=None, w
         payload = Path(temp) / 'pkgroot'
         copy_bundle(base, payload)
         shutil.copy2(ROOT / 'docs/GPU-UTILIZATION.md', payload / 'GPU-UTILIZATION.md')
+        # Guides from this checkout; organize() moves them into Guides/ (older bases only inherited stale copies).
+        shutil.copy2(ROOT / 'video/INSTALL.md', payload / 'VIDEO-CODECS.md')
+        shutil.copy2(ROOT / 'docs/NOTEBOOK-TGP.md', payload / 'NOTEBOOK-TGP.md')
         audio_identity = stage_optional_audio(payload)
         amd_panel_identity = stage_amd_panel(payload, Path(temp)/'amd-panel')
         keeper = payload/'Optional/Panel-Brightness'

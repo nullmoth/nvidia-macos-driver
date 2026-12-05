@@ -18,6 +18,7 @@ GUIDES = {
     Path('VIDEO-CODECS.md'): 'Video-codecs.md',
     Path('METALFX-DLSS.md'): 'MetalFX-DLSS.md',
     Path('GPU-UTILIZATION.md'): 'GPU-Utilization.md',
+    Path('NOTEBOOK-TGP.md'): 'Notebook-TGP.md',
     ZINK / 'ZINK-OPENGL.md': 'Zink-OpenGL.md',
 }
 GUIDE_SOURCES = {
@@ -27,6 +28,7 @@ GUIDE_SOURCES = {
     Path('VIDEO-CODECS.md'): Path('video/INSTALL.md'),
     Path('METALFX-DLSS.md'): Path('docs/METALFX-DLSS.md'),
     Path('GPU-UTILIZATION.md'): Path('docs/GPU-UTILIZATION.md'),
+    Path('NOTEBOOK-TGP.md'): Path('docs/NOTEBOOK-TGP.md'),
     ZINK / 'ZINK-OPENGL.md': Path('docs/ZINK-OPENGL.md'),
 }
 ZINK_REPORTS = (
