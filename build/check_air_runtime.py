@@ -25,6 +25,12 @@ def check(path):
     extra = [n for n in names if not n.startswith("_LLVM")]
     if extra:
         raise ValueError("AIR runtime exports internal symbols: " + ", ".join(extra[:3]))
+    # Only the system and the runtime's own folder: a library from the build Mac's package manager is missing elsewhere.
+    linked = subprocess.check_output(["otool", "-L", str(path)], text=True).splitlines()[1:]
+    outside = [line.split()[0] for line in linked if line.strip()
+               and not line.split()[0].startswith(("/usr/lib/", "/System/Library/", "@loader_path/"))]
+    if outside:
+        raise ValueError("AIR runtime links libraries outside the system: " + ", ".join(outside))
     fixups = subprocess.check_output(["xcrun", "dyld_info", "-fixups", str(path)], text=True)
     # Hidden exports alone do not repair a previously linked dylib's weak-bind records.
     if re.search(r"<weak-def-coalesce>/.*(?:4llvm|5polly)", fixups):

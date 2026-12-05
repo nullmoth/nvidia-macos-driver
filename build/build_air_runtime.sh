@@ -27,7 +27,12 @@ cp "$OUT/deps/libzstd.1.dylib" "$OUT/lib/"
 # RTLD_LOCAL does not isolate these weak C++ definitions from Apple's LLVM in the dyld shared cache. Restrict exports
 # at link time so LLVM's internal calls bind to its own implementation, regardless of which library was loaded first.
 # Editing the symbol table of an already linked dylib is insufficient: its dyld fixups and export trie also matter.
+# zlib is the system's (/usr/lib/libz.1.dylib through the SDK stub). Without the explicit path CMake prefers a package
+# manager's copy on the build Mac (/opt/local, /usr/local, /opt/homebrew), and the runtime then fails to load elsewhere.
+SDK=$(xcrun --show-sdk-path)
 "$CMAKE" -G Ninja -S "$SRC" -B "$OUT" \
+  -DCMAKE_IGNORE_PREFIX_PATH="/opt/local;/usr/local;/opt/homebrew" \
+  -DZLIB_INCLUDE_DIR="$SDK/usr/include" -DZLIB_LIBRARY="$SDK/usr/lib/libz.tbd" \
   -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER="$(xcrun --find clang)" -DCMAKE_CXX_COMPILER="$(xcrun --find clang++)" \
   -DCMAKE_MAKE_PROGRAM="$(command -v "$NINJA")" -DCMAKE_OSX_ARCHITECTURES=x86_64 -DCMAKE_OSX_DEPLOYMENT_TARGET=15.0 \
   -DLLVM_BUILD_LLVM_DYLIB=ON -DLLVM_LINK_LLVM_DYLIB=OFF \

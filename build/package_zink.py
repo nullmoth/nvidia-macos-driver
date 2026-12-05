@@ -402,6 +402,7 @@ def stage(base, zink, output, components=None, native_gld=False, records=None, w
                     'native_cgl_os_build': (runtime / 'cgl-os-build.txt').read_text().strip()}
         # Keep detailed source/validation records outside the installable tree.
         organized = Path(temp) / 'build-records'
+        validate_linkage(payload)
         organize(payload, organized, identity)
         for major in ('15', '26'):
             plist = plistlib.loads((payload / 'Library/NullMoth/kexts' / major / 'NVAccel.kext/Contents/Info.plist').read_bytes())
@@ -415,6 +416,28 @@ def stage(base, zink, output, components=None, native_gld=False, records=None, w
         os.rename(organized, records)
         os.rename(payload, output)
     return output
+
+
+MACHO_MAGIC = {b'\xcf\xfa\xed\xfe', b'\xce\xfa\xed\xfe', b'\xca\xfe\xba\xbe'}
+LINK_ALLOWED = ('/usr/lib/', '/System/Library/', '@loader_path/', '@rpath/', '@executable_path/',
+                '/Library/GPUBundles/', '/Library/NullMoth/')
+
+
+def validate_linkage(payload):
+    """Refuse programs that load a library from the build Mac (MacPorts, Homebrew, build or cache folders)."""
+    problems = []
+    for path in sorted(payload.rglob('*')):
+        if not path.is_file() or path.is_symlink():
+            continue
+        with path.open('rb') as stream:
+            if stream.read(4) not in MACHO_MAGIC:
+                continue
+        for line in run('otool', '-L', path).splitlines()[1:]:
+            name = line.strip().split(' (')[0]
+            if name and not name.startswith(LINK_ALLOWED):
+                problems.append(f'{path.relative_to(payload)} -> {name}')
+    if problems:
+        raise ValueError('libraries load from outside the system and the package: ' + '; '.join(problems[:10]))
 
 
 def archive_identity(info):

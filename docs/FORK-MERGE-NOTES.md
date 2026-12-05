@@ -30,6 +30,9 @@ Taken from upstream:
   `d3d11.dll` `8e8430c9…`, `dxgi.dll` `b0123f58…`). Staging and packaging refuse plain
   3.2 and 3.1.1-nvk.1. Build the provider from the patched provider or from the pinned
   `dxvk-3.2-hud-x64.tar.gz` archive (`nvk/wine-macos/README.md`).
+- Linkage: the AIR runtime links the SDK's system zlib, never a package manager's
+  copy on the build Mac. `check_air_runtime.py` and `package_zink.py` refuse any
+  packaged program that loads a library from outside the system or the package.
 
 Retained from the fork:
 

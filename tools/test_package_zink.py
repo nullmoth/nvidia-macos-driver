@@ -128,6 +128,20 @@ class PackageZinkTests(unittest.TestCase):
         with patch.object(pkg, 'run', side_effect=self.fake_run), patch.object(pkg.base_tools, 'require_release_dxvk', check):
             return pkg.stage(self.base, self.zink, self.out, native_gld=native_gld, webkit_fixup_build=self.webkit)
 
+    def test_linkage_refuses_libraries_from_the_build_mac(self):
+        root = self.root / 'linkage'
+        lib = root / 'Library/GPUBundles/x/libx.dylib'
+        lib.parent.mkdir(parents=True)
+        lib.write_bytes(b'\xcf\xfa\xed\xfe' + bytes(28))
+        (root / 'notes.txt').write_text('not Mach-O')
+        good = f'{lib}:\n\t@loader_path/libx.dylib (x)\n\t/usr/lib/libz.1.dylib (x)\n\t/System/Library/Frameworks/Metal.framework/Metal (x)\n'
+        with patch.object(pkg, 'run', return_value=good):
+            pkg.validate_linkage(root)
+        for bad in ('/opt/local/lib/libz.1.dylib', '/usr/local/lib/libzstd.1.dylib', '/Users/builder/out/libLLVM.dylib'):
+            with patch.object(pkg, 'run', return_value=good + f'\t{bad} (x)\n'):
+                with self.assertRaisesRegex(ValueError, 'outside the system'):
+                    pkg.validate_linkage(root)
+
     def test_packaging_requires_the_release_dxvk_pair(self):
         self.stage()
         self.assertEqual(self.dxvk_checked, [self.base / pkg.BASE_RUNTIME / 'wine'])
