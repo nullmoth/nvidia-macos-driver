@@ -232,6 +232,7 @@ static void nvmtl_alloc_failed(const char *what) {
 @interface NVMTLDevice : MTLIOAccelDevice <MTLDevice, MTLDeviceSPI>
 @end
 #import "NVMTLObjects.h"
+#import "NVMTLSystemInformation.m"
 static void nvmtl_photobooth_install(void);
 static void nvmtl_webkit_install(void);
 #import "NVMTLLibraryLoad.h"
@@ -990,6 +991,7 @@ static uint64_t nvmtl_rt_gate_working_set(uint64_t ws)
 @implementation NVMTLDevice
 @dynamic depth24Stencil8PixelFormatSupported, headless, location, locationNumber, lowPower, maxArgumentBufferSamplerCount, maxTransferRate, peerCount, peerGroupID, peerIndex, registryID, removable, sparseTileSizeInBytes, supportsPlacementSparse;
 + (void)load {
+    nvmtl_install_cuda_report_layout();
     char me[1200], ts[40] = "?"; time_t now = time(NULL); struct tm tm;
     if (localtime_r(&now, &tm)) strftime(ts, sizeof ts, "%Y-%m-%dT%H:%M:%S%z", &tm);
     nvlog("NVMTLDevice +load in pid %d (static class, image-owned) image %s at %s", getpid(),
