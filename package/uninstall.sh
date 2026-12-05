@@ -265,6 +265,12 @@ if [ -f "$KC" ]; then
 fi
 REMOVING=0
 rm -rf "$RB"
+# State the installer and its start-up jobs write that no rollback needs: the recorded macOS major, the "previous driver
+# restored" marker, the two job logs, and the boot guard's WindowServer loop counter in NVRAM. Left behind they made a
+# removed driver look half installed. Never touched: /Library/NullMoth/backup-* (the pre-install copies the user may still
+# want) and gpu-userland (another product's drivers).
+rm -f /Library/NullMoth/os-major /Library/NullMoth/driver-restored /Library/NullMoth/bootguard.log /Library/NullMoth/lastgood.log
+nvram -d 7C436110-AB2A-4BBB-A880-FE41995C9F82:nullmoth-ws-loop 2>/dev/null || true
 if [ -f /Library/NullMoth/backlight_keeper.sh ]; then
   launchctl bootout system/com.nullmoth.backlight 2>/dev/null || true
   rm -f /Library/NullMoth/backlight_keeper.sh /Library/NullMoth/backlight.level /Library/LaunchDaemons/com.nullmoth.backlight.plist

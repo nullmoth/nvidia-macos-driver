@@ -31,6 +31,8 @@ Changes made here, in this order of importance:
                    because clc96f.h documents no GPGet word;
                  - vt/: card kinds for Blackwell (H.264 decoder only) and TU10x / TU116 (decoders only), by PCI device ID.
                  Not run on a card yet. Nothing registers on these cards unless NVMTL_NVENCVT names the process or is 1.
+                 Blackwell AV1 and VP9 decode, opt-in with NVENCVT_BLACKWELL_AV1DEC=1 (src/nvdec_class.h, tools/test_nvdec_class.py):
+                 class 0xcfb0 accepted by the AV1 gate, and the AV1 and VP9 planes read in Blackwell's block layout. Not run on a card.
 
 Where upstream's own facts come from (read before calling this library clean of NVIDIA's closed driver): the decoders'
 picture setups are open-gpu-doc's nvdec_drv.h. The ENCODERS' per-picture control blocks (src/h264enctmpl.h,

@@ -36,6 +36,17 @@ static inline unsigned long long nvrmApertureBytes(unsigned pitch, unsigned heig
     const unsigned long long spare = owned - need;
     return need + (spare < 128 ? spare : 128);
 }
+// The flip latch mode in effect. `setting` is the debug.nvrmfb_flip_latch value (1 = wait for every flip). From 143 Hz
+// (a period of 7 ms or less) the wait costs about half the frame in upstream field reports: 2.08 ms of a 4.17 ms 240 Hz
+// frame (#300), 3.57 ms of a 6.06 ms 165 Hz frame (#424), 2.6 ms average at 240 Hz (#603). So with `autoDefer` set a
+// setting of 1 becomes 2: the flip is verified at the head of the next submit instead, still before its predecessor's
+// surface can be reused. 120 Hz and slower keep the synchronous wait. An explicit 0 or 2 is never changed;
+// debug.nvrmfb_flip_latch_auto=0 restores the wait at every rate. Surround commits always wait (see submitConfig).
+static inline int nvrmFlipLatchMode(int setting, int autoDefer, unsigned long long periodNs)
+{
+    if (setting == 1 && autoDefer && periodNs && periodNs <= 7000000ull) return 2;
+    return setting;
+}
 
 // ---- Variable refresh rate (adaptive sync) ----
 // IOGraphics' model, from its public types: a display's IODisplayTimingRange carries kIORangeSupportsVRR, each detailed timing

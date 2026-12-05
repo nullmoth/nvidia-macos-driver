@@ -229,15 +229,10 @@ impl Emitter {
         if !matches!(object_ty, LlType::Ptr(_)) {
             return Ok(false);
         }
-        let leaf = if local_pointer_field_pointee(pointee) {
-            None
-        } else {
-            match first_field_pointer_leaf(pointee) {
-                Some((_, leaf)) => Some(leaf.clone()),
-                None => return Ok(false),
-            }
-        };
-        let pointee = leaf.as_ref().unwrap_or(pointee);
+        // Only a local pointer field, or a structure whose first field leads to a pointer, is stored this way.
+        if !local_pointer_field_pointee(pointee) && first_field_pointer_leaf(pointee).is_none() {
+            return Ok(false);
+        }
         let Some(key) = self.local_pointer_field_key(ptr)? else {
             return Ok(false);
         };

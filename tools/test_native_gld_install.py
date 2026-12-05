@@ -14,8 +14,9 @@ class NativeGLDInstall(Install):
     def setUpClass(cls):
         super().setUpClass()
         # Runtime qualification is mocked, as in the shared installer fixture.
+        # the shared fixture's guard also accepts the release-marked NVMTLDriver; add the GLD executable beside it
         cls.guard.write_text(cls.guard.read_text().replace(
-            '*.dylib)', '*.dylib|*/Contents/MacOS/NVKZinkGLDriver)'))
+            '*.dylib|', '*.dylib|*/Contents/MacOS/NVKZinkGLDriver|', 1))
 
     def setUp(self):
         super().setUp()

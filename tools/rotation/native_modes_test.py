@@ -25,6 +25,7 @@ fixture = r'''
 #include <initializer_list>
 #include "nvrm-rotation.h"
 #include "nvrm-fb-safety.h"
+#include "nvrmfb_scaled_desktop.h"
 #define detailedTimingModeID __reservedA[0]
 using NvU32=uint32_t;using NvU64=uint64_t;
 enum {kModeId=1};
@@ -60,7 +61,7 @@ struct NVRMNVDAFramebuffer{
  static const unsigned kMaxMacTimings=224;
  IODetailedTimingInformationV2 fDT[256]{},fCurDT{};
  IODisplayModeID fCurId=1;UInt32 fTransform=0,fCurTransform=0;
- NvU32 fW=1920,fH=1080,fRasterW=1920,fRasterH=1080,fBootW=1920,fBootH=1080,fScalerMaxW=7680,fScalerMaxH=4320;
+ NvU32 fW=1920,fH=1080,fRasterW=1920,fRasterH=1080,fBootW=1920,fBootH=1080,fScalerMaxW=7680,fScalerMaxH=4320,fPanelW=0,fPanelH=0;
  NvU32 fPitch=7680,fBootPitch=7680,fPitchAlign=256;
  UInt16 fEdidMmW=480,fEdidMmH=270;NvKmsKapiDisplayMode fMode{},fBootMode{};Kms kms,*fKms=&kms;
  void *fDev=this;unsigned fDisplay=1,publishes=0,switches=0,audioRefreshes=0;

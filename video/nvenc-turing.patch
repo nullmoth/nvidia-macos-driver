@@ -308,10 +308,32 @@ index a11a93a..3ea6360 100644
      if ((unsigned)d->width > d->maxW || (unsigned)d->height > d->maxH) { fprintf(stderr, "vp8dec: %dx%d is larger than the session\n", d->width, d->height); return -1; }
      const int surf = free_surface(d);
 diff --git a/vt/nvencvt.c b/vt/nvencvt.c
-index 8b25172..77be430 100644
+index 8b25172..3b016ab 100644
 --- a/vt/nvencvt.c
 +++ b/vt/nvencvt.c
-@@ -66,7 +66,7 @@ static FILE *gLogF;   // NVENCVT_LOG: stderr; flag file /tmp/nvencvt.log (apps s
+@@ -10,6 +10,21 @@
+ #include "rm.h"
+ #include "ctrl/ctrl0080/ctrl0080gpu.h"
+ #include "clc9b7.h"
++// Upstream 3.2 (#550) keeps this in vt/nvencvt_engine.h; the fork overlay carries it inline.
++// Which NVENC engine a new encode session opens first, and what is remembered when an engine cannot be opened.
++// A card can have one NVENC, and it is not always instance 0: floor-swept boards keep a single engine that the
++// resource manager numbers 1, so asking it for engine 0 fails at the channel allocation (object not found).
++// Pure, so tools/test_nvencvt_engine_fallback.py runs it on the host.
++
++// use[e]: active sessions on engine e in this process. failed[e]: engine e could not be opened while the other one could.
++// The engine with fewer sessions wins (a second session runs on the other engine in parallel); an engine known to be
++// unusable is never chosen while the other one is not.
++static inline int nvencvt_engine_choose(const int use[2], const int failed[2])
++{
++    if (failed[0] && !failed[1]) return 1;
++    if (failed[1] && !failed[0]) return 0;
++    return use[1] < use[0] ? 1 : 0;
++}
+ #include <CoreFoundation/CoreFoundation.h>
+ #include <IOKit/IOKitLib.h>
+ #include <CoreMedia/CoreMedia.h>
+@@ -66,7 +81,7 @@ static FILE *gLogF;   // NVENCVT_LOG: stderr; flag file /tmp/nvencvt.log (apps s
  #define LOG(...) do { if (gLog) { FILE *lf_ = gLogF ? gLogF : stderr; fprintf(lf_, "nvencvt: " __VA_ARGS__); fputc('\n', lf_); fflush(lf_); } } while (0)
  
  enum { VT_MAX_B = 3 };
@@ -320,7 +342,52 @@ index 8b25172..77be430 100644
  extern int gNvencvtGpu;                               // which of them (set by NVEncVT_Register)
  
  typedef struct {
-@@ -887,7 +887,8 @@ static int gpu_nvenc_kind(void)
+@@ -152,6 +167,7 @@ static void stats_print(State *s)
+ }
+ 
+ static int gEngineUse[2];   // active sessions per NVENC engine in this process (guarded by gEngineLock)
++static int gEngineFailed[2];   // an engine that would not open while the other one did (guarded by gEngineLock)
+ static pthread_mutex_t gEngineLock = PTHREAD_MUTEX_INITIALIZER;
+ 
+ static State *state(VTVideoEncoderRef e) { return *(State **)CMBaseObjectGetDerivedStorage(e); }
+@@ -475,17 +491,19 @@ static OSStatus open_encoder(State *s)
+     c.depth = getenv("NVENCVT_DEPTH") ? atoi(getenv("NVENCVT_DEPTH")) : 2;   // frames in flight
+     // the engine with fewer sessions in this process (a second session runs on NVENC1, in parallel)
+     pthread_mutex_lock(&gEngineLock);
+-    c.engine = gEngineUse[1] < gEngineUse[0] ? 1 : 0;
++    c.engine = nvencvt_engine_choose(gEngineUse, gEngineFailed);
+     if (getenv("NVENCVT_ENGINE")) c.engine = atoi(getenv("NVENCVT_ENGINE")) & 1;
+     gEngineUse[c.engine]++; s->engine = c.engine;
+     pthread_mutex_unlock(&gEngineLock);
+     int eo = enc_open(&s->enc, &c);
+-    if (eo && c.engine == 1) {   // one NVENC only (GTX 1650, RTX 4060): the second session shares NVENC0
++    if (eo) {   // one NVENC only (GTX 1650, RTX 4060): it may be instance 0 or instance 1, so try the other one
++        const int first = c.engine, other = first ^ 1;
+         enc_close(&s->enc);
+-        LOG("no NVENC1: on NVENC0");
+-        pthread_mutex_lock(&gEngineLock); gEngineUse[1]--; gEngineUse[0]++; pthread_mutex_unlock(&gEngineLock);
+-        c.engine = 0; s->engine = 0;
++        LOG("no NVENC%d: on NVENC%d", first, other);
++        pthread_mutex_lock(&gEngineLock); gEngineUse[first]--; gEngineUse[other]++; pthread_mutex_unlock(&gEngineLock);
++        c.engine = other; s->engine = other;
+         eo = enc_open(&s->enc, &c);
++        if (!eo) { pthread_mutex_lock(&gEngineLock); gEngineFailed[first] = 1; pthread_mutex_unlock(&gEngineLock); }
+     }
+     if (eo) {
+         enc_close(&s->enc);
+@@ -559,7 +577,10 @@ static void emit(State *s, VTEncoderFrameRef frame, CMTime pts, CMTime dur, CMTi
+     if (!st) {
+         CFArrayRef att = CMSampleBufferGetSampleAttachmentsArray(sb, true);
+         CFMutableDictionaryRef a = (CFMutableDictionaryRef)CFArrayGetValueAtIndex(att, 0);
+-        CFDictionarySetValue(a, kCMSampleAttachmentKey_NotSync, fr->idr ? kCFBooleanFalse : kCFBooleanTrue);
++        // Apple's encoders mark only the frames that are NOT keyframes (NotSync = true) and leave the key absent on a keyframe.
++        // Setting it to false on a keyframe made apps that look for the key's absence (remote-desktop clients, #388 #358) never
++        // find one.
++        if (!fr->idr) CFDictionarySetValue(a, kCMSampleAttachmentKey_NotSync, kCFBooleanTrue);
+         CFDictionarySetValue(a, kCMSampleAttachmentKey_DependsOnOthers, fr->idr ? kCFBooleanFalse : kCFBooleanTrue);
+         if (s->bf && !s->av1) CFDictionarySetValue(a, kCMSampleAttachmentKey_IsDependedOnByOthers, b ? kCFBooleanFalse : kCFBooleanTrue);
+     }
+@@ -887,7 +908,8 @@ static int gpu_nvenc_kind(void)
      if (rm_open(&rm)) { LOG("no NVIDIA RM device"); return GPU_NONE; }
      const NvU32 cls = rm_class(&rm, RM_CLS_NVENC);
      rm_close(&rm);
@@ -330,7 +397,7 @@ index 8b25172..77be430 100644
  }
  
  static OSStatus register_one(FourCharCode codec, CFStringRef id, CFStringRef name, int rating)
-@@ -931,20 +932,38 @@ static void card_name_from(io_object_t d)
+@@ -931,20 +953,38 @@ static void card_name_from(io_object_t d)
  
  int gNvencvtGpu = GPU_NONE;   // what NVEncVT_Register found (vt/nvencvt_dec.c: AV1 on Ada and on GA10x)
  
@@ -373,7 +440,7 @@ index 8b25172..77be430 100644
              if (found > 0) card_name_from(d);
          }
          IOObjectRelease(d);
-@@ -1038,13 +1057,15 @@ static void rename_encoders(const char *const ids[], const char *const names[],
+@@ -1038,13 +1078,15 @@ static void rename_encoders(const char *const ids[], const char *const names[],
      LOG("rename: %d of %d encoder names set", done, n);
  }
  
@@ -392,7 +459,7 @@ index 8b25172..77be430 100644
          return kVTCouldNotFindVideoEncoderErr;
      }
      gNvencvtGpu = gpu;
-@@ -1054,7 +1075,7 @@ __attribute__((visibility("default"))) OSStatus NVEncVT_Register(int rating)
+@@ -1054,7 +1096,7 @@ __attribute__((visibility("default"))) OSStatus NVEncVT_Register(int rating)
      // session for the parameter sets and another for the frames, and wrote Apple's parameter sets with our slices
      // (undecodable files; T7.06). Such processes keep Apple's encoders; nvenc-run (injection) registers before any session.
      // NVENCVT_BT=1 logs the call stack, NVENCVT_LATE=1 registers anyway.
@@ -401,7 +468,7 @@ index 8b25172..77be430 100644
          void *bt[64]; const int nb = backtrace(bt, 64); bool inCreate = false;
          for (int i = 0; i < nb; i++) {
              Dl_info di;
-@@ -1065,7 +1086,7 @@ __attribute__((visibility("default"))) OSStatus NVEncVT_Register(int rating)
+@@ -1065,7 +1107,7 @@ __attribute__((visibility("default"))) OSStatus NVEncVT_Register(int rating)
          if (inCreate && !getenv("NVENCVT_LATE")) {
              LOG("loaded inside VTCompressionSessionCreate (%s): not registering the encoders", getprogname());
              extern OSStatus NVDecVT_Register(int rating);
@@ -410,7 +477,7 @@ index 8b25172..77be430 100644
              return kVTCouldNotFindVideoEncoderErr;
          }
      }
-@@ -1079,8 +1100,12 @@ __attribute__((visibility("default"))) OSStatus NVEncVT_Register(int rating)
+@@ -1079,8 +1121,12 @@ __attribute__((visibility("default"))) OSStatus NVEncVT_Register(int rating)
      // GA10x (RTX 30): the NVENC there is not Ada's, and our encoder setups are written for NVENC 8.2 (Ada) and 6.6
      // (TU117). Registering them anyway would make VideoToolbox pick an encoder that cannot start (NullMoth's own
      // encoders stay for these cards), so only the decoders register on GA10x. NVENCVT_AMPERE_ENC=1 tries them anyway.
@@ -425,7 +492,7 @@ index 8b25172..77be430 100644
      OSStatus st = encoders ? register_one(kCMVideoCodecType_H264, CFSTR(ENCODER_ID), na, rating) : kVTCouldNotFindVideoEncoderErr;
      OSStatus sh = !encoders || getenv("NVENCVT_NO_HEVC") ? kVTCouldNotFindVideoEncoderErr
                  : register_one(kCMVideoCodecType_HEVC, CFSTR(ENCODER_ID_HEVC), nh, rating);
-@@ -1095,8 +1120,14 @@ __attribute__((visibility("default"))) OSStatus NVEncVT_Register(int rating)
+@@ -1095,8 +1141,14 @@ __attribute__((visibility("default"))) OSStatus NVEncVT_Register(int rating)
      if (!s1) { ids[nreg] = ENCODER_ID_AV1; names[nreg] = nameAv1; codecs[nreg++] = "AV1"; }
      rename_encoders(ids, names, codecs, nreg);
      extern OSStatus NVDecVT_Register(int rating);   // vt/nvencvt_dec.c: the H.264 decoder (NVDEC), same rating

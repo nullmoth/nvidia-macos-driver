@@ -53,7 +53,8 @@ static int nvmtl_address_snapshot(nvk_cmdbuf *c, uint32_t which, VkDescriptorBuf
 }
 static VkDescriptorSet nvmtl_snapshot_set_md(nvk_cmdbuf *c, uint32_t which, uint32_t hi,
         const uint64_t *mask, const uint64_t *tb, VkDescriptorSet from, const uint64_t *cm,
-        const VkDescriptorBufferInfo *uniform) {
+        const VkDescriptorBufferInfo *uniform, uint32_t storage16_bias) {
+    (void)storage16_bias;   // the 16-bit storage offset is not modelled by this fake
     if (uniform) assert(uniform->buffer && uniform->range && uniform->offset==0);
     allocations++; copies += from != VK_NULL_HANDLE;
     memset(copied_bindings,0,sizeof copied_bindings);
@@ -68,7 +69,7 @@ static VkDescriptorSet nvmtl_snapshot_set_md(nvk_cmdbuf *c, uint32_t which, uint
     return set;
 }
 static VkDescriptorSet nvmtl_snapshot_set_t(nvk_cmdbuf *c, uint32_t which, uint32_t hi, const uint64_t *tb) {
-    return nvmtl_snapshot_set_md(c,which,hi,NULL,tb,VK_NULL_HANDLE,NULL,NULL);
+    return nvmtl_snapshot_set_md(c,which,hi,NULL,tb,VK_NULL_HANDLE,NULL,NULL,0);
 }
 '''
 # The mask helpers start at nvmtl_spirv_bmask_x's forward declaration: nvmtl_spirv_bmask calls it, and it logs whether
@@ -213,6 +214,9 @@ static _Atomic unsigned long gRes2Tick;
 static long refs;
 static id lastReleased;
 static void nvmtl_resref(id o,int d) { refs+=d; if(d<0) lastReleased=o; }
+// the argument guard (BUG-07) has its own oracle (b8 patches bug07_resset_guard_oracle); these tests are about the set, so it accepts everything
+static BOOL nvmtl_resset_arg_ok(const void *op, void *ret) __attribute__((unused));
+static BOOL nvmtl_resset_arg_ok(const void *op, void *ret) { (void)op; (void)ret; return YES; }
 ''' + iface + '\n' + impl + r'''
 @interface EqualResource : NSObject { @public unsigned key; } @end
 @implementation EqualResource

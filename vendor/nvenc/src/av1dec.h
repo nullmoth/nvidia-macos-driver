@@ -14,6 +14,7 @@ typedef struct {
     Rm *rm; Chan chan;
     unsigned maxW, maxH;            // allocation size (pixels, multiple of 128)
     int bit_depth, bps;
+    bool blackwell; int gobY, gobC;   // NVDEC 0xcfb0: decoded planes are read in Blackwell's block layout
     size_t pitch;                   // bytes
     RmMem setup, bs, cdf_def, cdf_out, tileinfo, tilestream, filter, intra, gm, fg, status, sem;
     RmMem cdf[8];                   // the CDF tables saved with each reference slot (what the engine wrote)

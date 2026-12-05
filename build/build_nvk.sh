@@ -1,12 +1,14 @@
 #!/bin/bash
 # Build NVK (Mesa Vulkan driver for NVIDIA + the NAK compiler) for x86_64 macOS from pristine Mesa plus the patches in nvk/.
 #
-# Usage: build_nvk.sh <mesa git dir> <open-gpu-kernel-modules 610.57.04 tree> <out dir> [3.0|2.8]
+# Usage: build_nvk.sh <mesa git dir> <open-gpu-kernel-modules 610.57.04 tree> <out dir> [3.1|3.0|2.8]
 #
-# Both patch sets use the stable Mesa revision in nvk/MESA_BASE.
+# Every patch set uses the stable Mesa revision in nvk/MESA_BASE.
 # 3.0 adds capability-negotiated mapping hubs, opt-in power controls and RT traversal.
+# 3.1 (the release set) is 3.0 plus upstream 3.1/3.2's late memory-access split (nvk-nak-late-split) and the opt-in
+# NVRM_610_BOOST=apps (nvk-boost-apps). 3.0 stays buildable for comparison.
 # 2.8 retains one connection per mapping for comparison or recovery.
-# Both use the fork's native GPU-copy frontend and uncached command streams.
+# All use the fork's native GPU-copy frontend and uncached command streams; none applies the software Metal WSI patch.
 # The NAK changes (nvk/speed267) are already part of nvk-macos.patch; the scripts there are the history of how they
 # were made and are not run here.
 #
@@ -23,18 +25,20 @@
 # present and the binary carries no git sha. Rebuilding is deterministic: the same inputs give the same LC_UUID.
 set -euo pipefail
 
-MESA_GIT=${1:?mesa git dir}; OGKM=${2:?open-gpu-kernel-modules 610.57.04 tree}; OUT=${3:?output dir}; REL=${4:-3.0}
+MESA_GIT=${1:?mesa git dir}; OGKM=${2:?open-gpu-kernel-modules 610.57.04 tree}; OUT=${3:?output dir}; REL=${4:-3.1}
 HERE=$(cd "$(dirname "$0")/.." && pwd); NVK=$HERE/nvk
 BASE=$(cat "$NVK/MESA_BASE")
 JOBS=${NVK_JOBS:-6}
 [ -n "${NVK_PATH:-}" ] && export PATH="$NVK_PATH:$PATH"
 
 case $REL in
+  3.1) FIXES=$NVK/nvk-fixes-after-def16.patch   # the fork's 3.0 set plus the late memory-access split (nvk-nak-late-split) and the opt-in NVRM_610_BOOST=apps (nvk-boost-apps)
+       CHAIN="nvk-macos @FIXES nvk-620-kernel nvk-recycle nvk-slab nvk-slabdef nvk-hubfix nvk-perf-boost-burst nvk-rated-tdp nvk-gps-maxpower nvk-card-select hwrt/ttu-nak hwrt/ttu-rq curves/curves hwrt/wide nvk-warnings nvk-unbound-stage nvk-diag-nofollow nvk-hub-lifetime nvk-macos-frameworks nvk-small-bar-memory nvk-stream-uncached nvk-nak-late-split nvk-boost-apps" ;;
   3.0) FIXES=$NVK/nvk-fixes-after-def16.patch
        CHAIN="nvk-macos @FIXES nvk-620-kernel nvk-recycle nvk-slab nvk-slabdef nvk-hubfix nvk-perf-boost-burst nvk-rated-tdp nvk-gps-maxpower nvk-card-select hwrt/ttu-nak hwrt/ttu-rq curves/curves hwrt/wide nvk-warnings nvk-unbound-stage nvk-diag-nofollow nvk-hub-lifetime nvk-macos-frameworks nvk-small-bar-memory nvk-stream-uncached" ;;
   2.8) FIXES=$NVK/release-2.8/nvk-fixes-after-def16.patch
        CHAIN="nvk-macos @FIXES nvk-620-kernel nvk-recycle nvk-slab nvk-slabdef nvk-warnings nvk-macos-frameworks nvk-small-bar-memory nvk-stream-uncached" ;;
-  *) echo "STOP: release must be 3.0 or 2.8"; exit 2 ;;
+  *) echo "STOP: release must be 3.1, 3.0 or 2.8"; exit 2 ;;
 esac
 
 # NVK_EXTRA_PATCHES="nvk-upstream-nak" appends patch files from nvk/ to the chain (upstream NAK/NVK fixes newer than
@@ -143,8 +147,10 @@ python3 -I "$HERE/build/gen_nvk_rust_crates.py" "${MESON_PACKAGE_CACHE_DIR:-$S/s
 cmp -s "$OUT/nvk-rust-crates.txt" "$HERE/licenses/nvk-rust-crates.txt" || { echo "STOP: licenses/nvk-rust-crates.txt is out of date; copy $OUT/nvk-rust-crates.txt over it"; exit 6; }
 
 D=$B/src/nouveau/vulkan/libvulkan_nouveau.dylib
-U=$(nm -m "$D" | grep '(undefined)' | grep -v weak | grep 'dynamically looked up' || true)
-[ -z "$U" ] || { echo "STOP: unresolved strong references (dlopen fails in WindowServer):"; echo "$U"; exit 5; }
+NMOUT=$(nm -m "$D")
+printf '%s\n' "$NMOUT" | python3 -I "$HERE/build/check_nvk_imports.py" --ceiling-file "$NVK/WEAK_IMPORTS"
+IMPORT_RC=("${PIPESTATUS[@]}")
+[ "${IMPORT_RC[1]}" = 0 ] || exit "${IMPORT_RC[1]}"
 # Compiler tools may use MacPorts/Homebrew libraries; the delivered renderer
 # must load using only the operating system's libraries and frameworks.
 HOST_DEPS=$(otool -L "$D" | tail -n +3 | awk '{print $1}' | grep -vE '^(/usr/lib/|/System/Library/Frameworks/)' || true)

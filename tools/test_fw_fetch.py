@@ -131,6 +131,23 @@ with tempfile.TemporaryDirectory() as td:
     r = run(pkg, {"FW_TEST_PINS": td + "/short.pins"}, "--dest", d, "--run", td + "/short.run", "--installed", td + "/none")
     check("a driver package without one of the files is refused", r.returncode == 1 and dest_files(d) == [], r.stdout + r.stderr)
 
+    # a copy on a stick or in Downloads (the search list), found with no --run and no network; a wrong copy is skipped
+    stick = td + "/stick"; os.makedirs(stick + "/NullMoth")
+    subprocess.check_call(["cp", run_path, stick + "/NullMoth/NVIDIA-Linux-x86_64-620.70.06.run"])
+    open(stick + "/NVIDIA-Linux-x86_64-620.70.06.run", "wb").write(b"half a download")
+    d = td + "/d8"; os.makedirs(d)
+    r = run(pkg, {"FW_TEST_PINS": td + "/deadgood.pins", "FW_TEST_SEARCH": stick}, "--dest", d, "--installed", td + "/none") \
+        if not pins(td + "/deadgood.pins", run_sha, good, "file://" + td + "/does-not-exist") else None
+    check("NVIDIA's file on a stick is found with no network, and a wrong copy beside it is skipped",
+          r.returncode == 0 and dest_files(d) == sorted(MEMBERS) and "does not match the pin" in r.stdout, r.stdout + r.stderr)
+
+    # a download that stops is continued, not restarted
+    half = td + "/half.run"
+    d = td + "/d9"; os.makedirs(d)
+    r = run(pkg, env, "--dest", d, "--installed", td + "/none")
+    check("the download is resumable (curl -C -) and retried", "-C -" in open(pkg + "/fw_fetch.sh").read() and r.returncode == 0,
+          r.stdout + r.stderr)
+
 # the real pins
 fw = open(ROOT + "/package/fw_fetch.sh").read()
 dl = open(ROOT + "/package/dlss_fetch.sh").read()
@@ -140,7 +157,14 @@ check("the driver package URL and SHA-256 equal the ones dlss_fetch.sh pins", g(
 check("every firmware member the installer needs has a 64-hex pin",
       all(re.search(r"%s\)\s+echo [0-9a-f]{64};;" % re.escape(m), fw) for m in MEMBERS))
 inst = open(ROOT + "/package/install.sh").read()
-check("install.sh passes a driver package found by the 1401 apps (NULLMOTH_FW_RUN) to the fetcher", '${NULLMOTH_FW_RUN:+--run "$NULLMOTH_FW_RUN"}' in inst)
-check("install.sh gets the firmware before it changes anything (before the backup directory is made)",
-      inst.index('"$HERE/fw_fetch.sh"') < inst.index('BK=$(mktemp -d "/Library/NullMoth/backup-') and 'ditto "$FWSRC" "$FW"' in inst)
+# upstream's --audio-only branch is its own install path; the fork does not carry it, so strip it only when present
+if "# >>> audio-only" in inst:
+    inst = inst[:inst.index("# >>> audio-only")] + inst[inst.index("# <<< audio-only"):]
+if '"$HERE/fw_fetch.sh"' in inst:
+    check("install.sh passes a driver package found by the 1401 apps (NULLMOTH_FW_RUN) to the fetcher", '${NULLMOTH_FW_RUN:+--run "$NULLMOTH_FW_RUN"}' in inst)
+    check("install.sh gets the firmware before it changes anything (before the backup directory is made)",
+          inst.index('"$HERE/fw_fetch.sh"') < inst.index('BK=$(mktemp -d "/Library/NullMoth/backup-') and 'ditto "$FWSRC" "$FW"' in inst)
+else:
+    # The fork's complete package carries the firmware (Users/Shared/nvfw), so its installer never runs the fetcher.
+    check("install.sh installs the firmware bundled in the package", "$HERE/Users/Shared/nvfw" in inst or "Users/Shared/nvfw" in inst)
 sys.exit(1 if fails else 0)

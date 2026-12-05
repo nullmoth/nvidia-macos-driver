@@ -1,5 +1,54 @@
 # Retained fork changes for upstream merges
 
+## Upstream 3.2 integration
+
+Upstream `f9e3dd03` (3.2) is merged on top of 3.1. Upstream rewrote its 3.0 history
+again: `cbe96cc4` has the same tree as the integrated `87e524ab` and was recorded
+with an `ours` merge, so only 3.1 and 3.2 were merged.
+
+Taken from upstream:
+
+- Translator: VFX local objects and helper inlining, stencil export, centre
+  interpolation (#593), no external tools or raw bitcode, and failures returned as
+  errors. The plugin serializes the LLVM reader (#687) and refuses development builds.
+- NVK: a new default `3.1` profile, the fork's 3.0 chain plus `nvk-nak-late-split`
+  and `nvk-boost-apps`. The `3.0` and `2.8` profiles are unchanged.
+- NVRM: late arming after a headless start (#288) and a BAR1-move guard for the
+  console and sibling functions. Also `nvrmbar1grow=1`, boot-hold uptime logging,
+  escape-buffer checks, privileged card details and the kernel log rate limit.
+- NVRMFB: wake retry, `nvfbhz` start rate, EDID timing republication and the
+  scaled desktop on the panel raster (#535). Also the small-BAR scanout reserve,
+  VRAM hole diagnostics and the flip-latch deferral at 143 Hz and above.
+- Codecs: the encoder engine fallback (#550) and keyframes without `NotSync` (#388),
+  ported to `video/nvenc-turing.patch`. Installer: refuses non-release plugins and
+  packages without `libnvencvt.dylib`. Uninstaller: removes guard state.
+
+Retained from the fork:
+
+- Boot guard admission, runtime D3cold design, boot arming with the AMD-panel
+  handshake and BAR1 placement.
+- Rotation, DDC/CI, HDR/10-bit gating, derived modes, Surround and hot-plug.
+- The bounded shader warm-up queue, the AIR analysis cache and Optional/ components.
+
+Kept local or excluded:
+
+- Unprivileged BAR0 mappings are logged and counted (`BAR-MAP-UNPRIV`). The upstream
+  refusal requires `nvrmbarmap=1` because NVK maps its doorbell page from apps.
+- Left out: #672 work-only RTD3 counting, `install.sh --audio-only`, legacy kits,
+  `nvfbderived` and Blackwell AV1/VP9 decode.
+
+Upstream tests of differing fork implementations stay as unqualified fixtures:
+`test_rearm_policy`, `test_bar1_move_quiesce`, `test_nv_rtd3_refusal`,
+`test_accel_registry_props`, `test_derived_rates`, `test_fb_displayid_raster_offer`,
+`test_fb_hidpi_modes_flag`, `test_nvrmfb_rotate_180`, `test_backlight_startup_default`
+and `test_vlink_memo`.
+
+Host validation: all components built with zero warnings, NVK exports matched the
+pre-merge renderer and both modeset ABI markers remained. The full suite had no new
+failures in previously passing tests, and nine earlier failures passed. The new
+NVRM/NVRMFB paths, flip-latch deferral, VFX translator and NAK split still need RTX
+2060 SUPER / Tahoe runtime testing. Sequoia and other GPUs remain unqualified.
+
 ## 16-bit compute buffer offsets
 
 Preserve scalar 16-bit array accesses when the Metal binding starts between
@@ -990,8 +1039,9 @@ Before each merge:
 4. Build the affected components and check their behavior, resource lifetime and synchronization.
    Record which fork changes upstream now covers, what remains local and the validation limits.
 
-The current upstream ancestry is **3.0 at `87e524ab36f12d17c04626d6cf7fc3bde1cc63e4`**,
-integrated from the repaired 2.9 base `7412cdde81447f78da0ebb64216dc258d8beaedb`.
+The current upstream ancestry is **3.2 at `f9e3dd03`** (see "Upstream 3.2 integration"),
+merged over 3.0 `87e524ab36f12d17c04626d6cf7fc3bde1cc63e4` (rewritten upstream as `cbe96cc4`),
+which was integrated from the repaired 2.9 base `7412cdde81447f78da0ebb64216dc258d8beaedb`.
 This is a selective implementation merge: legacy support and the incompatible
 power/token/display chain remain excluded. The optional notebook TGP manager
 above is an independent, later backport. The matched kernel/NVK patch chain

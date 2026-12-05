@@ -45,6 +45,9 @@ body = waiter[waiter.index('bool NVRMNVDAFramebuffer::waitFlipDone'):].replace('
 vbl_body = lift_body('uint64_t NVRMNVDAFramebuffer::vblPeriodAbs()')
 wait_us_body = lift_body('uint64_t NVRMNVDAFramebuffer::flipWaitUs()')
 prior_body = lift_body('int NVRMNVDAFramebuffer::priorFlipState()')
+safety = (root / 'kexts/NVRMFB/fb/nvrm-fb-safety.h').read_text()
+m0 = safety.index('static inline int nvrmFlipLatchMode')
+latch_mode = safety[m0:safety.index('\n}\n', m0) + 3]   # the shipped rate rule, run as is
 stuck_line = source[source.index('static const uint64_t kFlipStuckUs'):]
 stuck_line = stuck_line[:stuck_line.index('\n')]
 
@@ -110,6 +113,8 @@ static bool presentStatsNote(unsigned, uint64_t, bool, bool, bool, uint32_t) { r
 static int gFlipLatch = 1;
 static int gFlipLatchWaits = 0, gFlipLatchTimeouts = 0, gFlipLatchMaxUs = 0, gFlipLatchLate = 0;
 static int gFlipLatchDeferred = 0;
+static int gFlipLatchAuto = 1;
+LATCH_MODE
 STUCK_LINE
 enum Mode { COMPLETE, STUCK, FAIL, LATE };
 struct Kms {
@@ -158,7 +163,7 @@ WAIT_REGION
         return NV_TRUE; // control's path when it falls through (never reached in fixed region)
     }
 };
-static void reset() { gFlipLatchWaits = gFlipLatchTimeouts = gFlipLatchMaxUs = gFlipLatchLate = gFlipLatchDeferred = 0; gFlipLatch = 1; gSleeps = 0; gLongestSleep = 0; }
+static void reset() { gFlipLatchWaits = gFlipLatchTimeouts = gFlipLatchMaxUs = gFlipLatchLate = gFlipLatchDeferred = 0; gFlipLatch = 1; gFlipLatchAuto = 1; gSleeps = 0; gLongestSleep = 0; }
 int main() {
     // Deferred (debug.nvrmfb_flip_latch=2, #300): the submit returns without waiting; the next submit verifies the flip.
     { Kms k; k.mode=COMPLETE; FB f; f.fKms=&k; f.mode(148500000, 2200, 1125); reset(); gFlipLatch = 2;
@@ -166,21 +171,38 @@ int main() {
       assert(gFlipLatchDeferred == 1 && gFlipLatchWaits == 0 && gSleeps == 0 && "deferred mode must not wait for the flip"); }
     // Grouped surfaces are kept until every head completes, including with
     // the ordinary single-head bypass and deferred options selected.
-    for (const int selection : {0, 2}) {
-        Kms k; FB f; f.fKms=&k; f.mode(148500000, 2200, 1125); reset();
+    for (const int selection : {0, 1, 2}) {
+        Kms k; FB f; f.fKms=&k; f.mode(selection == 1 ? 1199880000 : 148500000, 2200, 1125); reset();
         f.surround = true; gFlipLatch = selection;
         assert(f.waitComplete(false, true) == NV_TRUE);
         assert(gFlipLatchWaits == 1 && gFlipLatchDeferred == 0);
     }
-    { Kms k; k.mode=COMPLETE; FB f; f.fKms=&k; f.mode(405000000, 2200, 1115); reset();
-      assert(f.waitComplete(false, true) == NV_TRUE);
-      assert(gFlipLatchWaits == 1 && gFlipLatchDeferred == 0 && "165 Hz still waits for every flip"); }
     // A format switch waits for the latch with either asynchronous policy.
     for (const int policy : {0, 2}) {
       Kms k; k.mode=COMPLETE; FB f; f.fKms=&k; f.mode(148500000, 2200, 1125); reset(); gFlipLatch=policy;
       assert(f.waitComplete(false, false, true) == NV_TRUE);
       assert(k.polls && gFlipLatchWaits == 1 && gFlipLatchDeferred == 0);
     }
+    // From 143 Hz a latch setting of 1 runs as 2 (the wait costs about half the frame); below it, and with the automatic
+    // switch off, the synchronous wait stays.
+    { Kms k; k.mode=COMPLETE; FB f; f.fKms=&k; f.mode(1199880000, 2000, 1111); reset();
+      assert(f.waitComplete(false, true) == NV_TRUE);
+      assert(gFlipLatchDeferred == 1 && gFlipLatchWaits == 0 && "540 Hz: the flip is verified by the next submit, not waited for"); }
+    { Kms k; k.mode=COMPLETE; FB f; f.fKms=&k; f.mode(1199880000, 2000, 1111); reset(); gFlipLatchAuto = 0;
+      assert(f.waitComplete(false, true) == NV_TRUE);
+      assert(gFlipLatchWaits == 1 && gFlipLatchDeferred == 0 && "540 Hz with the automatic switch off keeps the synchronous wait"); }
+    { Kms k; k.mode=COMPLETE; FB f; f.fKms=&k; f.mode(405000000, 2200, 1115); reset();
+      assert(f.waitComplete(false, true) == NV_TRUE);
+      assert(gFlipLatchDeferred == 1 && gFlipLatchWaits == 0 && "165 Hz (#424): the flip is verified by the next submit"); }
+    { Kms k; k.mode=COMPLETE; FB f; f.fKms=&k; f.mode(405000000, 2200, 1115); reset(); gFlipLatchAuto = 0;
+      assert(f.waitComplete(false, true) == NV_TRUE);
+      assert(gFlipLatchWaits == 1 && gFlipLatchDeferred == 0 && "165 Hz with the automatic switch off keeps the wait"); }
+    { Kms k; k.mode=COMPLETE; FB f; f.fKms=&k; f.mode(297000000, 2200, 1125); reset();
+      assert(f.waitComplete(false, true) == NV_TRUE);
+      assert(gFlipLatchWaits == 1 && gFlipLatchDeferred == 0 && "120 Hz still waits for every flip"); }
+    { Kms k; k.mode=COMPLETE; FB f; f.fKms=&k; f.mode(148500000, 2200, 1125); reset();
+      assert(f.waitComplete(false, true) == NV_TRUE);
+      assert(gFlipLatchWaits == 1 && gFlipLatchDeferred == 0 && "60 Hz still waits for every flip"); }
     // A completed flip: one wait recorded, no timeout, a duration captured.
     { Kms k; k.mode=COMPLETE; FB f; f.fKms=&k; f.mode(148500000, 2200, 1125); reset();
       assert(f.waitComplete(false, true) == NV_TRUE);
@@ -262,7 +284,7 @@ int main() {
 def build_and_run(region_text):
     src = (fixture.replace('WAIT_REGION', region_text).replace('PRIOR_REGION', prior_region)
            .replace('STATICS', statics).replace('WAITER', body).replace('VBL_BODY', vbl_body)
-           .replace('WAIT_US_BODY', wait_us_body).replace('PRIOR_BODY', prior_body).replace('STUCK_LINE', stuck_line))
+           .replace('WAIT_US_BODY', wait_us_body).replace('PRIOR_BODY', prior_body).replace('STUCK_LINE', stuck_line).replace('LATCH_MODE', latch_mode))
     with tempfile.TemporaryDirectory() as d:
         cpp = pathlib.Path(d) / 'tc.cpp'; binp = pathlib.Path(d) / 'tc'
         cpp.write_text(src)
@@ -291,4 +313,9 @@ for needle in ('us since its submit', 'latch waits %d timeouts %d late %d max %d
     assert needle in helper, f'the head-fault line lost {needle!r}'
 assert source.count('presentation blocked') == 1, 'a head fault logs outside flipFaultLog'
 print('head-fault line: carries time since submit and the latch counters')
+rate_control = region.replace('nvrmFlipLatchMode(gFlipLatch, gFlipLatchAuto, flipWaitUs() * 800ull) == 2', 'gFlipLatch == 2')
+assert rate_control != region
+r = build_and_run(rate_control)
+assert r.returncode != 0, 'negative control passed -- the test does not detect a missing high-refresh deferral'
+print('negative control (no deferral at 540 Hz): FAILS as required')
 print('PASS')

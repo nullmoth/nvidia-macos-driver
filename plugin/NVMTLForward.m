@@ -210,8 +210,7 @@ static void nvfwd_forward(id self, SEL _cmd, NSInvocation *inv)
         CFRelease(k);
     }
     if (count <= 3 || (count % 1000) == 0) {
-        extern const char *nvmtl_log_path(void);
-        FILE *lf = fopen(nvmtl_log_path(), "a");
+        FILE *lf = nvmtl_log_begin();
         const char *rt_ = [[inv methodSignature] methodReturnType];
         static const char *const kApple_[] = { "_MTLFunctionInternal", "_MTLFunction", "_MTLLibrary",
                                                "_MTLDevice", "_MTLCommandQueue", "_MTLCommandBuffer", NULL };
@@ -223,7 +222,7 @@ static void nvfwd_forward(id self, SEL _cmd, NSInvocation *inv)
         }
         int deref_ = rt_ && (rt_[0] == '^' || (rt_[0] == 'r' && rt_[1] == '^'));
         if (lf) { fprintf(lf, "pid %d NVMTL: SPI-STUB -[%s %s]  (call #%ld, zero-returned — NOT IMPLEMENTED)%s\n", getpid(), cn, sn, count,
-                          deref_ ? "  POINTER RETURN — a caller that dereferences this NULL will crash" : ""); fclose(lf); }
+                          deref_ ? "  POINTER RETURN — a caller that dereferences this NULL will crash" : ""); nvmtl_log_end(lf); }
     }
 
     NSUInteger len = [[inv methodSignature] methodReturnLength];

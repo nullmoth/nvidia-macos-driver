@@ -84,11 +84,16 @@ arm("stream chunks are plain system memory, never the cached kind",
     "return NVKMD_MEM_GART;" in plus and not any("NVK69_MEM_GPU_CACHED" in l for l in plus))
 arm("the cached return is the line removed", any("NVK69_MEM_GPU_CACHED" in l and "return" in l for l in minus))
 chains = [line.strip() for line in bld.splitlines() if line.strip().startswith('CHAIN="nvk-macos')]
-arm("both supported patch sets retain the uncached stream",
-    len(chains) == 2 and all(line.endswith('nvk-stream-uncached" ;;') for line in chains))
-arm("the build defaults to the matched 3.0 set", 'REL=${4:-3.0}' in bld)
-arm("the release uses the matched 3.0 set", '"$OUT/nvk-build" 3.0 ||' in inputs)
-arm("both builds honor the stable Mesa pin", bld.count('BASE=') == 1 and 'BASE=$(cat "$NVK/MESA_BASE")' in bld)
+c31 = next((l for l in chains if "nvk-nak-late-split" in l), "")
+older = [l for l in chains if l is not c31]
+arm("every supported patch set retains the uncached stream",
+    len(chains) == 3 and all('nvk-stream-uncached' in line for line in chains))
+arm("the 3.0 and 2.8 sets apply it last", len(older) == 2 and all(l.endswith('nvk-stream-uncached" ;;') for l in older))
+arm("the 3.1 set keeps it, followed by the late access split and then only later opt-in patches",
+    'nvk-stream-uncached nvk-nak-late-split' in c31 and c31.endswith('" ;;'))
+arm("the build defaults to the 3.1 set", 'REL=${4:-3.1}' in bld)
+arm("the release build uses the 3.1 set", '"$OUT/nvk-build" 3.1 ||' in inputs)
+arm("every build honors the stable Mesa pin", bld.count('BASE=') == 1 and 'BASE=$(cat "$NVK/MESA_BASE")' in bld)
 arm("the release patch sets leave the software Metal presenter disabled",
     all('nvk-metal-wsi' not in line for line in chains))
 print("FAILED" if fails else "all ok")

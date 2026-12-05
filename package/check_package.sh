@@ -31,6 +31,12 @@ else
     grep -qE "^$w  (\./)?$f\$" "$ROOT/SHA256SUMS" 2>/dev/null || { echo "STOP: SHA256SUMS has no matching line for $f"; fail=1; }
   done < <(cd "$ROOT" && find "$N" "Library/NullMoth/ryzenadj" -type f | LC_ALL=C sort)
 fi
+# The plugin must be the release flavour: the dev flavour reads request files in /tmp and writes frame dumps there.
+PLUG="$ROOT/Library/GPUBundles/NVMTLDriver.bundle/Contents/MacOS/NVMTLDriver"
+# (install.sh refuses a package with no plugin at all, so a missing file is not repeated here.)
+if [ -f "$PLUG" ] && { ! LC_ALL=C grep -aq 'NVMTL_FLAVOR=release' "$PLUG" || LC_ALL=C grep -aq 'NVMTL_FLAVOR=dev' "$PLUG"; }; then
+  echo "STOP: NVMTLDriver is not a release build (no NVMTL_FLAVOR=release marker)"; fail=1
+fi
 # The plugin's AIR decoder must be the package's own (build/build_air_dis.sh).
 [ -x "$ROOT/Library/GPUBundles/NVMTLDriver.bundle/Contents/MacOS/nvmtl-air-dis" ] || { echo "STOP: the plugin bundle lacks nvmtl-air-dis"; fail=1; }
 # Every executable file we ship is ours or built from licensed open source. A program signed by Apple (the Metal toolchain's

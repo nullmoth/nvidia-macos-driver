@@ -29,7 +29,7 @@ decision = re.search(r'    const bool want30 = .*?;\n    const bool tenBit = .*?
 publish = re.search(r'    fScan30 = tenBit;\n    fScanWant30 = .*?;\n    fScanDemoted = .*?;\n', modeset).group(0)
 assert 'commit < (testOnly ? 1 : 2)' in modeset
 assert modeset.index('if (testOnly) {') < modeset.index('fHdrActive = hdr;')
-assert 'if (!waitForLatch && gFlipLatch == 2 && !surround)' in fb
+assert 'if (!waitForLatch && nvrmFlipLatchMode(gFlipLatch, gFlipLatchAuto, flipWaitUs() * 800ull) == 2 && !surround)' in fb
 assert 'restorePromotion();' in method('IOReturn NVRMNVDAFramebuffer::newUserClient(')
 assert 'if (fScan30 || fScanWant30 || fScanConsole) return false;' in method('bool NVRMNVDAFramebuffer::flipToMemory(')
 

@@ -1,3 +1,10 @@
+## Fork integration of upstream 3.1 and 3.2 (unreleased)
+
+- Integrate upstream 3.1 and 3.2 while retaining the fork's NVIDIA 620 interface, bundled firmware and optional
+  audio, panel and Safari components. Legacy macOS kits, `install.sh --audio-only` and automatic audio
+  installation are excluded; the installer now also refuses packages without the video codec library or with a
+  development plugin build.
+
 ## Fork integration of upstream 3.0 (unreleased)
 
 - Integrate compatible macOS 15/26 fixes while retaining the matched NVIDIA 620
@@ -49,6 +56,58 @@
 - Keep ARM translation separate from the driver package; 1401 uses the standalone `nm-arm` CLI.
 
 # Changelog
+
+## 3.2
+
+### Fixes
+- World of Warcraft's fragment shaders were refused whole (#593): center interpolation now lowers to a plain read of the input.
+- Photoshop crashing in the shader pipeline (#687): libraries go through the in-process LLVM reader one at a time.
+- 10-bit and HDR10 output: the timing range offers 10 bits per channel when 30-bit scanout or HDR10 is on (it said 8 only), and is published again when the display's EDID arrives (#30, #609).
+- A host-memory import that is refused now names the error, the alignment it needed and the page offset (#667).
+- Hardware encoding on RTX 40 cards that could not open the first encoder engine now opens the other one (#550).
+- A display that stayed dark after sleep: a wake the display stack refuses while it is still resuming is tried again (250 ms up to 2 s apart, at most 8 times).
+- A display connected after a start that found none now brings the display stack up (#288).
+- The 180-degree rotation setting works (#584, from community PR #681).
+- A scaled (HiDPI) desktop is offered on the panel's own full raster, not on whatever mode the firmware started it in (#535).
+- Cards with a small BAR1 (256 MB or 64 MB) keep room for surfaces: the scanout reserve follows the BAR1 size and the number of connected displays (#602, #364, #462, #489).
+- The GPU going idle (RTD3): only clients that really use the GPU keep it powered (#672), and the log says what keeps it on.
+- Programs that use stencil export no longer fail to compile when the stencil lowering cannot handle a shader (#193).
+- Remote-desktop clients missing keyframes (#388): a keyframe no longer carries the "not sync" mark, as Apple's encoders write it.
+- The accelerator can no longer flood the kernel log: 200 lines a second at most, with a count of what was dropped (`-nvaccelverbose` lifts it, #382).
+- A display with modes above 60 Hz starts at its preferred rate; `nvfbhz=N` picks another start rate (#93).
+- Starting a PC with a card whose BAR1 moves could freeze with the verbose screen on: the console is switched off and the card's other functions are let finish before the move, and everything is restored on every way out.
+- The display driver could crash at start on some machines (a large stack frame on the start-up thread); its rate tables moved off the stack.
+- WindowServer could be stopped by its watchdog while shaders warmed up: queued sets are translated by two workers, and a program that needs a set nobody started translates it at once.
+- High-refresh displays (165 and 240 Hz) lost half a frame waiting for the flip latch: the wait is deferred from 143 Hz up (#424, #603, #300); `debug.nvrmfb_flip_latch_auto=0` restores the old wait.
+- DDC (monitor brightness and input control) works: the I2C bus carries the interface id macOS needs (#594, from community PR #596).
+- The uninstaller removes the guard logs and the remaining helper files after a successful removal.
+- The documentation no longer tells you to force ResizeGpuBars 13 / ResizeAppleGpuBars -1, which froze machines whose firmware gives a 32 GB BAR1 (#93).
+
+### New, opt-in
+- `nvrmbar1grow=1`: lets an MXM card whose BAR1 must grow use the fallback range (#489).
+- `nvfbderived=1`: high-refresh panels also offer half and quarter rates of their high modes (#478).
+- `NVRM_610_BOOST=apps`: applications keep the GPU boost, the compositor does not, so a laptop panel idles at a low power state (#685).
+- `NVENCVT_BLACKWELL_AV1DEC=1`: hardware AV1 and VP9 decoding on RTX 50 cards, with correct edge padding (#630).
+- `package/install.sh --audio-only`: installs only the HDMI/DisplayPort and HD Audio driver, on a PC with no NVIDIA card or no wish for the GPU driver.
+
+### Security
+- Programs that are not root or WindowServer can no longer map the GPU's register space (`nvrmbarmap=0` logs and allows).
+- Pinned-memory requests are capped and logged, buffers passed through the escape interface are checked, and card details are given only to privileged callers.
+- The release shader translator runs no external program and refuses raw bitcode; a translation that fails returns an error instead of stopping the caller.
+- A development build of the Metal plugin cannot be installed: the package and the installer refuse it, and release builds hold none of the debug request files.
+
+### Diagnostics
+- BAR1 refusals are counted by kind (budget, fragmentation, resource manager), surface grant ranges are recorded, and the boot hold logs its uptime.
+
+## 3.1
+
+### Fixes
+- The lock screen and login window crashing in a loop (SecurityAgent or loginwindow, "Floating point exception" in VFX, #624 #569): the user picture is drawn by VFX, and nine of its ray-tracing kernels could not be built, so VFX divided by the thread count of a pipeline that did not exist. The shader translator now follows a value a shader keeps in a local structure and reads back in a helper (VFX keeps its acceleration structure that way), and returns of textures and pointers from helpers. Every compute kernel in VFX now builds (312 of 312; 3.0 built 249 and refused 27), and eight VFX fragment shaders that were refused build too.
+- The shader compiler stopped with "Internal compiler error in NAK" on some large kernels: a memory read wider than its alignment reached the last compiler stage. It is split into reads the hardware accepts.
+- The accelerator and the display driver refused to start, without a word, on the second start after a failed one, while the GPU itself was up (#633). Every driver now gets the same answer from the boot guard for the whole start.
+- Installing with no internet: the installer finds NVIDIA's driver package (the GPU firmware's source) in Downloads, on the Desktop, in /Users/Shared, or on a USB stick such as the 1401 stick, and a download that stops is continued instead of restarted (#644 #639).
+- The 1401 Mac app sitting on "installing" with nothing moving (#598): the 550 MB NVIDIA package download now prints its progress.
+- The Ryzen laptop power profile never applied (#590 #631): its helper was linked without the identifier macOS 26 requires and was refused at every start.
 
 ## 2.9
 

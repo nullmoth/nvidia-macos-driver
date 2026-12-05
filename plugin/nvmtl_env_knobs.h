@@ -89,3 +89,5 @@ static inline unsigned nvmtl_release_forget_env(char **envp)
     return n;
 }
 #endif
+
+/* NVMTL_DEVTMP lives in nvmtl_devtmp.h (one definition; a second one here was a macro redefinition the release build refuses). */

@@ -49,6 +49,9 @@ int main() {
     CHECK("a BAR1 left below 4 GB on a host that routes nothing higher stays put", !nvrmFallbackWindowAllowed(512ULL << 20, 8ULL << 30, false));
     CHECK("a same-size move of a BAR1 below 4 GB with no window stays refused", !nvrmFallbackWindowAllowed(512ULL << 20, 0, true));
     CHECK("a resize that stays under 4 GB with no window stays refused", !nvrmFallbackWindowAllowed(64ULL << 20, 256ULL << 20, true));
+    CHECK("the grow opt-in lets a 64 -> 256 MB resize use the fallback range (#489)", nvrmFallbackWindowAllowed(64ULL << 20, 256ULL << 20, false, true, 64ULL << 20));
+    CHECK("the grow opt-in does nothing for a same-size move", !nvrmFallbackWindowAllowed(256ULL << 20, 256ULL << 20, false, true, 256ULL << 20));
+    CHECK("the grow opt-in is off unless asked for", !nvrmFallbackWindowAllowed(64ULL << 20, 256ULL << 20, false, false, 64ULL << 20));
     CHECK("a BAR1 the firmware put above 4 GB keeps the old behaviour", nvrmFallbackWindowAllowed(8ULL << 30, 0, false));
     CHECK("order A: a head published before arming keeps arm-then-release", !nvrmReleaseBeforeArming(1, false) && !nvrmReleaseBeforeArming(1, true));
     CHECK("order B: no head and no display anywhere releases first", nvrmReleaseBeforeArming(0, true));
@@ -76,7 +79,7 @@ arm("NVAccel no longer compares against the fixed 60 s constant", "me->fHeadless
 arm("NVRM publishes its settle delay on the PCI device for NVAccel", 'fPCI->setProperty("nvrm-autogo-settle-ms"' in nvrm)
 arm("NVRM takes its settle delay from the policy (nvrmsettle override included)", "nvrmAutoGoSettleMs(" in nvrm)
 arm("auto-go stops waiting for heads when no connector carries a display", "nvrmNoDisplayAnywhere()" in nvrm and "not waiting for heads" in nvrm)
-arm("an early release still runs the arming that serves a later hotplug", "if (earlyRelease) s->releaseBootHold(" in nvrm and nvrm.index("if (earlyRelease) s->releaseBootHold(") < nvrm.index('nvrmSysW("debug.nvaccelfb", 1)') and "if (!earlyRelease) s->releaseBootHold(" in nvrm)
+arm("an early release still runs the arming that serves a later hotplug", "if (earlyRelease) s->releaseBootHold(" in nvrm and nvrm.index("if (earlyRelease) s->releaseBootHold(") < nvrm.index('nvrmArmDisplayStack(&ag, &k5, &iop)') and "if (!earlyRelease) s->releaseBootHold(" in nvrm)
 arm("bus mastering from firmware is switched off until pass 2 enables it", "off until the RM starts the card" in nvrm and nvrm.index("off until the RM starts the card") < nvrm.index("fPCI->setBusMasterEnable(true)"))
 arm("GSP timeout classification is on by default and a boot-arg override still wins", 'rm_write_registry_dword(NULL, NULL, "RmGspTimeoutClassification", 1)' in nvrm and nvrm.index('"RmGspTimeoutClassification"') < nvrm.index('rm_parse_option_string(NULL, regdw)'))
 arm("a card the RM cannot name gets a model from the GPU profile", "nvrmFallbackModelName(" in nvrm)

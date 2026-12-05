@@ -75,5 +75,18 @@ class PrimaryInstall(m.Install):
         fallback=(self.root/'Library/NullMoth/lastgood.sh').read_text()
         self.assertIn('for k in NVRM NVAccel NVRMFB NVRMAGDC NVPrimarySelector;',fallback)
         self.assertIn('shutdown -r now',fallback)
+    def test_a_dev_flavour_plugin_is_refused_before_anything_changes(self):
+        plug=self.payload/'Library/GPUBundles/NVMTLDriver.bundle/Contents/MacOS/NVMTLDriver'
+        self.assertIn(b'NVMTL_FLAVOR=release',plug.read_bytes())   # the fixture is a release plugin until this arm changes it
+        plug.write_bytes(plug.read_bytes()+b'\0NVMTL_FLAVOR=dev\0');self.refresh_manifest()   # still a Mach-O, now with both markers
+        r=self.run_install()
+        self.assertNotEqual(r.returncode,0,r.stdout+r.stderr)
+        self.assertIn('not a release build',r.stdout+r.stderr)
+    def test_a_bundle_executable_that_is_not_a_macho_still_stops(self):
+        other=self.payload/'Library/GPUBundles/NVMTLDriver.bundle/Contents/MacOS/OtherProgram'
+        other.write_text('#!/bin/sh\n');self.refresh_manifest()   # the runtime checker stub answers 3 (no load commands) for it
+        r=self.run_install()
+        self.assertNotEqual(r.returncode,0,r.stdout+r.stderr)
+        self.assertIn('no readable Mach-O load commands',r.stdout+r.stderr)
 
 if __name__=='__main__':unittest.main(verbosity=2)

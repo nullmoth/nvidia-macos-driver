@@ -20,6 +20,44 @@ for need in ['r.supportedDynamicRangeModes |= kIORangeDynamicRangeHDR10', 'if (!
              'head.flags.hdrInfoFrameChanged = NV_TRUE', 'if (fScan30 || fScanWant30 || fScanConsole) return false;',
              'PE_parse_boot_argn("nvfbhdr"', 'PE_parse_boot_argn("nvfb10bit"']:
     assert need in fb, 'missing in NVRMFB: ' + need
+def fblog_outside_members(text):
+    """(line, function header) of every FBLOG / FBLOGV written in a top-level function that is not a member of
+    NVRMNVDAFramebuffer. FBLOG expands to a call of the static member trace(), so one outside a member does not compile (it
+    did once: the boot-arg block was moved into a free function and the kext build failed on the mini, 12-02)."""
+    import re
+    out, depth, hdr, cur_ok, cur_name, k, n = [], 0, '', True, '', 0, len(text)
+    while k < n:
+        c = text[k]
+        if text.startswith('//', k):
+            e = text.find('\n', k); k = n if e < 0 else e; continue
+        if text.startswith('/*', k):
+            e = text.find('*/', k + 2); k = n if e < 0 else e + 2; continue
+        if c in '"\'':
+            q = c; k += 1
+            while k < n and text[k] != q: k += 2 if text[k] == '\\' else 1
+            k += 1; hdr += q + q; continue
+        if c == '{':
+            if depth == 0:
+                h = ' '.join(hdr.split()); cur_name = h[-120:]
+                cur_ok = (bool(re.search(r'\b(class|struct|namespace|enum|union)\b', h)) or 'NVRMNVDAFramebuffer::' in h
+                          or h.startswith('extern') or '=' in h.split('(')[0] or h.endswith('=') or '[]' in h)
+            depth += 1; hdr = ''
+        elif c == '}':
+            depth -= 1
+            if depth == 0: hdr = ''
+        elif c == ';' and depth == 0: hdr = ''
+        elif depth == 0: hdr += c
+        if depth > 0 and not cur_ok and (text.startswith('FBLOG(', k) or text.startswith('FBLOGV(', k)) and not (text[k - 1].isalnum() or text[k - 1] == '_'):
+            out.append((text.count('\n', 0, k) + 1, cur_name))
+        k += 1
+    return out
+
+assert not fblog_outside_members(fb), 'FBLOG outside a member of NVRMNVDAFramebuffer (it calls trace()): %s' % fblog_outside_members(fb)
+# negative control: the free-function form that broke the build must be caught
+assert fblog_outside_members(fb.replace('void NVRMNVDAFramebuffer::wakeRetry()', 'static void wakeRetry()', 1)), 'the scan does not see FBLOG in a free function'
+# the EDID may arrive after the first publish: the range is published again then, since the HDR offer needs fHdrCapable
+take = fb[fb.index('void NVRMNVDAFramebuffer::takeEdid('):]
+assert 'if (fTimingCapsPublished) publishTimingCaps();' in take[:take.index('\n}\n')], 'takeEdid must republish the timing range'
 for need in ['q.flags & NVRM_VRAM_SCANOUT_30BIT', 'nv_iop_l10r_to_x2b10g10r10(sp[x])', 'nv_iop_bgra_to_x2b10g10r10(sp[x])']:
     assert need in acc, 'missing in NVAccel: ' + need
 for a in ['NVRMFB', 'NVRM']:

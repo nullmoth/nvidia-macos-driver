@@ -230,7 +230,7 @@ CARD=""; for i in $NV_IDS; do case " $(echo $SUPPORTED_IDS) " in *" $i "*) CARD=
 # Every device id from 1E00 up is Turing or newer (TU102 is 1E02; Volta and older sit below it), which RM drives through GSP.
 # The list above names the GeForce/RTX ids measured so far; a Quadro T1200 laptop (1FBC) was refused as "older".
 [ -n "$CARD" ] || for i in $NV_IDS; do case $i in *[!0-9A-F]*|"") ;; *) [ $((16#$i)) -ge $((16#1E00)) ] && CARD=$i;; esac; done
-[ -n "$CARD" ] || die "this NVIDIA card (device $(echo $NV_IDS)) is older than the driver supports (RTX 20 / Turing and newer); macOS keeps running on it in basic display, with no changes made"
+[ -n "$CARD" ] || die "this NVIDIA card (device $(echo $NV_IDS)) is not supported by the NullMoth driver: it needs a Turing, RTX 20, or newer card (GTX 16, RTX 20 and later). Kepler, Maxwell and Pascal cards (GTX 600 to 10 series, TITAN X/Xp/V) are not supported, see docs/CARD-SUPPORT.md. macOS installs and runs on the firmware framebuffer: the desktop and apps work, with no graphics acceleration, and no changes were made"
 ok "macOS $v, x86_64, NVIDIA GPU present"
 
 step "2. package integrity"
@@ -474,6 +474,14 @@ if [ "$PRIMARY" = 1 ]; then
   codesign --verify --strict "$SELECTOR_SOURCE" || die "primary selector signature invalid; no files changed"
   KEXTS="$KEXTS NVPrimarySelector"
 fi
+# The video codecs (vendor/nvenc) are one library beside the plugin. A package built without it would install and then
+# silently leave Ada without a hardware encoder and Safari on the wrong decoder, so the install stops before it changes anything.
+[ -f "$HERE/Library/GPUBundles/NVMTLDriver.bundle/Contents/MacOS/libnvencvt.dylib" ] || \
+  die "this package has no libnvencvt.dylib in NVMTLDriver.bundle (the video codecs); rebuild it with package/stage_nvencvt.sh"
+# A plugin built without NVMTL_RELEASE reads request files in /tmp and writes frame dumps there. Refuse it before anything changes.
+PLUGBIN="$HERE/Library/GPUBundles/NVMTLDriver.bundle/Contents/MacOS/NVMTLDriver"
+{ [ -f "$PLUGBIN" ] && LC_ALL=C grep -aq 'NVMTL_FLAVOR=release' "$PLUGBIN" && ! LC_ALL=C grep -aq 'NVMTL_FLAVOR=dev' "$PLUGBIN"; } || \
+  die "the graphics plugin in this package is not a release build (no NVMTL_FLAVOR=release marker); rebuild the package with build/build_plugin_release.sh"
 # kmutil builds the auxiliary collection from every kext in /Library/Extensions, so one that names a dependency this
 # macOS lacks stops the build for all of them. 2.5.3 report: a Realtek USB Wi-Fi kext (RtWlanU1827) needed
 # com.apple.iokit.IOUSBFamily, which macOS 15 no longer has, and the stop said only "test kernel collection build

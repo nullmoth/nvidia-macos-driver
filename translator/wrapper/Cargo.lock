@@ -78,6 +78,7 @@ dependencies = [
  "serde",
  "serde_json",
  "spirv",
+ "spirv-tools",
  "wait-timeout",
 ]
 

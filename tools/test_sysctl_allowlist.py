@@ -21,6 +21,8 @@ SOURCES = ["kexts/NVRM/NVRM.cpp", "kexts/NVRM/os-xnu2.cpp", "kexts/NVRM/os-nvkms
 WRITABLE = {"nvaccel_igpu", "nvaccel_iop", "nvaccelfb", "nvaccel_vm_sticky", "nvaccel_iop_flip", "nvaccel_surface_gpu_on",
             "nvaccel_iop_async", "nvaccel_crc_head", "nvaccel_svdiag", "nvrmfb_agdc", "nvrmfb_vram_display_aware",
             "nvrmfb_vramtest", "nvrmfb_vramtest_mode", "nvrmfb_flip_latch", "nvrmfb_flip_lean", "nvrmfb_flip_interval",
+            # Reviewed 3.2: the flip-latch rate switch (root-only). Fork: the brightness helper's saved level (root-only).
+            "nvrmfb_flip_latch_auto", "nvrmfb_backlight_disk",
             # Reviewed 2.7.2: the display-link switch the boot guard manages, and the Intel panel's test attach. Both root-only.
             "nvrmfb_agdc_k5", "nmintelfb_attach",
             # Fork Intel-panel controls: root-only; copy/blank options default off,

@@ -874,7 +874,25 @@ static BOOL nvmtl_air_unroll_wanted(NSData *air) {
 // before it gets there: a library over the cap falls through to the out-of-process path below, where a
 // crash costs a failed translation instead of the app.
 #define NVMTL_AIR_MAX_BYTES (64u * 1024u * 1024u)
+static NSString *nvmtl_air_in_memory_unlocked(NSData *air);
+// MPSCore builds its neural-network libraries on several queues at once, and each library goes through the bundled libLLVM
+// (parse, the unroll pipeline, print). One library at a time: a translation is a one-off per library (the text is cached),
+// so serialising costs nothing a second launch pays, and it removes concurrent use of the pass pipeline as a cause of a
+// crash inside the analysis manager (a Photoshop 2027 launch crashed there on a CoreML model load).
+static pthread_mutex_t gAirLLVMLock = PTHREAD_MUTEX_INITIALIZER;
 static NSString *nvmtl_air_in_memory(NSData *air) {
+    // Field diagnostic for a crash inside the bundled libLLVM: the log names each library entering and leaving the reader
+    // (size, thread) and whether it had to wait for another one, so a report that ends mid-translation shows which
+    // library the crashing thread held and what else was queued behind it.
+    BOOL waited = pthread_mutex_trylock(&gAirLLVMLock) != 0;
+    if (waited) pthread_mutex_lock(&gAirLLVMLock);
+    nvlog("library: reader enter %lu bytes thread %p%s", (unsigned long)air.length, (void *)pthread_self(), waited ? " (waited)" : "");
+    NSString *result = nvmtl_air_in_memory_unlocked(air);
+    nvlog("library: reader leave %lu bytes thread %p %s", (unsigned long)air.length, (void *)pthread_self(), result ? "ok" : "no text");
+    pthread_mutex_unlock(&gAirLLVMLock);
+    return result;
+}
+static NSString *nvmtl_air_in_memory_unlocked(NSData *air) {
     if (!nvmtl_bitcode_reader_ready()) return nil;
     if (air.length < 4 || air.length > NVMTL_AIR_MAX_BYTES) {
         nvlog("library: bitcode blob is %lu bytes - outside [4, %u], not read in process",
@@ -3094,11 +3112,11 @@ id<MTLFunction> nvmtl_link_stage(id<MTLFunction> kIn, MTLLinkedFunctions *lfIn, 
                 [handleFns addObject:c];
         if (handleFns.count && !objc_getAssociatedObject(k, &kNVMTLTableFns)) {
             objc_setAssociatedObject(k, &kNVMTLTableFns, [handleFns copy], OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-            FILE *lg = fopen(nvmtl_log_path(), "a");
+            FILE *lg = nvmtl_log_begin();
             if (lg) {
                 fprintf(lg, "pid %d NVMTL: link: \"%s\" needs no link but carries %lu linked function(s) for its handles\n",
                         getpid(), fn->_fname.UTF8String, (unsigned long)handleFns.count);
-                fclose(lg);
+                nvmtl_log_end(lg);
             }
         }
         return k;
@@ -3129,7 +3147,7 @@ id<MTLFunction> nvmtl_link_stage(id<MTLFunction> kIn, MTLLinkedFunctions *lfIn, 
     //    the descriptor line only ever showed cs_main_ - the RT pipelines came later and were dropped -
     //    and it would silently do the same here, which already made one run read as "never linked".
     {
-        FILE *lg = fopen(nvmtl_log_path(), "a");
+        FILE *lg = nvmtl_log_begin();
         if (lg) {
             fprintf(lg, "pid %d NVMTL: link: \"%s\" given linkedFunctions=%s functions=%lu private=%lu binary=%lu groups=%lu, %lu dylib(s)\n",
                     getpid(), ((NVMTLFunction *)kIn)->_fname.UTF8String, lf ? "YES" : "nil",
@@ -3138,7 +3156,7 @@ id<MTLFunction> nvmtl_link_stage(id<MTLFunction> kIn, MTLLinkedFunctions *lfIn, 
                                     ? [(NSArray *)[(id)lf valueForKey:@"privateFunctions"] count] : 0),
                     (unsigned long)lf.binaryFunctions.count, (unsigned long)lf.groups.count,
                     (unsigned long)[dylibs count]);
-            fclose(lg);
+            nvmtl_log_end(lg);
         }
     }
     if (lf.functions) [cands addObjectsFromArray:lf.functions];
@@ -3342,7 +3360,7 @@ id<MTLFunction> nvmtl_link_stage(id<MTLFunction> kIn, MTLLinkedFunctions *lfIn, 
 @end
 @implementation NVMTLVisibleFunctionTable
 - (void)setFunction:(id<MTLFunctionHandle>)f atIndex:(NSUInteger)i {
-    { static _Atomic unsigned n; if (atomic_fetch_add(&n, 1) < 8) { FILE *lg = fopen(nvmtl_log_path(), "a"); if (lg) { fprintf(lg, "pid %d NVMTL: RTBIND visible table setFunction slot %lu <- %s id %llu\n", getpid(), (unsigned long)i, f ? [[f name] UTF8String] : "nil", f && [(id)f isKindOfClass:[NVMTLFunctionHandle class]] ? (unsigned long long)((NVMTLFunctionHandle *)f)->_id : 0ull); fclose(lg); } } }
+    { static _Atomic unsigned n; if (atomic_fetch_add(&n, 1) < 8) { FILE *lg = nvmtl_log_begin(); if (lg) { fprintf(lg, "pid %d NVMTL: RTBIND visible table setFunction slot %lu <- %s id %llu\n", getpid(), (unsigned long)i, f ? [[f name] UTF8String] : "nil", f && [(id)f isKindOfClass:[NVMTLFunctionHandle class]] ? (unsigned long long)((NVMTLFunctionHandle *)f)->_id : 0ull); nvmtl_log_end(lg); } } }
     if (i >= _n) { nvlog("visible function table: setFunction atIndex:%lu beyond %lu slots - IGNORED", (unsigned long)i, (unsigned long)_n); return; }
     if (f && ![(id)f isKindOfClass:[NVMTLFunctionHandle class]]) { nvlog("visible function table: foreign handle %s - slot %lu set NULL", NSStringFromClass([(id)f class]).UTF8String, (unsigned long)i); f = nil; }
     ((uint64_t *)_buf.contents)[i] = f ? ((NVMTLFunctionHandle *)f)->_id : 0;
