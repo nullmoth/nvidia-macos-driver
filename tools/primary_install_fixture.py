@@ -82,8 +82,8 @@ class Install(unittest.TestCase):
             (b.parent.parent/'Info.plist').write_bytes(plistlib.dumps({'CFBundleIdentifier':'com.nullmoth.NVAccel','NMTargetOSMajor':major}))
         for k in KEXTS:
             b=self.payload/f'Library/Extensions/{k}.kext/Contents/MacOS/{k}';b.parent.mkdir(parents=True);b.write_bytes(('new-'+k).encode())
-        for b in ['NVMTLDriver.bundle','NVIDIAShared.bundle','nvmtl']:
-            p=self.payload/'Library/GPUBundles'/b;p.mkdir(parents=True);(p/'fixture').write_text('new-'+b)
+        for b in ['NVMTLDriver.bundle','nvmtl']:   # the package no longer carries NVIDIAShared.bundle; the old copy below is
+            p=self.payload/'Library/GPUBundles'/b;p.mkdir(parents=True);(p/'fixture').write_text('new-'+b)   # restored on rollback
         lib=self.payload/'Library/GPUBundles/NVMTLDriver.bundle/Contents/MacOS/libnvencvt.dylib';lib.parent.mkdir(parents=True);lib.write_text('new-codecs')
         shutil.copy(self.plugin,lib.parent/'NVMTLDriver')   # install.sh refuses a plugin without the release marker
         (self.payload/'Library/GPUBundles/nvmtl-allow.txt').write_text('new-allow')

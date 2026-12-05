@@ -145,8 +145,10 @@ def stage(base, zink, output, components=None, native_gld=False, records=None, w
     base_tools.validate_modeset_abi(base)
     for major in ('15', '26'):
         base_tools.bundle(base / 'Library/NullMoth/kexts' / major / 'NVAccel.kext', 'NVAccel')
-    for name in ('NVMTLDriver', 'NVIDIAShared'):
-        base_tools.bundle(base / 'Library/GPUBundles' / (name + '.bundle'), name)
+    base_tools.bundle(base / 'Library/GPUBundles/NVMTLDriver.bundle', 'NVMTLDriver')
+    # NVIDIAShared.bundle held NVIDIA's closed compiler libraries; build/stage_package.py leaves it out.
+    base_tools.require(not (base / 'Library/GPUBundles/NVIDIAShared.bundle').exists(),
+                       'the base carries NVIDIAShared.bundle (NVIDIA closed compiler libraries)')
     for name in ('libvulkan_nouveau.dylib', 'libvulkan.1.4.362.dylib', 'nvk_icd.json'):
         base_tools.regular(base / BASE_RUNTIME / name)
     base_tools.validate_wine_frontend(base / BASE_RUNTIME / 'wine')
@@ -307,13 +309,6 @@ def stage(base, zink, output, components=None, native_gld=False, records=None, w
             run('codesign', '--force', '--sign', '-', binary)
             run('codesign', '--verify', '--strict', binary)
         run('codesign', '--verify', '--strict', payload / 'Library/GPUBundles/NVMTLDriver.bundle')
-        # Upstream NVIDIAShared seals ELF/scripts as nested code with signatures
-        # in xattrs, which a portable tar does not retain. Check its executable
-        # and Mach-O children; the complete package manifest covers ELF/scripts.
-        shared = payload / 'Library/GPUBundles/NVIDIAShared.bundle'
-        run('codesign', '--verify', '--strict', '--ignore-resources', shared)
-        for name in ('libLLVM.dylib', 'libzstd.1.dylib', 'nvvmdrive'):
-            run('codesign', '--verify', '--strict', shared / 'Contents/PlugIns' / name)
         shutil.copy2(ROOT / 'docs/ZINK-OPENGL.md', runtime / 'ZINK-OPENGL.md')
         shutil.copy2(ROOT / 'docs/ZINK-SEQUOIA-ABI.json', runtime / 'CGL-ABI-EVIDENCE.json')
         shutil.copy2(ROOT / 'docs/ZINK-SEQUOIA-TESTS.json', runtime / 'CGL-SEQUOIA-TESTS.json')

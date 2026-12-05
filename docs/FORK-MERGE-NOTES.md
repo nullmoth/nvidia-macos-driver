@@ -22,6 +22,10 @@ Taken from upstream:
 - Codecs: the encoder engine fallback (#550) and keyframes without `NotSync` (#388),
   ported to `video/nvenc-turing.patch`. Installer: refuses non-release plugins and
   packages without `libnvencvt.dylib`. Uninstaller: removes guard state.
+- Package: complete packages start from the signature-verified upstream package, not
+  the previous fork release. `NVIDIAShared.bundle` (NVIDIA's closed compiler libraries,
+  used only by the `NVMTL_VENDOR_COMPILER` developer switch) is no longer shipped.
+  `install.sh` backs up and removes an installed copy; rollback restores it.
 
 Retained from the fork:
 

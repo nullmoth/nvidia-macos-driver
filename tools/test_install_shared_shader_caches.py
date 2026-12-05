@@ -13,7 +13,7 @@ root = pathlib.Path(__file__).resolve().parents[1]
 def ok(t):
     try:
         stash = t.index('mv "$GB/nvmtl/$c" "$T/keep-$c"')
-        # the fork's recursive chmod also covers its native GLD and NVIDIAShared bundles on the same line
+        # the fork's recursive chmod also covers its native GLD bundle on the same line
         recursive = re.search(r'chmod -R go-w,a\+rX [^\n]*"\$GB/NVMTLDriver\.bundle"[^\n]*"\$GB/nvmtl"', t).start()
         mk = t.index('mkdir -p "$GB/nvmtl/aircache" "$GB/nvmtl/spvcache"')
         restore = t.index('mv "$T/keep-$c" "$GB/nvmtl/$c"')

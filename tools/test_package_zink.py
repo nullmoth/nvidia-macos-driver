@@ -34,8 +34,7 @@ class PackageZinkTests(unittest.TestCase):
             self.bundle(self.base / 'Library/Extensions' / (name + '.kext'), name)
         for major in ('15', '26'):
             self.bundle(self.base / 'Library/NullMoth/kexts' / major / 'NVAccel.kext', 'NVAccel')
-        for name in ('NVMTLDriver', 'NVIDIAShared'):
-            self.bundle(self.base / 'Library/GPUBundles' / (name + '.bundle'), name)
+        self.bundle(self.base / 'Library/GPUBundles/NVMTLDriver.bundle', 'NVMTLDriver')
         for name in ('libvulkan_nouveau.dylib', 'libvulkan.1.4.362.dylib'):
             self.put(self.base / pkg.BASE_RUNTIME / name, b'base runtime')
         self.put(self.base / pkg.BASE_RUNTIME / 'nvk_icd.json', json.dumps({'ICD': {'library_path': '/Library/GPUBundles/nvmtl/libvulkan_nouveau.dylib'}}).encode())

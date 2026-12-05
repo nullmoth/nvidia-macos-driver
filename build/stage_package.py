@@ -485,8 +485,7 @@ def stage(args):
 
     for name in ("install.sh", "uninstall.sh", "VERSION", "Library/GPUBundles/nvmtl-allow.txt"):
         regular(base / name)
-    for name in ("Library/GPUBundles/NVIDIAShared.bundle", "Users/Shared/nvfw"):
-        require((base / name).is_dir(), "incomplete upstream package: " + name)
+    require((base / "Users/Shared/nvfw").is_dir(), "incomplete upstream package: Users/Shared/nvfw")
     bundle(base / PLUGIN, "NVMTLDriver")
     for name in ("NVRM", "NVRMAGDC", "NVRMFB"):
         bundle(base / "Library/Extensions" / (name + ".kext"), name)
@@ -569,6 +568,11 @@ def stage(args):
     with tempfile.TemporaryDirectory(prefix=".nullmoth-stage-", dir=output.parent) as temporary:
         work = Path(temporary) / "pkgroot"
         shutil.copytree(base, work, symlinks=True)
+        # Packages up to 3.0.5-nvk carried NVIDIAShared.bundle with NVIDIA's closed compiler libraries, which only the
+        # NVMTL_VENDOR_COMPILER developer switch used. The package does not ship them; install.sh removes an old copy.
+        shared = work / "Library/GPUBundles/NVIDIAShared.bundle"
+        if shared.exists() or shared.is_symlink():
+            shutil.rmtree(shared)
         if nvrm:
             destination = work / NVRM
             shutil.rmtree(destination)

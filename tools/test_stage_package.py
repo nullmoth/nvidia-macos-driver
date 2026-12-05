@@ -227,6 +227,7 @@ class StagePackage(unittest.TestCase):
         self.assertEqual((self.output / STAGE.TRANSLATOR).read_bytes(), self.translator.read_bytes())
         self.assertEqual((self.output / STAGE.FRAMEBUFFER / "Contents/Info.plist").read_bytes(), self.plist.read_bytes())
         self.assertEqual((self.output / STAGE.PLUGIN / "Contents/Resources/preserved.txt").read_bytes(), b"plugin resources")
+        self.assertFalse((self.output / "Library/GPUBundles/NVIDIAShared.bundle").exists())
         for relative in STAGE.ACCEL.values():
             self.assertEqual((self.output / relative / "Contents/MacOS/NVAccel").read_bytes(), b"upstream binary")
             self.assert_manifest(self.output / relative.parent)
