@@ -5630,13 +5630,16 @@ IOReturn NVRMNVDAFramebuffer::familyDidWakeGated(void *, void *, void *, void *)
     const SInt32 owed = fWillSleepOff;
     IOReturn r1 = deliverFramebufferNotification(kIOFBNotifyDidWake, (void *)true);
     IOReturn r2 = deliverFramebufferNotification(kIOFBNotifyDidWake, (void *)false);
+    const uint64_t replayStart = mach_absolute_time();
     for (SInt32 i = 1; i < owed; ++i)
         r2 = deliverFramebufferNotification(kIOFBNotifyDidWake, (void *)false);
+    uint64_t replayNs = 0; absolutetime_to_nanoseconds(mach_absolute_time() - replayStart, &replayNs);
     IOReturn r3 = deliverFramebufferNotification(kIOFBNotifyDidPowerOn, (void *)false);
     pagingState = true;
     fWakeGate->commandWakeup(&fServerConnect, false);   // IOGraphicsWorkLoop::wakeupGate, as handleEvent(DidWake) does
-    FBLOG("system wake: clients told DidWake true and %d x false (0x%x/0x%x) for %d sleep(s), DidPowerOn (0x%x), "
-          "paging on, WindowServer woken", owed > 1 ? (int)owed : 1, r1, r2, (int)owed, r3);
+    FBLOG("system wake: paging on, WindowServer woken; clients told DidWake true and %d x false (0x%x/0x%x) for %d "
+          "sleep(s), replay %llu ms, DidPowerOn (0x%x)", owed > 1 ? (int)owed : 1, r1, r2, (int)owed,
+          replayNs / 1000000ULL, r3);
     fWillSleepOff = 0;
     return kIOReturnSuccess;
 }
