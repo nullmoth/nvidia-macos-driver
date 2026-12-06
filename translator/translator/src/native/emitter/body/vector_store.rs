@@ -1355,8 +1355,6 @@ impl Emitter {
                 Some(loaded),
                 vec![Operand::IdRef(leaf_ptr)],
             ));
-            // Compare the SPIR-V types, not the AIR ones: a bfloat member is stored as an i16, so a
-            // `{ bfloat, bfloat }` read as `<2 x i16>` needs no bitcast (and OpBitcast to its own type is invalid).
             if leaf_type == lane_type {
                 components.push(Operand::IdRef(loaded));
             } else {

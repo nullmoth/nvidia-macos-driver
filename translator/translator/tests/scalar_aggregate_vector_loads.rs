@@ -74,7 +74,6 @@ fn a_float2_read_of_a_three_word_struct_is_still_refused() {
 
 #[test]
 fn a_bfloat_pair_read_as_i16_lanes_needs_no_bitcast() {
-    // bfloat is stored as an i16, so its lanes already have the vector's SPIR-V type
     let ll = r#"target triple = "air64_v28-apple-macosx26.7.0"
 
 define <4 x float> @path_tile_vertex(i32 %vid) {
