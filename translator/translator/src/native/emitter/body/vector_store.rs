@@ -1280,4 +1280,100 @@ impl Emitter {
         }
         Ok(true)
     }
+
+    /// A vector read through a pointer to an aggregate of plain scalars, lane for
+    /// lane: `load <2 x float>` through a pointer to `{ i32, i32 }`.
+    ///
+    /// GPUI (Discord's client, Zed) keeps a path-tiling origin in a local struct
+    /// and reinterprets it as a `float2`. None of the aggregate helpers above take
+    /// that shape — they look for a bare scalar array, a vector, or a single
+    /// leading scalar of the vector's whole width — so the read was refused with
+    /// "cannot reinterpret load ... with non-bitcastable pointee Struct([Int(32),
+    /// Int(32)]) to Vector(Float, 2)" and the window never opened. Load each scalar
+    /// leaf, bitcast it to the lane type and build the vector.
+    pub(in crate::native::emitter) fn emit_scalar_aggregate_to_vector_load(
+        &mut self,
+        result: Word,
+        pointee: &LlType,
+        result_ty: &LlType,
+        ptr_value: &TypedValue,
+        ptr: Word,
+        instructions: &mut Vec<Instruction>,
+    ) -> Result<bool, String> {
+        let LlType::Vector(lane_ty, lanes) = result_ty else {
+            return Ok(false);
+        };
+        let Some(lane_bits) = bitcast_width(lane_ty) else {
+            return Ok(false);
+        };
+        let leaves: Vec<LlType> = match pointee {
+            LlType::Struct(fields) => fields.clone(),
+            LlType::Array(elem, len) if *len > 0 => vec![(**elem).clone(); *len as usize],
+            _ => return Ok(false),
+        };
+        if leaves.is_empty() || leaves.len() != *lanes as usize {
+            return Ok(false);
+        }
+        // Exactly one plain scalar of the lane's width per lane; aggregate members
+        // are the business of the helpers above.
+        if !leaves.iter().all(|leaf| {
+            !matches!(
+                leaf,
+                LlType::Vector(..) | LlType::Array(..) | LlType::Struct(_) | LlType::Ptr(_)
+            ) && bitcast_width(leaf) == Some(lane_bits)
+        }) {
+            return Ok(false);
+        }
+
+        let storage = match self.resolve_type(&ptr_value.ty)? {
+            LlType::Ptr(addrspace) => self.pointer_storage_for(&ptr_value.value, addrspace)?,
+            other => {
+                return Err(format!(
+                    "native emitter: load pointer is not a pointer: {other:?}"
+                ))
+            }
+        };
+        let lane_type = self.type_id(lane_ty)?;
+        let mut components: Vec<Operand> = Vec::with_capacity(leaves.len());
+        for (index, leaf) in leaves.iter().enumerate() {
+            let leaf_ptr_ty = self.ptr_type_id(storage, leaf)?;
+            let leaf_ptr = self.fresh();
+            instructions.push(Self::inst(
+                Op::InBoundsAccessChain,
+                Some(leaf_ptr_ty),
+                Some(leaf_ptr),
+                vec![
+                    Operand::IdRef(ptr),
+                    Operand::IdRef(self.const_uint(index as u32)?),
+                ],
+            ));
+            let leaf_type = self.type_id(leaf)?;
+            let loaded = self.fresh();
+            instructions.push(Self::inst(
+                Op::Load,
+                Some(leaf_type),
+                Some(loaded),
+                vec![Operand::IdRef(leaf_ptr)],
+            ));
+            if types_compatible(leaf, lane_ty) {
+                components.push(Operand::IdRef(loaded));
+            } else {
+                let lane = self.fresh();
+                instructions.push(Self::inst(
+                    Op::Bitcast,
+                    Some(lane_type),
+                    Some(lane),
+                    vec![Operand::IdRef(loaded)],
+                ));
+                components.push(Operand::IdRef(lane));
+            }
+        }
+        instructions.push(Self::inst(
+            Op::CompositeConstruct,
+            Some(self.type_id(result_ty)?),
+            Some(result),
+            components,
+        ));
+        Ok(true)
+    }
 }
