@@ -71,3 +71,29 @@ fn a_float2_read_of_a_three_word_struct_is_still_refused() {
         panic!("a three-word struct read as float2 translated ({} bytes)", spv.len());
     }
 }
+
+#[test]
+fn a_bfloat_pair_read_as_i16_lanes_needs_no_bitcast() {
+    // bfloat is stored as an i16, so its lanes already have the vector's SPIR-V type
+    let ll = r#"target triple = "air64_v28-apple-macosx26.7.0"
+
+define <4 x float> @path_tile_vertex(i32 %vid) {
+entry:
+  %tile = alloca { bfloat, bfloat }, align 2
+  %v = load <2 x i16>, ptr %tile, align 4
+  %x = extractelement <2 x i16> %v, i32 0
+  %y = extractelement <2 x i16> %v, i32 1
+  %fx = uitofp i16 %x to float
+  %fy = uitofp i16 %y to float
+  %a = insertelement <4 x float> poison, float %fx, i32 0
+  %b = insertelement <4 x float> %a, float %fy, i32 1
+  %c = insertelement <4 x float> %b, float 0.0, i32 2
+  %d = insertelement <4 x float> %c, float 1.0, i32 3
+  ret <4 x float> %d
+}
+"#;
+    let spv = translate(ll).unwrap_or_else(|e| panic!("the read must translate: {e}"));
+    let asm = disassemble(&spv).expect("disassemble");
+    assert_eq!(asm.lines().filter(|l| l.contains("OpBitcast")).count(), 0, "no same-type bitcast:\n{asm}");
+    spirv_val(&spv);
+}
