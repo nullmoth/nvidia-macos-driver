@@ -7,6 +7,13 @@ mount points, worktree locations and build/cache paths. Use repository-relative
 references and keep only installation paths needed for setup or recovery.
 Keep raw local build/test records outside published documentation.
 
+## Code comments
+
+Standing user instruction, updated 2026-12-06: do not add comments to code, scripts or tests.
+Use clear names and structure instead. Put reasoning in commit messages, pull request
+descriptions or documentation. Leave existing comments unless the change makes them wrong.
+Do not strip comments from upstream or contributor code only to apply this rule.
+
 ## Fork merge instructions
 
 Before merging upstream into this fork, read [docs/FORK-MERGE-NOTES.md](docs/FORK-MERGE-NOTES.md).
