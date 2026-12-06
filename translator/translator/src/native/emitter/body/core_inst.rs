@@ -2509,6 +2509,16 @@ impl Emitter {
                 )? {
                     return Ok(());
                 }
+                if self.emit_scalar_aggregate_to_vector_load(
+                    result,
+                    &pointee,
+                    &result_ty,
+                    &load.ptr,
+                    ptr,
+                    instructions,
+                )? {
+                    return Ok(());
+                }
                 if bitcast_width(&pointee).is_none()
                     && self.emit_leading_byte_reinterpret_load(
                         result,
