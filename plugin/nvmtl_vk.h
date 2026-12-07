@@ -35,6 +35,7 @@ typedef struct { void *img; void *mem; void *view; uint32_t w, h; size_t alloc; 
                  uint8_t hz_ut;
                  uint8_t linear; /* buffer alias: 1 = 128-byte aligned, 2 = shadow required even without mixed tiling */
                  uint8_t alias_a8; /* component mapping of the base image view */
+                 uint8_t is_surface;
                  void *sparse; /* optional sparse-image state, alongside the fork alias metadata */
                } nvk_image;   /* hazard model: 0 not yet known, 1 tracked, 2 untracked (Metal hazardTrackingMode) */
 #define NVMTL_NVAR 16

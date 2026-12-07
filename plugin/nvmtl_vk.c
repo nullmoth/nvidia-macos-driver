@@ -415,7 +415,7 @@ void nvmtl_vk_counts(uint64_t *bm, uint64_t *bg, uint64_t *im, uint64_t *ig, siz
     X(vkCreateImageView) X(vkCreateRenderPass) X(vkCreateFramebuffer) X(vkCreateShaderModule) X(vkDestroyShaderModule) X(vkCreatePipelineLayout) X(vkDestroyPipelineLayout) \
     X(vkDestroyPipeline) X(vkDestroyRenderPass) X(vkCreateGraphicsPipelines) X(vkCreateComputePipelines) X(vkCmdDispatch) X(vkCmdPushConstants) X(vkCreateCommandPool) X(vkAllocateCommandBuffers) X(vkBeginCommandBuffer) \
     X(vkCmdBeginRenderPass) X(vkCmdBindPipeline) X(vkCmdDraw) X(vkCmdEndRenderPass) X(vkEndCommandBuffer) \
-    X(vkQueueSubmit) X(vkQueueBindSparse) X(vkGetImageSparseMemoryRequirements) X(vkCreateFence) X(vkWaitForFences) X(vkResetFences) X(vkDestroyFence) X(vkCmdCopyImageToBuffer) X(vkCmdCopyBufferToImage) X(vkCmdCopyBuffer) \
+    X(vkQueueSubmit) X(vkQueueBindSparse) X(vkGetImageSparseMemoryRequirements) X(vkCreateFence) X(vkWaitForFences) X(vkResetFences) X(vkGetFenceStatus) X(vkDestroyFence) X(vkCmdCopyImageToBuffer) X(vkCmdCopyBufferToImage) X(vkCmdCopyBuffer) \
     X(vkCmdPipelineBarrier) X(vkCmdClearColorImage) X(vkCmdClearDepthStencilImage) X(vkDeviceWaitIdle) X(vkFreeCommandBuffers) X(vkCmdSetViewport) X(vkCmdSetScissor) X(vkCmdSetPrimitiveTopology) X(vkCmdSetPrimitiveRestartEnable) X(vkCmdBindVertexBuffers) X(vkCreateDescriptorSetLayout) X(vkCreateDescriptorPool) X(vkDestroyDescriptorPool) X(vkDestroyDescriptorSetLayout) X(vkAllocateDescriptorSets) X(vkUpdateDescriptorSets) X(vkCmdBindDescriptorSets) X(vkCreateSampler) X(vkDestroySampler) X(vkFreeDescriptorSets) X(vkCmdSetBlendConstants) X(vkCmdSetStencilReference) X(vkCmdSetDepthBias) X(vkCmdFillBuffer) X(vkCmdBindIndexBuffer) X(vkCmdDrawIndexed) X(vkCmdCopyImage) X(vkCmdBlitImage) X(vkGetBufferDeviceAddress) X(vkCmdWriteTimestamp) X(vkCreateQueryPool) X(vkCmdResetQueryPool) X(vkCmdBeginQuery) X(vkCmdEndQuery) X(vkCmdCopyQueryPoolResults) X(vkGetQueryPoolResults) X(vkDestroyQueryPool) X(vkResetQueryPool) X(vkCmdDrawIndirect) X(vkCmdDrawIndexedIndirect) X(vkCmdDispatchIndirect) X(vkCmdSetCullMode) X(vkCmdSetFrontFace) X(vkCmdSetDepthTestEnable) X(vkCmdSetDepthWriteEnable) X(vkCmdSetDepthCompareOp) \
     X(vkDestroyBuffer) X(vkFreeMemory) X(vkDestroyImage) X(vkDestroyImageView) X(vkDestroyFramebuffer) X(vkDestroyCommandPool) \
     X(vkCmdSetStencilTestEnable) X(vkCmdSetStencilOp) X(vkCmdSetStencilCompareMask) X(vkCmdSetStencilWriteMask) X(vkCmdSetDepthBiasEnable) \
@@ -9734,6 +9734,7 @@ void nvmtl_vk_buffer_retire(nvk_buffer *b)
 void nvmtl_vk_image_destroy(nvk_image *i)
 {
     if (g_state != 1 || !i || !i->img) return;
+    nvmtl_vk_image_upload_barrier(i);
     nvmtl_att_views_drop((VkImage)i->img);
     if (i->view) nvmtl_fb_cache_drop_view(i->view);
     g_img_gone++;
@@ -9851,6 +9852,7 @@ void nvmtl_vk_image_recycled(nvk_image *i) { if (nvmtl_fx_records_on() && i && i
 void nvmtl_vk_image_free_backing(nvk_image *o)
 {
     if (g_state != 1 || !o || !o->img) return;
+    nvmtl_vk_image_upload_barrier(o);
     if (nvmtl_fx_records_on()) {
         pthread_mutex_lock(&g_sl_lock); nvmtl_im_died(&g_im, o->img, g_cmd_submitted); pthread_mutex_unlock(&g_sl_lock);
     }
@@ -9881,6 +9883,7 @@ int nvmtl_vk_image_migrate(nvk_image *i, int to_sysmem, int a8, nvk_image *old_o
 {
     if (g_state != 1 || !i || !i->img || i->placed || !i->usage || i->vfl || i->samples > 1 || i->mtl_type == 4 || i->mtl_type > 7
         || (i->usage & VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT)) return -1;
+    nvmtl_vk_image_upload_barrier(i);
     if (!to_sysmem == !i->sysmem) return 1;
     const uint32_t t = i->mtl_type, mips = i->mips ? i->mips : 1, nl = t == 7 ? 1 : (i->layers ? i->layers : 1);
     VkImageCreateInfo ici = { VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, NULL, (VkImageCreateFlags)i->vkflags,
@@ -10449,28 +10452,72 @@ int nvmtl_vk_cmd_prepare_sampled_image(nvk_cmdbuf *c, nvk_image *img, int storag
     return 0;
 }
 
-// Asynchronous texture upload (NVMTL_ASYNC_TEX_UPLOAD, default OFF). replaceRegion otherwise submits a copy
-// and drains the GPU before returning, so a GL app that uploads many textures per frame stalls once per
-// upload. With the flag on, a region upload gets its OWN staging buffer and command buffer, is submitted
-// without waiting, and its handle is kept on the image (nvk_image.up_token). The handle is finished (fence
-// waited, staging freed) before anything overwrites, reads back or frees that image's memory -- see
-// plugin/nvmtl_tex_upload.h for the invariants (unit-tested in tools/test_tex_upload.c). An earlier attempt
-// (community PR #96) deferred the wait without this lifetime guard and corrupted IOSurface textures that are
-// uploaded then destroyed; the guard below is what makes it safe, and it is a no-op on the synchronous path
-// because up_token is only ever set here.
-static int nvmtl_async_tex_upload(void)
+// Asynchronous texture upload (NVMTL_ASYNC_TEX_UPLOAD, default ON for non-IOSurface textures; 0 disables, 1 forces all).
+// replaceRegion otherwise submits a copy and drains the GPU before returning, so an app that uploads textures while the GPU
+// is busy stalls once per upload. With async on, a region upload gets a pooled staging buffer and its own command buffer,
+// submits without waiting, and keeps its handle on the image (nvk_image.up_token). The handle is finished before anything
+// overwrites, reads back, migrates or frees that image's memory -- see plugin/nvmtl_tex_upload.h for the invariants.
+static int nvmtl_async_tex_upload_mode(void)
+{
+    static int mode = -1;
+    if (mode < 0) {
+        const char *e = getenv("NVMTL_ASYNC_TEX_UPLOAD");
+        mode = !e || !*e ? 2 : e[0] == '0' ? 0 : 1;
+        nvlog("vk: async texture upload %s (NVMTL_ASYNC_TEX_UPLOAD=%s)",
+              mode == 2 ? "ON for non-IOSurface (default)" : mode == 1 ? "ON (all)" : "OFF", e ? e : "unset");
+    }
+    return mode;
+}
+static int nvmtl_async_stage_pool_on(void)
 {
     static int on = -1;
-    if (on < 0) {
-        const char *e = getenv("NVMTL_ASYNC_TEX_UPLOAD");
-        on = e && e[0] == '1';
-        nvlog("vk: async texture upload %s (NVMTL_ASYNC_TEX_UPLOAD)", on ? "ON" : "OFF (default)");
-    }
+    if (on < 0) { const char *e = getenv("NVMTL_ASYNC_STAGE_POOL"); on = !(e && e[0] == '0'); }
     return on;
 }
-typedef struct { nvmtl_inflight infl; nvk_buffer stage; nvk_cmdbuf cb; } nvmtl_asyncup;
+#define NVMTL_ASYNC_STAGE_CAP 16
+#define NVMTL_ASYNC_STAGE_MAX_ONE (16u << 20)
+#define NVMTL_ASYNC_STAGE_MAX_TOTAL (32u << 20)
+#define NVMTL_ASYNC_INFLIGHT_CAP 32
+static pthread_mutex_t g_async_stage_lock = PTHREAD_MUTEX_INITIALIZER;
+static nvk_buffer g_async_stage_pool[NVMTL_ASYNC_STAGE_CAP];
+static unsigned g_async_stage_n;
+static size_t g_async_stage_bytes;
+typedef struct nvmtl_asyncup {
+    nvmtl_inflight infl;
+    nvk_buffer stage;
+    nvk_cmdbuf cb;
+    nvk_image *owner;
+    struct nvmtl_asyncup *prev, *next;
+    int listed;
+} nvmtl_asyncup;
 static pthread_mutex_t g_asyncup_mutex = PTHREAD_MUTEX_INITIALIZER;
-// Atomically read and clear an image's pending async-upload handle (the consume/finish-first decision).
+static nvmtl_asyncup *g_asyncup_head, *g_asyncup_tail;
+static unsigned g_asyncup_n;
+static void nvmtl_asyncup_stage_put(nvk_buffer *b)
+{
+    if (!b || !b->buf) return;
+    if (nvmtl_async_stage_pool_on() && g_state == 1 && b->size <= NVMTL_ASYNC_STAGE_MAX_ONE) {
+        pthread_mutex_lock(&g_async_stage_lock);
+        if (g_async_stage_n < NVMTL_ASYNC_STAGE_CAP && g_async_stage_bytes + b->size <= NVMTL_ASYNC_STAGE_MAX_TOTAL) {
+            g_async_stage_pool[g_async_stage_n++] = *b;
+            g_async_stage_bytes += b->size;
+            memset(b, 0, sizeof *b);
+            pthread_mutex_unlock(&g_async_stage_lock);
+            return;
+        }
+        pthread_mutex_unlock(&g_async_stage_lock);
+    }
+    nvmtl_vk_buffer_destroy(b);
+}
+static void nvmtl_asyncup_unlink_locked(nvmtl_asyncup *au)
+{
+    if (!au || !au->listed) return;
+    if (au->prev) au->prev->next = au->next; else g_asyncup_head = au->next;
+    if (au->next) au->next->prev = au->prev; else g_asyncup_tail = au->prev;
+    au->prev = au->next = NULL;
+    au->listed = 0;
+    if (g_asyncup_n) g_asyncup_n--;
+}
 static uint64_t nvmtl_asyncup_take(nvk_image *img)
 {
     if (!img) return 0;
@@ -10478,6 +10525,11 @@ static uint64_t nvmtl_asyncup_take(nvk_image *img)
     nvmtl_up_state s = { img->up_token };
     const uint64_t token = nvmtl_up_before_consume(&s);
     img->up_token = 0;
+    if (token) {
+        nvmtl_asyncup *au = (nvmtl_asyncup *)(uintptr_t)token;
+        au->owner = NULL;
+        nvmtl_asyncup_unlink_locked(au);
+    }
     pthread_mutex_unlock(&g_asyncup_mutex);
     return token;
 }
@@ -10487,19 +10539,86 @@ static void nvmtl_asyncup_store(nvk_image *img, uint64_t token)
     nvmtl_up_state s = { img->up_token };
     nvmtl_up_set(&s, token);
     img->up_token = s.infl;
+    nvmtl_asyncup *au = (nvmtl_asyncup *)(uintptr_t)token;
+    if (au) {
+        au->owner = img;
+        au->prev = g_asyncup_tail;
+        au->next = NULL;
+        if (g_asyncup_tail) g_asyncup_tail->next = au; else g_asyncup_head = au;
+        g_asyncup_tail = au;
+        au->listed = 1;
+        g_asyncup_n++;
+    }
     pthread_mutex_unlock(&g_asyncup_mutex);
 }
-// Finish (fence-wait) and free a handle taken from an image. Called OUTSIDE the lock so one image's wait
-// never blocks uploads to another; a no-op on 0 (which is every call on the synchronous path).
 static void nvmtl_asyncup_finish(uint64_t token)
 {
     if (!token) return;
     nvmtl_asyncup *au = (nvmtl_asyncup *)(uintptr_t)token;
-    nvmtl_vk_submit_finish(&au->infl);
-    nvmtl_vk_buffer_destroy(&au->stage);
+    const int rc = nvmtl_vk_submit_finish(&au->infl);
+    if (!rc) nvmtl_asyncup_stage_put(&au->stage);
+    else nvmtl_vk_buffer_destroy(&au->stage);
     free(au);
 }
-// Public guard for the consumers (readback, surface-out, migration, destroy): finish a pending upload first.
+static void nvmtl_asyncup_reap_done(void)
+{
+    if (g_state != 1 || !pvkGetFenceStatus) return;
+    nvmtl_asyncup *ready = NULL;
+    pthread_mutex_lock(&g_asyncup_mutex);
+    for (nvmtl_asyncup *au = g_asyncup_head; au; ) {
+        nvmtl_asyncup *next = au->next;
+        if (au->infl.fence && pvkGetFenceStatus(g_dev, au->infl.fence) == VK_SUCCESS) {
+            if (au->owner && au->owner->up_token == (uint64_t)(uintptr_t)au) au->owner->up_token = 0;
+            au->owner = NULL;
+            nvmtl_asyncup_unlink_locked(au);
+            au->next = ready;
+            ready = au;
+        }
+        au = next;
+    }
+    pthread_mutex_unlock(&g_asyncup_mutex);
+    while (ready) {
+        nvmtl_asyncup *au = ready;
+        ready = au->next;
+        au->next = NULL;
+        nvmtl_asyncup_finish((uint64_t)(uintptr_t)au);
+    }
+}
+static int nvmtl_asyncup_stage_take(size_t bytes, nvk_buffer *out)
+{
+    memset(out, 0, sizeof *out);
+    nvmtl_asyncup_reap_done();
+    if (nvmtl_async_stage_pool_on()) {
+        const size_t max_fit = bytes > (128u << 10) ? bytes * 2 : (256u << 10);
+        pthread_mutex_lock(&g_async_stage_lock);
+        int best = -1;
+        for (unsigned i = 0; i < g_async_stage_n; i++) {
+            const size_t sz = g_async_stage_pool[i].size;
+            if (sz >= bytes && sz <= max_fit && (best < 0 || sz < g_async_stage_pool[best].size)) best = (int)i;
+        }
+        if (best >= 0) {
+            *out = g_async_stage_pool[best];
+            g_async_stage_bytes -= out->size;
+            g_async_stage_pool[best] = g_async_stage_pool[--g_async_stage_n];
+            pthread_mutex_unlock(&g_async_stage_lock);
+            return 0;
+        }
+        pthread_mutex_unlock(&g_async_stage_lock);
+    }
+    size_t alloc_sz = bytes;
+    if (nvmtl_async_stage_pool_on() && alloc_sz <= NVMTL_ASYNC_STAGE_MAX_ONE) {
+        const size_t min_sz = 64u << 10;
+        if (alloc_sz < min_sz) alloc_sz = min_sz;
+        else if (alloc_sz <= (1u << 20)) {
+            size_t p2 = min_sz;
+            while (p2 < alloc_sz) p2 <<= 1;
+            alloc_sz = p2;
+        } else {
+            alloc_sz = (alloc_sz + (64u << 10) - 1u) & ~((size_t)(64u << 10) - 1u);
+        }
+    }
+    return nvmtl_vk_buffer_create(alloc_sz, 1, out);
+}
 void nvmtl_vk_image_upload_barrier(nvk_image *img) { nvmtl_asyncup_finish(nvmtl_asyncup_take(img)); }
 
 int nvmtl_vk_image_write_region_level(nvk_queue *q, nvk_image *img, const void *src, size_t row_bytes,
@@ -10516,20 +10635,28 @@ int nvmtl_vk_image_write_region_level_layer(nvk_queue *q, nvk_image *img, const 
     const uint32_t cols = nvmtl_blocks(w, img->bw), rows = nvmtl_blocks(h, img->bh);
     if (img->bw > 1 && ((x % img->bw) || (y % img->bh))) { nvlog("image_write_region: origin (%u,%u) is not block-aligned (%ux%u blocks)", x, y, img->bw, img->bh); return -1; }
     if (row_bytes < (size_t)cols * bpp) { nvlog("image_write_region: bytesPerRow %zu < %u blocks * %zu B", row_bytes, cols, bpp); return -1; }
-    const size_t bytes = (size_t)cols * rows * bpp;
-    // Decide sync vs async. Async gives the upload its own staging buffer + command buffer so the submission
-    // can be left in flight; sync keeps the shared per-thread staging buffer and waits (the default path).
+    const size_t tight = (size_t)cols * bpp;
+    const size_t bytes = tight * rows;
+    const int amode = nvmtl_async_tex_upload_mode();
+    const int want_async = g_up_force_async || amode == 1 || (amode == 2 && !img->is_surface);
+    pthread_mutex_lock(&g_asyncup_mutex);
     nvmtl_up_state upst = { img->up_token };
     uint64_t finish_first = 0;
-    const nvmtl_up_submit mode = nvmtl_up_before_upload(&upst, nvmtl_async_tex_upload() || g_up_force_async, &finish_first);
+    const nvmtl_up_submit mode = nvmtl_up_before_upload(&upst, want_async, &finish_first);
+    pthread_mutex_unlock(&g_asyncup_mutex);
     nvmtl_asyncup *au = NULL;
     nvk_buffer *stageb, stage_sync;
     nvk_cmdbuf local_cb, *c;
+    if (finish_first) nvmtl_asyncup_finish(nvmtl_asyncup_take(img));
     if (mode == NVMTL_UP_SUBMIT_ASYNC) {
-        // a prior async upload to THIS image must land before we overwrite the texture or its staging
-        if (finish_first) nvmtl_asyncup_finish(nvmtl_asyncup_take(img));
-        au = (nvmtl_asyncup *)calloc(1, sizeof *au);
-        if (!au || nvmtl_vk_buffer_create(bytes, 1, &au->stage)) { free(au); au = NULL; }   // fall back to sync
+        nvmtl_asyncup_reap_done();
+        pthread_mutex_lock(&g_asyncup_mutex);
+        const int room = g_asyncup_n < NVMTL_ASYNC_INFLIGHT_CAP;
+        pthread_mutex_unlock(&g_asyncup_mutex);
+        if (room) {
+            au = (nvmtl_asyncup *)calloc(1, sizeof *au);
+            if (!au || nvmtl_asyncup_stage_take(bytes, &au->stage)) { free(au); au = NULL; }
+        }
     }
     if (au) { stageb = &au->stage; c = &au->cb; }
     else {
@@ -10537,17 +10664,16 @@ int nvmtl_vk_image_write_region_level_layer(nvk_queue *q, nvk_image *img, const 
         stageb = &stage_sync; c = &local_cb;
     }
     uint8_t *dst = (uint8_t *)stageb->map;
-    for (uint32_t r = 0; r < rows; r++) memcpy(dst + (size_t)r * cols * bpp, (const uint8_t *)src + (size_t)r * row_bytes, (size_t)cols * bpp);
-    if (nvmtl_vk_cmd_begin(q, c)) { if (au) { nvmtl_vk_buffer_destroy(&au->stage); free(au); } return -1; }
-    img_to(c, img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0, VK_ACCESS_TRANSFER_WRITE_BIT,
-           VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+    if (row_bytes == tight) memcpy(dst, src, bytes);
+    else for (uint32_t r = 0; r < rows; r++) memcpy(dst + (size_t)r * tight, (const uint8_t *)src + (size_t)r * row_bytes, tight);
+    if (nvmtl_vk_cmd_begin(q, c)) { if (au) { nvmtl_asyncup_stage_put(&au->stage); free(au); } return -1; }
+    img_to(c, img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+           VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
     VkBufferImageCopy bic = { 0, 0, 0, { nvmtl_copy_aspect(img), level, img->mtl_type == 7 ? 0u : layer, 1 }, { (int32_t)x, (int32_t)y, img->mtl_type == 7 ? (int32_t)layer : 0 }, { w, h, 1 } };
     pvkCmdCopyBufferToImage(c->cb, (VkBuffer)stageb->buf, (VkImage)img->img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &bic);
-    img_to(c, img, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT,
-           VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
+    img_to(c, img, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT,
+           VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
     if (au) {
-        // submit without waiting; queue order + the SHADER_READ barrier above order the copy before any later
-        // draw that samples this image, and the handle is finished before a readback, destroy or re-upload.
         if (nvmtl_vk_submit_begin_at(c, &au->infl, "tex upload async")) { nvmtl_vk_buffer_destroy(&au->stage); free(au); return -1; }
         nvmtl_asyncup_store(img, (uint64_t)(uintptr_t)au);
         return 0;
