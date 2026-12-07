@@ -10260,6 +10260,80 @@ int nvmtl_vk_image_write_host(nvk_queue *q, nvk_image *img, void *base, size_t r
     nvmtl_host_pages_done(cache, hp);
     return rc;
 }
+int nvmtl_vk_image_write_host_batch(nvk_queue *q, const nvmtl_host_upload_item *items, unsigned count, int *per_rc)
+{
+    if (!items || !count || count > 64u) return -1;
+    nvk_buffer tmps[64];
+    nvk_buffer *hps[64];
+    size_t ats[64];
+    unsigned valid[64];
+    unsigned nvalid = 0;
+    for (unsigned k = 0; k < count; k++) {
+        hps[k] = NULL; ats[k] = 0;
+        if (per_rc) per_rc[k] = -1;
+        nvk_image *img = items[k].img;
+        if (!img || nvmtl_copy_into_multisample("image_write_host_batch", img)) continue;
+        const size_t bpp = img->bpp ? img->bpp : 4;
+        void *base = items[k].base;
+        size_t bytes = items[k].bytes;
+        size_t at = 0;
+        if (img->bw > 1 || img->bh > 1 || nvmtl_host_page_span(&base, &bytes, bpp, items[k].row_bytes, img->w, img->h, &at)) continue;
+        nvk_buffer *hp = nvmtl_host_pages(items[k].cache, base, bytes, &tmps[k]);
+        if (!hp) continue;
+        hps[k] = hp; ats[k] = at;
+        valid[nvalid++] = k;
+        if (per_rc) per_rc[k] = 0;
+    }
+    if (!nvalid) return -1;
+    nvk_cmdbuf c;
+    if (nvmtl_vk_cmd_begin(q, &c)) {
+        for (unsigned j = 0; j < nvalid; j++) {
+            const unsigned k = valid[j];
+            nvmtl_host_pages_done(items[k].cache, hps[k]);
+            if (per_rc) per_rc[k] = -1;
+        }
+        return -1;
+    }
+    VkImageMemoryBarrier toDst[64];
+    VkImageMemoryBarrier toRead[64];
+    const int ordered = nvmtl_surfin_ordered_on();
+    for (unsigned j = 0; j < nvalid; j++) {
+        const unsigned k = valid[j];
+        nvk_image *img = items[k].img;
+        VkImageSubresourceRange range = { nvmtl_barrier_aspect(img), 0, 1, 0, 1 };
+        toDst[j] = (VkImageMemoryBarrier){
+            VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, NULL,
+            ordered ? (VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT) : 0, VK_ACCESS_TRANSFER_WRITE_BIT,
+            VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+            VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, (VkImage)img->img, range
+        };
+        toRead[j] = (VkImageMemoryBarrier){
+            VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, NULL,
+            VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT,
+            VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+            VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, (VkImage)img->img, range
+        };
+    }
+    pvkCmdPipelineBarrier(c.cb, ordered ? VK_PIPELINE_STAGE_ALL_COMMANDS_BIT : VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                          VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, nvalid, toDst);
+    for (unsigned j = 0; j < nvalid; j++) {
+        const unsigned k = valid[j];
+        nvk_image *img = items[k].img;
+        const size_t bpp = img->bpp ? img->bpp : 4;
+        VkBufferImageCopy bic = { (VkDeviceSize)ats[k], (uint32_t)(items[k].row_bytes / bpp), 0,
+                                  { nvmtl_copy_aspect(img), 0, 0, 1 }, { 0, 0, 0 }, { img->w, img->h, 1 } };
+        pvkCmdCopyBufferToImage(c.cb, (VkBuffer)hps[k]->buf, (VkImage)img->img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &bic);
+    }
+    pvkCmdPipelineBarrier(c.cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                          0, 0, NULL, 0, NULL, nvalid, toRead);
+    const int rc = nvmtl_vk_submit_wait_at(&c, "surface upload batch (imported pages)");
+    for (unsigned j = 0; j < nvalid; j++) {
+        const unsigned k = valid[j];
+        nvmtl_host_pages_done(items[k].cache, hps[k]);
+        if (rc && per_rc) per_rc[k] = rc;
+    }
+    return rc;
+}
 
 // A CPU-written IOSurface is uploaded at bind time (nvmtlSurfaceIn). Waiting for that copy put one GPU round trip
 // into every bind of a changed surface: Chromium with CPU raster binds a fresh tile surface per draw and its GPU

@@ -1229,6 +1229,7 @@ void nvmtl_vk_buffer_retire(nvk_buffer *b);
 #include <fcntl.h>
 #include <unistd.h>
 #include <errno.h>
+#include <objc/objc-sync.h>
 static int nvmtl_bind_fast_on(void) {
     static int on; static dispatch_once_t once;
     dispatch_once(&once, ^{ const char *e = getenv("NVMTL_BIND_FAST"); on = !(e && e[0] == '0'); });
@@ -1437,6 +1438,17 @@ static void nvmtl_surface_overwrite_recorded(NVMTLCommandBuffer *cb, NVMTLTextur
     [cb->_surfOverwrites addObject:r];
 }
 static BOOL nvmtl_surface_pending_write(NVMTLCommandBuffer *cb, NVMTLTexture *t);
+static bool nvmtl_surfin_import(void);
+static int nvmtl_surfin_batch_on(void) {
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("NVMTL_SURFIN_BATCH"), *me = getprogname();
+        on = e ? e[0] != '0' : !(me && !strcmp(me, "WindowServer"));
+    }
+    return on;
+}
+static uint32_t nvmtl_vram_gen(IOSurfaceRef s, NSUInteger plane);
+static int nvmtl_vram_tag_current(IOSurfaceRef s, NSUInteger plane, uint32_t seed);
 static void nvmtl_surface_in_for_cb(__unsafe_unretained NVMTLCommandBuffer *cb, __unsafe_unretained NVMTLTexture *t) {
     if (!t) return;
     __unsafe_unretained NVMTLTexture *r = t->_parent ? t->_parent : t;
@@ -1452,6 +1464,20 @@ static void nvmtl_surface_in_for_cb(__unsafe_unretained NVMTLCommandBuffer *cb, 
     // Importing the old CPU surface here would run ahead of this buffer and
     // overwrite that earlier GPU write. Queue order or the application's event supplies the dependency.
     if (nvmtl_surface_pending_write(cb, sr)) return;
+    if (cb && nvmtl_surfin_batch_on() && nvmtl_surfin_import() && !sr->_surfaceLinear.img
+        && sr->_i.bw <= 1 && sr->_i.bh <= 1 && sr->_i.samples <= 1 && [sr nvmtlSurfaceCopyable]) {
+        const uint32_t now = IOSurfaceGetSeed(sr->_surf);
+        const uint32_t vgen = sr->_vramOn ? 0 : nvmtl_vram_gen(sr->_surf, sr->_plane);
+        if (__atomic_load_n(&sr->_surfSynced, __ATOMIC_ACQUIRE)
+            && now == __atomic_load_n(&sr->_surfSeed, __ATOMIC_ACQUIRE)
+            && (sr->_vramOn || vgen == sr->_surfGen)) return;
+        if (sr->_vramOn && nvmtl_vram_tag_current(sr->_surf, sr->_plane, now)) { [t nvmtlSurfaceIn]; return; }
+        if (!cb->_surfInPending) cb->_surfInPending = [NSMutableArray new];
+        for (NVMTLTexture *p in cb->_surfInPending) if (p == sr) return;
+        [cb->_surfInPending addObject:sr];
+        sr->_i.layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        return;
+    }
     [t nvmtlSurfaceIn];
 }
 static unsigned nvmtl_surf_id(NVMTLTexture *t) { NVMTLTexture *r = (t && t->_parent) ? t->_parent : t; return (r && r->_surf) ? (unsigned)IOSurfaceGetID(r->_surf) : 0u; }
@@ -2221,6 +2247,126 @@ static uint32_t nvmtl_tex_attach_vkfmt(NVMTLTexture *t, int *a8) {
     return v;
 }
 @end
+
+void nvmtl_flush_surfin_batch(NVMTLCommandBuffer *cb) {
+    if (!cb || !cb->_surfInPending.count) return;
+    NSMutableArray *pending = cb->_surfInPending;
+    cb->_surfInPending = nil;
+    if (pending.count > 1) {
+        [pending sortUsingComparator:^NSComparisonResult(NVMTLTexture *a, NVMTLTexture *b) {
+            const uint32_t sa = a->_surf ? (uint32_t)IOSurfaceGetID(a->_surf) : 0u;
+            const uint32_t sb = b->_surf ? (uint32_t)IOSurfaceGetID(b->_surf) : 0u;
+            if (sa != sb) return sa < sb ? NSOrderedAscending : NSOrderedDescending;
+            if (a->_plane != b->_plane) return a->_plane < b->_plane ? NSOrderedAscending : NSOrderedDescending;
+            return NSOrderedSame;
+        }];
+    }
+    const NSUInteger total = pending.count;
+    for (NSUInteger pos = 0; pos < total; pos += 64) {
+        const unsigned chunk = (unsigned)(total - pos < 64 ? total - pos : 64);
+        id mons[64];
+        NVMTLTexture *texs[64];
+        uint32_t vgens[64], seeds[64];
+        void *bases[64];
+        size_t rows[64];
+        uint8_t locked[64];
+        nvmtl_host_upload_item items[64];
+        unsigned item_slot[64];
+        int per_rc[64];
+        int slot_rc[64];
+        int alias_of[64];
+        unsigned nmons = 0, nitems = 0;
+        memset(locked, 0, sizeof locked);
+        for (unsigned k = 0; k < chunk; k++) {
+            NVMTLTexture *r = pending[pos + k];
+            texs[k] = r;
+            slot_rc[k] = -1;
+            alias_of[k] = -1;
+            bases[k] = NULL; rows[k] = 0; vgens[k] = 0; seeds[k] = 0;
+            if (!r->_surf) continue;
+            id mon = nvmtl_surface_sync(r);
+            objc_sync_enter(mon);
+            mons[nmons++] = mon;
+            vgens[k] = r->_vramOn && !r->_surfaceLinear.img ? 0 : nvmtl_vram_gen(r->_surf, r->_plane);
+            const uint32_t now = IOSurfaceGetSeed(r->_surf);
+            if (__atomic_load_n(&r->_surfSynced, __ATOMIC_ACQUIRE)
+                && now == __atomic_load_n(&r->_surfSeed, __ATOMIC_ACQUIRE)
+                && ((r->_vramOn && !r->_surfaceLinear.img) || vgens[k] == r->_surfGen)) continue;
+            if (![r nvmtlSurfaceCopyable]) continue;
+            if (r->_vramOn && !r->_surfaceLinear.img) {
+                if (nvmtl_vram_tag_current(r->_surf, r->_plane, now)) {
+                    r->_surfGen = vgens[k];
+                    __atomic_store_n(&r->_surfSeed, now, __ATOMIC_RELEASE);
+                    __atomic_store_n(&r->_surfSynced, YES, __ATOMIC_RELEASE);
+                    g_surfin_skip++;
+                    continue;
+                }
+                if (k > 0 && (locked[k - 1] || alias_of[k - 1] >= 0)
+                    && texs[k - 1]->_vramOn && !texs[k - 1]->_surfaceLinear.img
+                    && texs[k - 1]->_surf && IOSurfaceGetID(texs[k - 1]->_surf) == IOSurfaceGetID(r->_surf)
+                    && texs[k - 1]->_plane == r->_plane) {
+                    alias_of[k] = alias_of[k - 1] >= 0 ? alias_of[k - 1] : (int)(k - 1);
+                    continue;
+                }
+            }
+            if (IOSurfaceLock(r->_surf, kIOSurfaceLockReadOnly, &seeds[k]) != kIOReturnSuccess) {
+                nvlog("G13 surface-in batch: IOSurfaceLock FAILED");
+                continue;
+            }
+            locked[k] = 1;
+            bases[k] = IOSurfaceGetBaseAddressOfPlane(r->_surf, (uint32_t)r->_plane);
+            rows[k] = IOSurfaceGetBytesPerRowOfPlane(r->_surf, (uint32_t)r->_plane);
+            if (bases[k] && rows[k] && nvmtl_surfin_import() && nvmtl_surface_host_importable(r, bases[k])) {
+                const size_t off = (size_t)((uint8_t *)bases[k] - (uint8_t *)IOSurfaceGetBaseAddress(r->_surf));
+                items[nitems] = (nvmtl_host_upload_item){
+                    &r->_i, bases[k], rows[k], IOSurfaceGetAllocSize(r->_surf) - off, &r->_hostPages
+                };
+                item_slot[nitems] = k;
+                nitems++;
+            }
+        }
+        if (nitems) {
+            (void)nvmtl_vk_image_write_host_batch(&cb->_queue->_q, items, nitems, per_rc);
+            for (unsigned j = 0; j < nitems; j++) slot_rc[item_slot[j]] = per_rc[j];
+        }
+        for (unsigned k = 0; k < chunk; k++) {
+            NVMTLTexture *r = texs[k];
+            if (alias_of[k] >= 0) {
+                const unsigned p = (unsigned)alias_of[k];
+                if (!slot_rc[p]) {
+                    r->_surfGen = vgens[k];
+                    __atomic_store_n(&r->_surfSeed, seeds[p], __ATOMIC_RELEASE);
+                    __atomic_store_n(&r->_surfSynced, YES, __ATOMIC_RELEASE);
+                    g_surfin_skip++;
+                }
+                continue;
+            }
+            if (!locked[k]) continue;
+            int rc = slot_rc[k];
+            if (rc) {
+                const uint32_t savedLayout = r->_i.layout;
+                rc = (bases[k] && rows[k]) ? nvmtl_vk_image_write(r->_q, &r->_i, bases[k], rows[k]) : -1;
+                r->_i.layout = savedLayout;
+                slot_rc[k] = rc;
+            }
+            if (!rc && r->_i.bpp == 4) {
+                char tag[24]; snprintf(tag, sizeof tag, "in%u-", (unsigned)IOSurfaceGetID(r->_surf));
+                nvmtl_frame_dump(tag, bases[k], rows[k], r->_i.w, r->_i.h);
+            }
+            IOSurfaceUnlock(r->_surf, kIOSurfaceLockReadOnly, NULL);
+            if (rc) {
+                nvlog("G13 surface-in batch: upload FAILED (%ux%u) — retried at the next use", r->_i.w, r->_i.h);
+                continue;
+            }
+            r->_surfGen = vgens[k];
+            __atomic_store_n(&r->_surfSeed, seeds[k], __ATOMIC_RELEASE);
+            __atomic_store_n(&r->_surfSynced, YES, __ATOMIC_RELEASE);
+            g_surfin_copy++;
+            if (r->_vramOn && !r->_surfaceLinear.img) nvmtl_vram_tag_set(r->_surf, r->_plane, seeds[k]);
+        }
+        while (nmons) objc_sync_exit(mons[--nmons]);
+    }
+}
 
 NSArray<NSDictionary *> *nvmtl_argbuf_fields(NVMTLFunction *function, NSUInteger ownerBufferIndex);
 NSArray<NSDictionary *> *nvmtl_air_argbuf_layout(NVMTLFunction *fn, NSUInteger bufferIndex, NSUInteger *size, NSUInteger *align);

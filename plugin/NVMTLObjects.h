@@ -311,10 +311,11 @@ void nvmtl_texture_desc_swizzle(NVMTLTexture *t, MTLTextureDescriptor *d);
 @interface NVMTLLibrary () { @public NSString *_label; } @end
 @interface NVMTLCommandQueue () { @public NSString *_label; } @end
 @interface NVMTLCommandBuffer () { @public NSString *_label; uint64_t _rep; } @end
-@interface NVMTLCommandBuffer () { @public NSMutableSet *_stTwins; uint32_t _sealGen; } @end
+@interface NVMTLCommandBuffer () { @public NSMutableSet *_stTwins; NSMutableArray *_surfInPending; uint32_t _sealGen; } @end
+void nvmtl_flush_surfin_batch(NVMTLCommandBuffer *cb);
 // The last sealed part's immutable resource snapshot also owns the committed-use counts; no second list is needed.
 @interface NVMTLCommandBuffer () { @public NSSet *_gpuUses; BOOL _gpuUsesUncertain; } @end
-@interface NVMTLTexture () { @public nvk_image _stTwin; BOOL _stTwinTried; BOOL _mipsWritten; } @end
+@interface NVMTLTexture () { @public nvk_image _stTwin; BOOL _stTwinTried; BOOL _mipsWritten; } - (BOOL)nvmtlSurfaceCopyable; @end
 static inline void nvmtl_mips_written(__unsafe_unretained NVMTLTexture *t) {
     if (!t) return;
     __unsafe_unretained NVMTLTexture *root = t->_parent ? t->_parent : t;

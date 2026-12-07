@@ -370,6 +370,7 @@ static NSError *nvmtl_device_removed_error(void)
     _reservation = nil;
 }
 - (void)nvmtlSealPartWithSignal:(id)event value:(uint64_t)value restart:(BOOL)restart {
+    nvmtl_flush_surfin_batch(self);
     if (!_parts) _parts = [NSMutableArray new];
     nvmtl_g79_flush(self);
     NVMTLSubmissionPart *part = [NVMTLSubmissionPart new];
@@ -569,6 +570,7 @@ static BOOL nvmtl_surface_schedule_after_publish(NVMTLCommandBuffer *cb) {
     // Applications may retain completed command buffers. Pending overwrite
     // bookkeeping must not keep their IOSurfaces and VRAM alive indefinitely.
     [_surfOverwrites removeAllObjects]; _surfOverwrites = nil;
+    [_surfInPending removeAllObjects]; _surfInPending = nil;
     if (!error) nvmtl_res2_cb_done(self);
     [self nvmtlReleaseCapacity];
 }
