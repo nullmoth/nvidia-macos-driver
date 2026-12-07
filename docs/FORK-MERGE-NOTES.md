@@ -60,6 +60,42 @@ failures in previously passing tests, and nine earlier failures passed. The new
 NVRM/NVRMFB paths, flip-latch deferral, VFX translator and NAK split still need RTX
 2060 SUPER / Tahoe runtime testing. Sequoia and other GPUs remain unqualified.
 
+## Native presentation mailbox and NVRM map logging, 2026-12-07
+
+PR #20 changed `nvk/native-macos/bridge.mm` for both the native Minecraft and
+Wine frontends. Keep these behaviors:
+- Present-resource reuse is on by default in the native frontend.
+  `NULLMOTH_PRESENT_REUSE=0` disables it and `NULLMOTH_PRESENT_PROFILE=1` enables
+  profiling, like the Wine variables.
+- The per-swapchain reuse cap is 128 MiB, so three 4K drawables stay cached.
+- Immediate-mode mailbox presents no longer wait for rendering to complete.
+  - Each frame carries a pooled fence (at most 16 kept per chain).
+  - A superseded frame retires and is reaped when its fence signals.
+  - When every image is busy, acquire waits on the oldest retiring fence.
+  - Semaphores are destroyed only after completion. Rejected presents still
+    drain their waits synchronously.
+  - `NULLMOTH_MAILBOX_SYNC=1` restores the blocking wait.
+- `copy_to_drawable` releases `submit` before `publish_tag` and
+  `[drawable present]`. `surface_dirty` and the cache update stay under the lock.
+  The synchronous path still holds its outer lock, and the single worker keeps
+  presentation order.
+- Immediate mailbox chains create at least four images; Metal drawables stay at
+  three or fewer.
+- Their layer is display-synced unless `NULLMOTH_MAILBOX_VSYNC=0`.
+
+PR #21 gates the per-call `os_map_kernel_space` entry and success traces behind
+`-nvrmmapverbose`. Failure and table-full messages remain unconditional.
+
+Validation:
+- Host tests pass under ASan/UBSan and TSan for both frontends.
+- On an RTX 2060 SUPER with Tahoe at full BAR, the smoke test verified pixels and
+  resize/restore. FIFO verified 180/180 frames. 3600-frame immediate runs
+  (`NVKBRIDGE_TEST_IMMEDIATE=1`) passed with the defaults and with each opt-out.
+- The forced limited-BAR host-import test needs a limited-BAR configuration.
+  It failed identically on the previous main at full BAR and was not qualified here.
+- The PR author reported RTX 4050 Laptop results: a native Minecraft session and,
+  for #21, a kext boot test.
+
 ## Runtime performance batch, 2026-12-07
 
 Keep these when merging upstream. Each behaviour change has a switch that
@@ -2191,9 +2227,9 @@ comparison remain unqualified. See [Native Vulkan presentation](../nvk/native-ma
 
 Retain default-on reuse of completed presentation resources in the Wine frontend,
 the `WINE_NVK_PRESENT_REUSE=0` troubleshooting opt-out and independent, default-off
-`WINE_NVK_PRESENT_PROFILE=1` counters. The native Minecraft frontend remains
-unchanged. Keep the exact retained IOSurface/layout match, three-entry and 64 MiB
-per-swapchain limits, drawable release after presentation, cache cleanup and
+`WINE_NVK_PRESENT_PROFILE=1` counters. The native frontend reuses resources too
+since PR #20. Keep the exact retained IOSurface/layout match, three-entry and
+128 MiB per-swapchain limits, drawable release after presentation, cache cleanup and
 acyclic ownership. Reuse is allowed only after successful GPU completion; preserve
 reset-failure handoff draining and uncertain-completion quarantine.
 

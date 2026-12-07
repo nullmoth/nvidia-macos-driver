@@ -54,10 +54,11 @@ remain unqualified.
 
 The Wine frontend now reuses completed IOSurface imports, buffers, command
 pools/buffers and fences by default. Each swapchain retains at most three entries
-and 64 MiB of IOSurface allocations. Entries match the exact retained surface
+and 128 MiB of IOSurface allocations, enough for three 4K drawables. Entries match the exact retained surface
 and layout, never retain a drawable, and are cleared when releasing swapchain
 images. GPU completion waits, publication and timeout quarantine remain in place.
-The separate Minecraft frontend keeps its existing behavior.
+The native Minecraft frontend also reuses resources by default; set
+`NULLMOTH_PRESENT_REUSE=0` there to disable it.
 
 `WINE_NVK_PRESENT_REUSE=0` disables reuse for troubleshooting; an unset variable
 or `1` enables it. Restart the game after changing it. No YAAGL change is needed:

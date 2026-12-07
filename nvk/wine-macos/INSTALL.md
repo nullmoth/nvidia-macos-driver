@@ -97,10 +97,10 @@ YAAGL alone does not change an older provider. No launcher setting is required.
 For troubleshooting, set `export WINE_NVK_PRESENT_REUSE=0` in the launch shell
 before starting Wine or YAAGL, then restart the game. Unset the variable to restore
 the default. The bridge reads it when creating a Vulkan device. This option is
-specific to the Wine frontend; Minecraft's separate frontend is unchanged.
+specific to the Wine frontend. Minecraft's frontend uses `NULLMOTH_PRESENT_REUSE`.
 
 Reuse retains up to three completed IOSurface imports and their command resources,
-with a 64 MiB allocation limit per swapchain. It releases the drawable after every
+with a 128 MiB allocation limit per swapchain. It releases the drawable after every
 present and keeps the GPU completion wait. See the
 [measurement and validation details](README.md#wine-presentation-resource-reuse).
 
@@ -111,8 +111,11 @@ separate copy queue is available. The worker acquires drawables and waits for th
 GPU copy while application submissions continue. It retains at most two jobs;
 GPU completion, publication ordering and timeout quarantine remain required.
 With VSync off, the worker can replace an older pending frame with a newer
-completed frame. Set `export NULLMOTH_PRESENT_MAILBOX=0` before launching Wine
-to keep ordered presentation for immediate swaps.
+frame. The game does not wait for that frame's rendering to finish. The worker
+paces copies to the display refresh, and immediate swapchains get at least four
+images. Set `export NULLMOTH_PRESENT_MAILBOX=0` before launching Wine to keep
+ordered presentation for immediate swaps. `NULLMOTH_MAILBOX_SYNC=1` restores the
+rendering wait. `NULLMOTH_MAILBOX_VSYNC=0` removes the display pacing.
 
 For troubleshooting, set `export WINE_NVK_ASYNC_PRESENT=0` before launching Wine
 or YAAGL, then restart the game. Unset it to restore the default. The synchronous

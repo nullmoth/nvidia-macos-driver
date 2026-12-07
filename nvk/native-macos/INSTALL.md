@@ -44,10 +44,21 @@ passes the same provider path to SDL and retains its device/feature checks.
 
 With VSync off, the native bridge can present the latest completed frame from
 a worker when a separate copy queue is available. This lets rendering
-continue while macOS returns a drawable. To restore the previous timing for
-GUI launches, run `launchctl setenv NULLMOTH_PRESENT_MAILBOX 0` and fully quit
-and reopen the launcher. Run `launchctl unsetenv NULLMOTH_PRESENT_MAILBOX` and
-reopen it again to restore the default.
+continue while macOS returns a drawable. The game does not wait for its frame
+to finish rendering, and the worker paces its copies to the display refresh.
+To restore the previous timing for GUI launches, run
+`launchctl setenv NULLMOTH_PRESENT_MAILBOX 0` and fully quit and reopen the
+launcher. Run `launchctl unsetenv NULLMOTH_PRESENT_MAILBOX` and reopen it again
+to restore the default.
+
+The same procedure applies to these troubleshooting settings:
+
+| Setting | Effect |
+| --- | --- |
+| `NULLMOTH_MAILBOX_SYNC=1` | Wait for each frame's rendering before presenting it |
+| `NULLMOTH_MAILBOX_VSYNC=0` | Do not pace worker copies to the display refresh |
+| `NULLMOTH_PRESENT_REUSE=0` | Create presentation resources for every frame |
+| `NULLMOTH_PRESENT_PROFILE=1` | Enable presentation timing counters |
 
 ## Existing NVK Bridge mod users
 

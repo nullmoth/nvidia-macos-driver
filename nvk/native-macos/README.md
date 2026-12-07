@@ -58,7 +58,7 @@ The companion mod repository records [integration results](https://github.com/Hi
 
 This is a local Minecraft runtime, not a generally qualified Vulkan WSI implementation. Testing covers this NVIDIA desktop with Fabric Essential and NeoForge 26.3.0.99. Other GPUs, multiple GPUs/windows, device loss recovery and long sessions remain unqualified. Ambiguous matches between identical NVIDIA GPUs are rejected.
 
-Presentation waits on the host for each GPU copy and allocates/imports presentation resources per frame. These remain candidates for measurement and resource reuse. The screenshot is not an A/B benchmark. No speedup over MoltenVK or removal of the earlier frame-rate ceiling has been established. VSync, drawable availability and compositor scheduling still affect presentation.
+Presentation waits on the host for each GPU copy. Completed IOSurface imports and their command resources are reused, up to three entries and 128 MiB per swapchain. With VSync off, the worker presents the latest completed frame. The application does not wait for its own rendering to finish. The screenshot is not an A/B benchmark. No speedup over MoltenVK or removal of the earlier frame-rate ceiling has been established. VSync, drawable availability and compositor scheduling still affect presentation.
 
 ## Test tools
 
@@ -71,7 +71,7 @@ xcrun clang++ -arch x86_64 -mmacosx-version-min=15.0 -std=c++17 -fobjc-arc -O2 \
 out/native-vulkan-smoke /absolute/runtime/lib/libnvk_minecraft.dylib /absolute/libSDL3.dylib 4 24
 ```
 
-Set `NVKBRIDGE_VERIFY_PIXELS=1` only for the diagnostic readback test. Its cost is not representative of gameplay.
+Set `NVKBRIDGE_VERIFY_PIXELS=1` only for the diagnostic readback test. Its cost is not representative of gameplay. `NVKBRIDGE_TEST_IMMEDIATE=1` uses immediate swapchains. The mailbox may drop frames, so each copied frame must match a submitted frame, and the last submitted frame must reach the display. Use up to 3840 frames.
 
 For limited-BAR upload placement and drawable-import recovery, see the
 [memory and presentation checks](../../docs/NATIVE-NVK-SMALL-BAR.md). Full-BAR

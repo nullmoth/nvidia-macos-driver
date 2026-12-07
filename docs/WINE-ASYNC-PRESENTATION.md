@@ -56,7 +56,9 @@ host DXVK obtained a private queue; the D3D12 probe requested every available
 queue and exercised this fallback.
 
 `NULLMOTH_PRESENT_MAILBOX=0` restores ordered presentation for immediate
-swaps after a restart. `WINE_NVK_ASYNC_PRESENT=0` selects synchronous
+swaps after a restart. Within the mailbox, `NULLMOTH_MAILBOX_SYNC=1` waits for
+each frame's rendering before returning from present, and
+`NULLMOTH_MAILBOX_VSYNC=0` stops pacing worker copies to the display refresh. `WINE_NVK_ASYNC_PRESENT=0` selects synchronous
 presentation for Wine. The Wine-specific setting is independent of MSync,
 resource reuse and profiling. The normal driver-owned provider
 contract and matching DLL pairs remain unchanged, so YAAGL needs no source update.
