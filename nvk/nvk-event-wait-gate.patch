@@ -1,0 +1,137 @@
+--- a/src/nouveau/vulkan/nvkmd/nvrm/nvkmd_nvrm_ctx.c
++++ b/src/nouveau/vulkan/nvkmd/nvrm/nvkmd_nvrm_ctx.c
+@@ -197,6 +197,24 @@
+    usleep(200);
+ }
+ 
++bool
++nvkmd_nvrm_event_wait_on(void)
++{
++   static int on = -1;
++   if (on < 0) {
++      const char *e = nvmtl_cfg_getenv("NVRM_EVENT_WAIT");
++      if (e && e[0]) on = e[0] != '0';
++      else { const char *pn = getprogname(); on = pn && !strcmp(pn, "WindowServer"); }
++   }
++   return on;
++}
++
++static bool
++nvrm_ctx_emits_completion_event(const struct nvkmd_nvrm_exec_ctx *ctx)
++{
++   return !ctx->ceOnly && ctx->base.dev != NULL && nvkmd_nvrm_dev(ctx->base.dev)->osEvent >= 0;
++}
++
+ /* b73 SLEEP ON THE GPU'S COMPLETION EVENT. NVK already ends every submission with NON_STALL_INTERRUPT after its
+  * semaphore release; with kext b73 RM's event for it reaches this channel's osEvent connection, so after a 20 us spin
+  * the waiter sleeps in the kernel until the next completion instead of sched_yield-polling (the 35% of WindowServer's
+@@ -206,7 +224,7 @@
+ static bool
+ nvrm_evwait_pending(unsigned n, const uint32_t *slot, const uint32_t *gen, const uint64_t *want, int *fd)
+ {
+-   bool pending = false;
++   bool pending = false, ce_pending = false;
+    *fd = -1;
+    pthread_mutex_lock(&nvkmd_nvrm_gsub_mtx);
+    for (unsigned h = 0; h < n; h++) {
+@@ -214,10 +232,14 @@
+       if (s->ctx == NULL || s->gen != gen[h] || __atomic_load_n(s->sem, __ATOMIC_ACQUIRE) >= want[h])
+          continue;
+       pending = true;
+-      if (*fd < 0 && !s->ctx->ceOnly && s->dev != NULL && nvkmd_nvrm_dev(s->dev)->osEvent >= 0)
++      if (s->ctx->ceOnly)
++         ce_pending = true;
++      else if (*fd < 0 && s->dev != NULL && nvkmd_nvrm_dev(s->dev)->osEvent >= 0)
+          *fd = nvkmd_nvrm_dev(s->dev)->osEvent;   /* b73: the device's one GRAPHICS event */
+    }
+    pthread_mutex_unlock(&nvkmd_nvrm_gsub_mtx);
++   if (ce_pending)
++      *fd = -1;
+    return pending;
+ }
+ void
+@@ -227,11 +249,8 @@
+    /*: the event sleep is WindowServer's (b73: polling was 35% of its active CPU). An app waiting on its own work
+     * polls: GB7 with NVRM_EVENT_WAIT=0 = 92,487 vs 90,840 sleeping (Video +4%, Photo +3.7%, Horizon +2.5%) - a wake that
+     * arrives late, or a 2 ms timeout, is GPU idle time the app pays. NVRM_EVENT_WAIT=0/1 still forces either. */
+-   if (on < 0) {
+-      const char *e = nvmtl_cfg_getenv("NVRM_EVENT_WAIT");
+-      if (e && e[0]) on = e[0] != '0';
+-      else { const char *pn = getprogname(); on = pn && !strcmp(pn, "WindowServer"); }
+-   }
++   if (on < 0)
++      on = nvkmd_nvrm_event_wait_on();
+    if (on == 0 || waited_ns < 20000 || n == 0) {
+       nvkmd_nvrm_wait_backoff(waited_ns);
+       return;
+@@ -263,7 +282,8 @@
+ nvrm_flush_sleep(struct nvkmd_nvrm_exec_ctx *ctx, const volatile uint64_t *sem, uint64_t want)
+ {
+    static int on = -1;
+-   if (on < 0) { const char *e = nvmtl_cfg_getenv("NVRM_EVENT_WAIT"); on = !(e && e[0] == '0'); }
++   if (on < 0)
++      on = nvkmd_nvrm_event_wait_on();
+    if (!on || ctx->ceOnly || ctx->base.dev == NULL)
+       return false;
+    const int fd = nvkmd_nvrm_dev(ctx->base.dev)->osEvent;
+@@ -625,7 +645,7 @@
+ }
+ 
+ static void
+-write_semaphore_release(struct nv_push *push, uint64_t adrGpu, uint64_t value, bool waitForIdle)
++write_semaphore_release(struct nv_push *push, uint64_t adrGpu, uint64_t value, bool waitForIdle, bool notify)
+ {
+    P_MTHD(push, NVC36F, SEM_ADDR_LO);
+    P_NVC36F_SEM_ADDR_LO(push, (uint32_t)adrGpu >> 2);
+@@ -638,8 +658,10 @@
+       .payload_size = PAYLOAD_SIZE_64BIT,
+       .release_timestamp = RELEASE_TIMESTAMP_DIS,
+    });
+-   P_MTHD(push, NVC36F, NON_STALL_INTERRUPT);
+-   P_NVC36F_NON_STALL_INTERRUPT(push, 0);
++   if (notify) {
++      P_MTHD(push, NVC36F, NON_STALL_INTERRUPT);
++      P_NVC36F_NON_STALL_INTERRUPT(push, 0);
++   }
+ }
+ 
+ static void
+@@ -1043,7 +1065,7 @@
+ 
+    ctx->wSeq++;
+    write_l2_sysmem_tail(&ctx->push);
+-   write_semaphore_release(&ctx->push, ctx->sem->va->addr, ctx->wSeq, true);
++   write_semaphore_release(&ctx->push, ctx->sem->va->addr, ctx->wSeq, true, nvrm_ctx_emits_completion_event(ctx));
+    const struct nvkmd_ctx_exec seg = {
+       .addr = ctx->cmdBuf->va->addr + 4 * (uint64_t)(ctx->segStart - (uint32_t *)ctx->cmdBuf->map),
+       .size_B = 4 * (uint32_t)(ctx->push.end - ctx->segStart),
+@@ -1222,7 +1244,7 @@
+    ctx->wSeq++;
+ 
+    write_l2_sysmem_tail(&ctx->push);
+-   write_semaphore_release(&ctx->push, semAdrGpu, ctx->wSeq, true);
++   write_semaphore_release(&ctx->push, semAdrGpu, ctx->wSeq, true, nvrm_ctx_emits_completion_event(ctx));
+ 
+    struct nvkmd_ctx_exec semExec = {
+    	.addr = ctx->cmdBuf->va->addr,
+--- a/src/nouveau/vulkan/nvkmd/nvrm/nvkmd_nvrm_dev.c
++++ b/src/nouveau/vulkan/nvkmd/nvrm/nvkmd_nvrm_dev.c
+@@ -45,7 +45,7 @@
+    /* b73: the device's ONE graphics non-stall event. Best effort: without it waits keep the polling backoff. */
+    dev->osEvent = -1;
+    dev->hEvent = 0;
+-   {
++   if (nvkmd_nvrm_event_wait_on()) {
+       struct NvRmApi rm;
+       nvkmd_nvrm_dev_api_ctl(pdev, &rm);
+       dev->osEvent = NVRM_OPEN(rm.nodeName);
+--- a/src/nouveau/vulkan/nvkmd/nvrm/nvkmd_nvrm.h
++++ b/src/nouveau/vulkan/nvkmd/nvrm/nvkmd_nvrm.h
+@@ -269,6 +269,7 @@
+ VkResult nvkmd_nvrm_slot_stalled(uint32_t slot, uint32_t gen, uint64_t want, long ms,
+                                  struct vk_object_base *log_obj);
+ void nvkmd_nvrm_wait_backoff(int64_t waited_ns);
++bool nvkmd_nvrm_event_wait_on(void);
+ /* b73: sleep on the first pending GRAPHICS head's completion event (<= 2 ms); falls back to the backoff */
+ void nvkmd_nvrm_wait_block(int64_t waited_ns, unsigned n, const uint32_t *slot, const uint32_t *gen, const uint64_t *want);
+ int64_t nvrm_xnu_wait_event(int fd, uint32_t seen, uint32_t timeout_us);

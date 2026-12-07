@@ -1,0 +1,65 @@
+--- a/src/nouveau/vulkan/nvk_image.c
++++ b/src/nouveau/vulkan/nvk_image.c
+@@ -1783,6 +1783,43 @@
+    nvk_image_finish(dev, &image, NULL);
+ }
+ 
++static bool
++nvk_bind_reuse_mem_va_enabled(void)
++{
++   static int enabled = -1;
++   if (enabled < 0) {
++      const char *e = nvmtl_cfg_getenv("NVK_BIND_REUSE_VA");
++      enabled = !(e && e[0] == '0');
++   }
++   return enabled;
++}
++
++static bool
++nvk_image_plane_can_use_mem_va(const struct nvk_image *image,
++                               const struct nvk_image_plane *plane,
++                               const struct nvk_device_memory *mem,
++                               uint64_t offset_B)
++{
++   if (!nvk_bind_reuse_mem_va_enabled())
++      return false;
++
++   if (mem->mem->flags & NVKMD_MEM_SHARED)
++      return false;
++
++   if (image->vk.create_flags & VK_IMAGE_CREATE_SPARSE_BINDING_BIT)
++      return false;
++
++   const struct nvkmd_va *mem_va = mem->mem->va;
++   if (mem_va == NULL || mem_va->pte_kind != plane->nil.pte_kind)
++      return false;
++
++   if (offset_B > mem->mem->size_B ||
++       plane->nil.size_B > mem->mem->size_B - offset_B)
++      return false;
++
++   return ((mem_va->addr + offset_B) & (plane->plane_align_B - 1)) == 0;
++}
++
+ static VkResult
+ nvk_image_plane_bind(struct nvk_device *dev,
+                      struct nvk_image *image,
+@@ -1803,6 +1840,8 @@
+           mem->mem->va != NULL &&
+           mem->mem->va->pte_kind == plane->nil.compressed_pte_kind) {
+          image->is_compressed = true;
++         plane->addr = mem->mem->va->addr + offset_B;
++      } else if (nvk_image_plane_can_use_mem_va(image, plane, mem, offset_B)) {
+          plane->addr = mem->mem->va->addr + offset_B;
+       } else {
+          VkResult result = nvk_image_plane_alloc_va(dev, image, plane);
+--- a/src/nouveau/vulkan/nvkmd/nvrm/nvkmd_nvrm_va.c
++++ b/src/nouveau/vulkan/nvkmd/nvrm/nvkmd_nvrm_va.c
+@@ -130,6 +130,7 @@
+    }
+    va->hMemoryVirt = hMemoryVirt;
+    va->base.addr = params.offset;
++   va->base.pte_kind = (uint8_t)params.format;
+ 
+    *va_out = &va->base;
+ 
