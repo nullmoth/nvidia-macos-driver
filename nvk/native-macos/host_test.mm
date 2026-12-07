@@ -102,6 +102,8 @@ static void host_barrier(VkCommandBuffer,VkPipelineStageFlags src,VkPipelineStag
 }
 static void host_copy(VkCommandBuffer,VkImage,VkImageLayout,VkBuffer,uint32_t,const VkBufferImageCopy *) {}
 static VkResult host_fence(VkDevice,const VkFenceCreateInfo *,const VkAllocationCallbacks *,VkFence *out) { native_created++;*out=(VkFence)(uintptr_t)75;return VK_SUCCESS; }
+static std::atomic<VkResult> host_fence_status_result{VK_SUCCESS};
+static VkResult host_fence_status(VkDevice,VkFence) { return host_fence_status_result; }
 static VkResult host_timeout(VkDevice,uint32_t,const VkFence *,VkBool32,uint64_t) { fence_block.wait();return host_wait_result; }
 static VkResult host_reset_pool(VkDevice,VkCommandPool,VkCommandPoolResetFlags) { pool_resets++;return host_reset_result; }
 static VkResult host_reset_fences(VkDevice,uint32_t n,const VkFence *fences) { assert(n==1&&fences&&*fences);fence_resets++;return VK_SUCCESS; }
@@ -115,7 +117,7 @@ static PFN_vkVoidFunction host_proc(const char *name) {
    HOST(CreateBuffer,host_buffer);HOST(GetBufferMemoryRequirements,host_requirements);HOST(AllocateMemory,host_allocate);
    HOST(BindBufferMemory,host_bind);HOST(CreateCommandPool,host_pool);HOST(AllocateCommandBuffers,host_commands);
    HOST(BeginCommandBuffer,host_begin);HOST(EndCommandBuffer,host_end);HOST(CmdPipelineBarrier,host_barrier);
-   HOST(CmdCopyImageToBuffer,host_copy);HOST(CreateFence,host_fence);HOST(WaitForFences,host_timeout);
+   HOST(CmdCopyImageToBuffer,host_copy);HOST(CreateFence,host_fence);HOST(GetFenceStatus,host_fence_status);HOST(WaitForFences,host_timeout);
    HOST(ResetCommandPool,host_reset_pool);HOST(ResetFences,host_reset_fences);HOST(DestroyImage,host_destroy_image);
    HOST(DestroyCommandPool,host_release_pool);HOST(DestroyFence,host_release_fence);
    HOST(DestroyBuffer,host_release_buffer);HOST(FreeMemory,host_release_memory);
@@ -301,25 +303,25 @@ int main() { @autoreleasepool {
       queueInfo.queueCount=1;queueInfo.pQueuePriorities=&priority;
       VkDeviceCreateInfo deviceInfo{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
       deviceInfo.queueCreateInfoCount=1;deviceInfo.pQueueCreateInfos=&queueInfo;
-      auto check_options=[&](bool reuse,bool profile) {
+      auto check_options=[&](bool reuse,bool profile,bool async_mb) {
          VkDevice created{};assert(create_device(p,&deviceInfo,nullptr,&created)==VK_SUCCESS);
          auto state=find(devices,created);assert(state);
-#ifdef NVKBRIDGE_WINE
-         assert(state->reuse_present_resources==reuse && state->profile_present==profile);
-#else
-         (void)reuse;(void)profile;
-         assert(!state->reuse_present_resources && !state->profile_present);
-#endif
+         assert(state->reuse_present_resources==reuse && state->profile_present==profile && state->mailbox_async==async_mb);
          destroy_device(created,nullptr);assert(!find(devices,created));
       };
-      unsetenv("WINE_NVK_PRESENT_REUSE");unsetenv("WINE_NVK_PRESENT_PROFILE");
-      check_options(true,false);
-      setenv("WINE_NVK_PRESENT_REUSE","0",1);setenv("WINE_NVK_PRESENT_PROFILE","1",1);
-      check_options(false,true);
-      setenv("WINE_NVK_PRESENT_REUSE","1",1);setenv("WINE_NVK_PRESENT_PROFILE","0",1);
-      check_options(true,false);
-      unsetenv("WINE_NVK_PRESENT_REUSE");unsetenv("WINE_NVK_PRESENT_PROFILE");
-      puts("PASS device creation defaults, reuse opt-out and independent profiling stay Wine-only");
+#ifdef NVKBRIDGE_WINE
+      const char *reuse_var="WINE_NVK_PRESENT_REUSE",*profile_var="WINE_NVK_PRESENT_PROFILE";
+#else
+      const char *reuse_var="NULLMOTH_PRESENT_REUSE",*profile_var="NULLMOTH_PRESENT_PROFILE";
+#endif
+      unsetenv(reuse_var);unsetenv(profile_var);unsetenv("NULLMOTH_MAILBOX_SYNC");
+      check_options(true,false,true);
+      setenv(reuse_var,"0",1);setenv(profile_var,"1",1);setenv("NULLMOTH_MAILBOX_SYNC","1",1);
+      check_options(false,true,false);
+      setenv(reuse_var,"1",1);setenv(profile_var,"0",1);setenv("NULLMOTH_MAILBOX_SYNC","0",1);
+      check_options(true,false,true);
+      unsetenv(reuse_var);unsetenv(profile_var);unsetenv("NULLMOTH_MAILBOX_SYNC");
+      puts("PASS device creation defaults, reuse opt-out, profiling and async mailbox opt-out");
    }
    VkPhysicalDeviceSurfaceInfo2KHR info{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SURFACE_INFO_2_KHR};info.surface=surface;
    VkSurfaceFormat2KHR format{VK_STRUCTURE_TYPE_SURFACE_FORMAT_2_KHR};format.surfaceFormat.format=VK_FORMAT_UNDEFINED;
@@ -557,6 +559,24 @@ int main() { @autoreleasepool {
    assert(drawable_presented==mailbox_before+1 && destroyed_semaphores==mailbox_semaphores+2);
    assert(!c->mailbox_pending && !c->images[1].acquired && !c->images[1].present_pending);
    puts("PASS latest completed image replaces an older image without waiting for its drawable");
+   host_fence_status_result=VK_NOT_READY;
+   c->images[0].acquired=c->images[1].acquired=true;
+   drawable_block.enable();
+   const int async_sem_before=destroyed_semaphores;
+   present.pImageIndices=&zero;
+   assert(queue_present(q->raw,&present)==VK_SUCCESS);
+   drawable_block.await();
+   present.pImageIndices=&latest;
+   assert(queue_present(q->raw,&present)==VK_SUCCESS);
+   assert(c->images[0].acquired && c->mailbox_retiring.size()==1 && destroyed_semaphores==async_sem_before);
+   host_fence_status_result=VK_SUCCESS;
+   uint32_t reaped_index=99;
+   assert(acquire_image(d->raw,c->handle,0,semaphore,VK_NULL_HANDLE,&reaped_index)==VK_SUCCESS && reaped_index==0);
+   assert(c->mailbox_retiring.empty() && destroyed_semaphores==async_sem_before+1);
+   c->images[0].acquired=false;
+   drawable_block.release();drain_presenter(d);
+   assert(destroyed_semaphores==async_sem_before+2 && !c->mailbox_pending && !c->images[1].acquired);
+   puts("PASS async mailbox defers in-flight superseded frame and reaps signaled semaphore on acquire");
    c->present_error=VK_ERROR_OUT_OF_DATE_KHR;
    const int rejected_submits=submits;
    VkResult rejected_result=VK_SUCCESS;
@@ -564,7 +584,7 @@ int main() { @autoreleasepool {
    present.waitSemaphoreCount=1;present.pWaitSemaphores=&semaphore;
    assert(queue_present(q->raw,&present)==VK_ERROR_OUT_OF_DATE_KHR &&
       rejected_result==VK_ERROR_OUT_OF_DATE_KHR && submits==rejected_submits+1);
-   assert(drawable_presented==mailbox_before+1 && destroyed_semaphores==mailbox_semaphores+2);
+   assert(drawable_presented==mailbox_before+2 && destroyed_semaphores==async_sem_before+2);
    present.pResults=nullptr;present.waitSemaphoreCount=0;present.pWaitSemaphores=nullptr;
    c->present_error=VK_SUCCESS;
    puts("PASS rejected mailbox presents consume the caller's wait without publishing a frame");
