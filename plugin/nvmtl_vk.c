@@ -7853,10 +7853,25 @@ int nvmtl_vk_pass_render_shadowed(const nvk_pass *ps) { return nvmtl_pass_shadow
 uint32_t nvmtl_vk_pass_shadowed_mask(const nvk_pass *ps) { return nvmtl_pass_shadowed_attachments(ps); }
 
 static int nvmtl_vk_cmd_begin_pass_body(nvk_cmdbuf *c, const nvk_pass *ps, nvk_pipeline *p);
+static int nvmtl_fetch_shadow_always(void)
+{
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("NVMTL_FETCH_SHADOW_ALWAYS");
+        on = e && e[0] == '1';
+        if (on) nvlog("vk: every mixed linear pass draws through an explicit shadow, with or without framebuffer fetch (NVMTL_FETCH_SHADOW_ALWAYS=1)");
+    }
+    return on;
+}
+int nvmtl_vk_pass_needs_fetch_shadow(const nvk_pass *ps, const nvk_pipeline *p)
+{
+    if (!nvmtl_fbfetch_on() || !nvmtl_pass_shadowed_attachments(ps)) return 0;
+    return nvmtl_fetch_shadow_always() || p->fetch_mask != 0;
+}
 int nvmtl_vk_cmd_begin_pass(nvk_cmdbuf *c, const nvk_pass *ps, nvk_pipeline *p)
 {
     const uint32_t linear = nvmtl_pass_shadowed_attachments(ps);
-    if (!linear || !nvmtl_fbfetch_on())
+    if (!nvmtl_vk_pass_needs_fetch_shadow(ps, p))
         return nvmtl_vk_cmd_begin_pass_body(c, ps, p);
     if (c->in_rp || c->active_render_shadows) return -1;
     nvk_pass optimal = *ps;

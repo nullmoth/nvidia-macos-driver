@@ -4541,6 +4541,10 @@ static MTLPixelFormat nvmtl_swizzle_twin_mtl(MTLPixelFormat f) { return (MTLPixe
     if (_begun && p->_p.fetch_mask && nvmtl_hz_mode()) [self nvmtlHzForceFull];
     _ps = p;
     nvmtl_retain_resource(_cb, p);
+    if (_begun && !_cb->_c.active_render_shadows && nvmtl_vk_pass_needs_fetch_shadow(&_pass, &p->_p)) {
+        [self nvmtlHzRestart:NO];
+        return;
+    }
     if (nvmtl_hz_mode()) nvmtl_hz_render_writes(_cb, p);
     if (!_begun) {
         if (_refused) return;
