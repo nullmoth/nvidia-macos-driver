@@ -1194,6 +1194,15 @@ static NSData *nvmtl_cache_read(NSString *path) {
     }
     return [NSData dataWithBytesNoCopy:b length:n freeWhenDone:YES];
 }
+static bool nvmtl_cache_fsync_on(void) {
+    static bool on;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        const char *e = getenv("NVMTL_CACHE_FSYNC");
+        on = e && *e && *e != '0';
+    });
+    return on;
+}
 // 0 on success, else the errno (or -1 when the device was lost and nothing was written)
 static int nvmtl_cache_write(NSString *path, NSData *d) {
     if (!path || !d) return EINVAL;
@@ -1206,7 +1215,7 @@ static int nvmtl_cache_write(NSString *path, NSData *d) {
     // The checksum still guards these rebuildable shader entries after a crash.
     const char *process = getprogname();
     const bool allowDeniedSync = process && !strcmp(process, "com.apple.WebKit.GPU");
-    return nvmtl_cf_write(path.fileSystemRepresentation, d.bytes, d.length, allowDeniedSync);
+    return nvmtl_cf_write_mode(path.fileSystemRepresentation, d.bytes, d.length, nvmtl_cache_fsync_on(), allowDeniedSync);
 }
 
 // ---- one translation per module (nvmtl_pretranslate.h) ----

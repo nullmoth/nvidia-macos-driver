@@ -116,6 +116,19 @@ int main(void)
         free(data);
     }
 
+    char nosync_path[512];
+    snprintf(nosync_path, sizeof nosync_path, "%s/nosync.spv", dir);
+    sync_error = EIO;
+    arm("nosync write skips fsync and publishes a verified entry",
+        nvmtl_cf_write_mode(nosync_path, spv, n, false, false) == 0 && ({
+            uint8_t *data; size_t length;
+            nvmtl_cf_status status = rd("nosync.spv", &data, &length);
+            int ok = status == NVMTL_CF_OK && length == n && !memcmp(data, spv, n);
+            free(data);
+            ok;
+        }));
+    sync_error = 0;
+
     /* writer and readers on one name: a reader sees the whole entry or nothing, never a partial one */
     pthread_t w, r[3]; atomic_store(&stop, 0);
     pthread_create(&w, NULL, writer, NULL); for (int i = 0; i < 3; i++) pthread_create(&r[i], NULL, reader, NULL);

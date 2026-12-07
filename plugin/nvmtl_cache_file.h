@@ -86,7 +86,7 @@ static inline int nvmtl_cf_sync(int fd, bool allow_denied_sync)
 }
 
 /* Writes and closes a temporary file beside `path` before publishing it with rename. Returns 0 or an errno. */
-static inline int nvmtl_cf_write(const char *path, const void *payload, size_t n, bool allow_denied_sync)
+static inline int nvmtl_cf_write_mode(const char *path, const void *payload, size_t n, bool sync, bool allow_denied_sync)
 {
     if (n > 0xffffffffu) return EFBIG;
     char tmp[1100];
@@ -104,10 +104,14 @@ static inline int nvmtl_cf_write(const char *path, const void *payload, size_t n
             ssize_t w = write(fd, parts[p] + off, sizes[p] - off);
             if (w > 0) off += (size_t)w; else if (w < 0 && errno == EINTR) continue; else { err = errno ? errno : EIO; break; }
         }
-    if (!err) err = nvmtl_cf_sync(fd, allow_denied_sync);
+    if (!err && sync) err = nvmtl_cf_sync(fd, allow_denied_sync);
     if (close(fd) != 0 && !err) err = errno;
     if (!err && rename(tmp, path) != 0) err = errno;
     if (err) unlink(tmp);
     return err;
+}
+static inline int nvmtl_cf_write(const char *path, const void *payload, size_t n, bool allow_denied_sync)
+{
+    return nvmtl_cf_write_mode(path, payload, n, true, allow_denied_sync);
 }
 #endif
