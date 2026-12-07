@@ -129,6 +129,7 @@ typedef struct { void *cb; void *fb; void *pool; void *dset[2]; void *depth_view
                  void *dt_pool; unsigned dt_n; struct nvmtl_dt_rec *dt;
                  void *counter_recording; unsigned counter_error;
                  nvmtl_sample_pattern sample_pattern;
+                 void *sample_pos_layout; nvmtl_sample_pattern sample_pos_pat; uint8_t sample_pos_valid;
                  void **rvs; unsigned nrv, caprv;
                  unsigned restart_off;  /* GL turned primitive restart off (setPrimitiveRestartEnabled:NO) */
                  uint32_t dyn_out[2];   /* address-table dynamic offset of the set the last snapshot returned, per stage */
@@ -143,6 +144,10 @@ typedef struct { void *cb; void *fb; void *pool; void *dset[2]; void *depth_view
                  VkViewport dyn_viewport;
                  VkRect2D dyn_scissor;
                  float dyn_blend[4];
+                 uint32_t dyn_depth_test, dyn_depth_write, dyn_depth_cmp;
+                 uint32_t dyn_st_en, dyn_st_f[6], dyn_st_b[6], dyn_st_ref[2];
+                 uint32_t dyn_db_on, dyn_depth_clip, dyn_poly_line, dyn_provoking_last;
+                 float dyn_db_lo, dyn_db_hi, dyn_bias_const, dyn_bias_slope, dyn_bias_clamp, dyn_line_width;
                  /* Last vertex/index buffer bindings (Vulkan keeps them across pipeline binds). A recorded stride is only
                     trusted while the same pipeline stays bound: a pipeline with static strides overwrites the dynamic ones. */
                  void *dyn_vb[32]; uint64_t dyn_vb_off[32], dyn_vb_stride[32];
@@ -180,6 +185,16 @@ void nvmtl_vk_note_host_copy_binding(nvk_cmdbuf *c, const void *handle, uint32_t
 int  nvmtl_vk_init(void);
 enum { NVMTL_STAGE_TEXTURE_SLOTS = 128, NVMTL_STAGE_SAMPLER_SLOTS = 32 };
 int nvmtl_vk_sample_positions_backend(void);
+int nvmtl_vk_state_cache_on(void);
+#define NVMTL_DYN_DEPTH        (1u << 5)
+#define NVMTL_DYN_STENCIL      (1u << 6)
+#define NVMTL_DYN_STENCIL_REF  (1u << 7)
+#define NVMTL_DYN_DEPTH_BOUNDS (1u << 8)
+#define NVMTL_DYN_DEPTH_BIAS   (1u << 9)
+#define NVMTL_DYN_DEPTH_CLIP   (1u << 10)
+#define NVMTL_DYN_POLY_MODE    (1u << 11)
+#define NVMTL_DYN_PROVOKING    (1u << 12)
+#define NVMTL_DYN_LINE_WIDTH   (1u << 13)
 int nvmtl_vk_sample_positions_default(uint32_t count, nvmtl_sample_pattern *out);
 int  nvmtl_vk_cmd_abandon(nvk_cmdbuf *c);
 void nvmtl_vk_cmd_counts(uint64_t *begun, uint64_t *submitted, uint64_t *abandoned);

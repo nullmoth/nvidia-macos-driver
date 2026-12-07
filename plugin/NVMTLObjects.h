@@ -246,7 +246,7 @@ uint32_t nvmtl_geoms_from_descriptor(id desc, nvmtl_geom *out, uint32_t max, int
   NVMTLBuffer *_vbufAt[NVMTL_NBUFAT], *_fbufAt[NVMTL_NBUFAT]; NSUInteger _vbufOff[NVMTL_NBUFAT], _fbufOff[NVMTL_NBUFAT];
   NVMTLRenderPipelineState *_ps;
   NSMutableArray *_scratch;
-  NVMTLDepthStencilState *_ds;
+  NVMTLDepthStencilState *_ds; BOOL _dsApplied;
   NVMTLBuffer *_tfb; NSUInteger _tfbOff, _tfbStride; float _tfScale; BOOL _tfScaleSet;
   NVMTLBuffer *_visBuf;
   uint32_t _visSlot; NSUInteger _visOffset;

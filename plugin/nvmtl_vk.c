@@ -4106,7 +4106,7 @@ int nvmtl_vk_bind_buffer_offset(nvk_cmdbuf *c, uint32_t set, uint32_t index, siz
 
 #define NVMTL_TABLES_PER_PAGE 256
 #define NVMTL_TABLE_BYTES ((2 * NVMTL_NBUF + NVMTL_NTEX) * sizeof(uint64_t))
-typedef struct nvmtl_address_page { nvk_buffer buffer; struct nvmtl_address_page *next; nvmtl_pl_node life; } nvmtl_address_page;
+typedef struct nvmtl_address_page { nvk_buffer buffer; struct nvmtl_address_page *next; nvmtl_pl_node life; uint8_t self_ready; } nvmtl_address_page;
 // A cached command pool keeps its NVK memory chunks, and every chunk holds a user-client connection
 // for as long as it lives: nvrm_xnu maps with IOConnectMapMemory64(conn, 0, ...), which is ONE mapping
 // per connection by design, so live mappings and live connections are the same number. macOS refuses
@@ -4420,6 +4420,8 @@ static int nvmtl_address_snapshot(nvk_cmdbuf *c, uint32_t which, VkDescriptorBuf
         *out = (VkDescriptorBufferInfo){ (VkBuffer)(uintptr_t)e[0], (VkDeviceSize)e[1], NVMTL_TABLE_BYTES };
         return 0;
     }
+    static int addr_fast = -1;
+    if (addr_fast < 0) { const char *e = getenv("NVMTL_ADDR_FAST"); addr_fast = !(e && e[0] == '0'); }
     unsigned slot = c->address_count % NVMTL_TABLES_PER_PAGE;
     nvmtl_address_page *page = c->address_pages;
     if (slot == 0) {
@@ -4429,6 +4431,17 @@ static int nvmtl_address_snapshot(nvk_cmdbuf *c, uint32_t which, VkDescriptorBuf
             if (!page) return -1;
             if (nvmtl_vk_buffer_create(NVMTL_TABLE_BYTES * NVMTL_TABLES_PER_PAGE, 1, &page->buffer)) { nvmtl_vk_buffer_destroy(&page->buffer); free(page); return -1; }
             nvmtl_live_relabel(&page->buffer, NVMTL_LV_PAGE);
+        }
+        if (addr_fast && !page->self_ready) {
+            const uint64_t base = nvmtl_vk_buffer_address(&page->buffer);
+            if (base) {
+                for (unsigned s = 0; s < NVMTL_TABLES_PER_PAGE; ++s) {
+                    uint64_t *sa = (uint64_t *)((uint8_t *)page->buffer.map + s * NVMTL_TABLE_BYTES);
+                    const uint64_t sbase = base + (uint64_t)s * NVMTL_TABLE_BYTES;
+                    for (unsigned i = 0; i < NVMTL_NBUF; ++i) sa[NVMTL_NBUF + i] = sbase + i * sizeof(uint64_t);
+                }
+                page->self_ready = 1;
+            }
         }
         page->next = c->address_pages; c->address_pages = page;
         pthread_mutex_lock(&g_pl_lock); nvmtl_pl_made(&g_pl); pthread_mutex_unlock(&g_pl_lock);
@@ -4442,10 +4455,12 @@ static int nvmtl_address_snapshot(nvk_cmdbuf *c, uint32_t which, VkDescriptorBuf
         nvmtl_slot *s = t ? &t->s[which][i] : NULL;
         addresses[i] = s && s->kind == NVMTL_SLOT_BUF ? s->address + s->off : dummy;
     }
-    uint64_t self = nvmtl_vk_buffer_address(&page->buffer);
-    if (!self) nvlog("address table: page has no device address - array_ref<void> arguments will read 0");
-    else self += slot * NVMTL_TABLE_BYTES;
-    for (unsigned i = 0; i < NVMTL_NBUF; ++i) addresses[NVMTL_NBUF + i] = self ? self + i * sizeof(uint64_t) : 0;
+    if (!addr_fast || !page->self_ready) {
+        uint64_t self = nvmtl_vk_buffer_address(&page->buffer);
+        if (!self) nvlog("address table: page has no device address - array_ref<void> arguments will read 0");
+        else self += slot * NVMTL_TABLE_BYTES;
+        for (unsigned i = 0; i < NVMTL_NBUF; ++i) addresses[NVMTL_NBUF + i] = self ? self + i * sizeof(uint64_t) : 0;
+    }
     // Buffer offsets change much more often than texture bindings. Cache the
     // texture-index portion in this recording's bind table, then copy it into
     // each immutable GPU snapshot. Texture/view/texel transitions invalidate it
@@ -5028,6 +5043,12 @@ void nvmtl_vk_parked_samplers_keep(nvk_cmdbuf *c, uint32_t set, uint32_t keep)
 }
 
 int nvmtl_vk_sample_positions_backend(void) { return nvmtl_vk_init() == 0 && g_sample_locations; }
+int nvmtl_vk_state_cache_on(void)
+{
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("NVMTL_STATE_CACHE"); on = !(e && e[0] == '0'); }
+    return on;
+}
 int nvmtl_vk_sample_positions_default(uint32_t count, nvmtl_sample_pattern *out)
 {
     /* Without the programmable-position backend the hardware still draws the standard pattern, which is Metal's default.
@@ -5541,9 +5562,16 @@ void nvmtl_vk_cmd_bind_set(nvk_cmdbuf *c, nvk_pipeline *p)
     VkDescriptorSet s[3] = { nvmtl_snapshot_set_c(c, 0, p), nvmtl_snapshot_set_c(c, 1, p), g_heapSet };
     if (!s[0] || !s[1]) { c->nobind = 1; return; }
     c->nobind = 0;
-    if (g_sample_locations && c->sample_pattern.count)
-        pvkCmdPushConstants(c->cb, (VkPipelineLayout)p->layout, VK_SHADER_STAGE_FRAGMENT_BIT, NVMTL_SAMPLE_POSITION_OFFSET,
-                           NVMTL_SAMPLE_POSITION_BYTES, c->sample_pattern.position);
+    if (g_sample_locations && c->sample_pattern.count) {
+        if (!nvmtl_vk_state_cache_on() || !c->sample_pos_valid || c->sample_pos_layout != p->layout
+            || memcmp(&c->sample_pos_pat, &c->sample_pattern, sizeof c->sample_pattern)) {
+            pvkCmdPushConstants(c->cb, (VkPipelineLayout)p->layout, VK_SHADER_STAGE_FRAGMENT_BIT, NVMTL_SAMPLE_POSITION_OFFSET,
+                               NVMTL_SAMPLE_POSITION_BYTES, c->sample_pattern.position);
+            c->sample_pos_layout = p->layout;
+            c->sample_pos_pat = c->sample_pattern;
+            c->sample_pos_valid = 1;
+        }
+    }
     if (p->gl_uniform_layout) {
         const uint32_t offsets[4] = { c->dyn_out[0], c->gl_uniform_dyn[0], c->dyn_out[1], c->gl_uniform_dyn[1] };
         nvmtl_bind_graphics_sets(c, (VkPipelineLayout)p->layout, g_heapSet ? 3 : 2, s, 4, offsets);
@@ -5625,10 +5653,15 @@ static int nvmtl_vk_depth_create_full_lifetime_body(uint32_t w, uint32_t h, uint
 
 void nvmtl_vk_cmd_set_depth(nvk_cmdbuf *c, int test, int write, int compare)
 {
+    const uint32_t dt = test ? 1u : 0u, dw = write ? 1u : 0u, dc = (uint32_t)compare;
+    if (nvmtl_vk_state_cache_on() && (c->dyn_valid & NVMTL_DYN_DEPTH)
+        && c->dyn_depth_test == dt && c->dyn_depth_write == dw && c->dyn_depth_cmp == dc) return;
     c->depth_write = write;
-    pvkCmdSetDepthTestEnable(c->cb, test ? VK_TRUE : VK_FALSE);
-    pvkCmdSetDepthWriteEnable(c->cb, write ? VK_TRUE : VK_FALSE);
+    pvkCmdSetDepthTestEnable(c->cb, dt ? VK_TRUE : VK_FALSE);
+    pvkCmdSetDepthWriteEnable(c->cb, dw ? VK_TRUE : VK_FALSE);
     pvkCmdSetDepthCompareOp(c->cb, (VkCompareOp)compare);
+    c->dyn_depth_test = dt; c->dyn_depth_write = dw; c->dyn_depth_cmp = dc;
+    c->dyn_valid |= NVMTL_DYN_DEPTH;
 }
 
 int nvmtl_vk_pipeline_create_depth(const void *vs, size_t vn, const void *fs, size_t fn, int bgra, int hasDepth, nvk_pipeline *out)
@@ -8415,6 +8448,7 @@ static int nvmtl_vk_cmd_begin_pass_body(nvk_cmdbuf *c, const nvk_pass *ps, nvk_p
     VkRenderPassSampleLocationsBeginInfoEXT location_begin = {
         VK_STRUCTURE_TYPE_RENDER_PASS_SAMPLE_LOCATIONS_BEGIN_INFO_EXT, NULL, 0, NULL, 0, NULL };
     c->sample_pattern = pattern;
+    c->sample_pos_valid = 0;
     if (!use_dynr) {
         const VkRenderPass fb_rp = rpShape ? (VkRenderPass)rpShape : p->rp;
         VkFramebuffer fb = VK_NULL_HANDLE;
@@ -9018,9 +9052,15 @@ void nvmtl_vk_cmd_bind_pipeline(nvk_cmdbuf *c, nvk_pipeline *p) {
     pvkCmdBindPipeline(c->cb, VK_PIPELINE_BIND_POINT_GRAPHICS, (VkPipeline)p->pipe);
     c->graphics_pipeline = p->pipe;
     c->dyn_vb_stride_valid = 0;   /* static-stride pipelines replace the dynamic strides; buffers and offsets stay */
+    if (!p->has_depth) c->dyn_valid &= ~(NVMTL_DYN_DEPTH | NVMTL_DYN_STENCIL | NVMTL_DYN_DEPTH_BOUNDS);
+    else if (!p->has_stencil) c->dyn_valid &= ~NVMTL_DYN_STENCIL;
     if (p->db_dyn) {
         pvkCmdSetDepthBoundsTestEnable(c->cb, c->db_on ? VK_TRUE : VK_FALSE);
         pvkCmdSetDepthBounds(c->cb, c->db_on ? c->db_lo : 0.0f, c->db_on ? c->db_hi : 1.0f);
+        c->dyn_db_on = c->db_on ? 1u : 0u; c->dyn_db_lo = c->db_on ? c->db_lo : 0.0f; c->dyn_db_hi = c->db_on ? c->db_hi : 1.0f;
+        c->dyn_valid |= NVMTL_DYN_DEPTH_BOUNDS;
+    } else {
+        c->dyn_valid &= ~NVMTL_DYN_DEPTH_BOUNDS;
     }
 }
 int nvmtl_vk_cmd_set_topology(nvk_cmdbuf *c, unsigned mtlType) {
@@ -9124,20 +9164,31 @@ void nvmtl_vk_cmd_set_blend_color(nvk_cmdbuf *c, const float rgba[4])
 }
 void nvmtl_vk_cmd_set_stencil_ref(nvk_cmdbuf *c, uint32_t front, uint32_t back)
 {
+    if (nvmtl_vk_state_cache_on() && (c->dyn_valid & NVMTL_DYN_STENCIL_REF)
+        && c->dyn_st_ref[0] == front && c->dyn_st_ref[1] == back) return;
     c->st_ref[0] = front; c->st_ref[1] = back;
     pvkCmdSetStencilReference(c->cb, VK_STENCIL_FACE_FRONT_BIT, front);
     pvkCmdSetStencilReference(c->cb, VK_STENCIL_FACE_BACK_BIT, back);
+    c->dyn_st_ref[0] = front; c->dyn_st_ref[1] = back;
+    c->dyn_valid |= NVMTL_DYN_STENCIL_REF;
 }
 void nvmtl_vk_cmd_set_stencil(nvk_cmdbuf *c, int enable, const uint32_t *f, const uint32_t *b)
 {
+    const uint32_t en = enable ? 1u : 0u;
+    if (nvmtl_vk_state_cache_on() && (c->dyn_valid & NVMTL_DYN_STENCIL) && c->dyn_st_en == en
+        && !memcmp(c->dyn_st_f, f, sizeof c->dyn_st_f) && !memcmp(c->dyn_st_b, b, sizeof c->dyn_st_b)) return;
     const uint32_t *o[2] = { f, b }; const VkStencilFaceFlags face[2] = { VK_STENCIL_FACE_FRONT_BIT, VK_STENCIL_FACE_BACK_BIT };
-    pvkCmdSetStencilTestEnable(c->cb, enable ? VK_TRUE : VK_FALSE);
+    pvkCmdSetStencilTestEnable(c->cb, en ? VK_TRUE : VK_FALSE);
     for (int i = 0; i < 2; i++) {
         pvkCmdSetStencilOp(c->cb, face[i], (VkStencilOp)o[i][1], (VkStencilOp)o[i][3], (VkStencilOp)o[i][2], (VkCompareOp)o[i][0]);
         pvkCmdSetStencilCompareMask(c->cb, face[i], o[i][4]);
         pvkCmdSetStencilWriteMask(c->cb, face[i], o[i][5]);
-        c->st_wmask[i] = enable ? o[i][5] : 0;
+        c->st_wmask[i] = en ? o[i][5] : 0;
     }
+    c->dyn_st_en = en;
+    memcpy(c->dyn_st_f, f, sizeof c->dyn_st_f);
+    memcpy(c->dyn_st_b, b, sizeof c->dyn_st_b);
+    c->dyn_valid |= NVMTL_DYN_STENCIL;
 }
 // Returns -1 when the device has no depthBounds feature and the test was asked for; the caller says so once.
 // Vulkan needs the range inside [0, 1] without VK_EXT_depth_range_unrestricted; a stored depth is in that range
@@ -9147,21 +9198,37 @@ int nvmtl_vk_cmd_set_depth_bounds(nvk_cmdbuf *c, int on, float lo, float hi)
     if (!g_depth_bounds) return on ? -1 : 0;
     lo = !(lo > 0.0f) ? 0.0f : lo > 1.0f ? 1.0f : lo;
     hi = !(hi < 1.0f) ? 1.0f : hi < 0.0f ? 0.0f : hi;
+    const uint32_t don = on ? 1u : 0u;
+    const float dlo = don ? lo : 0.0f, dhi = don ? hi : 1.0f;
     c->db_on = on ? 1 : 0; c->db_lo = lo; c->db_hi = hi;
-    pvkCmdSetDepthBoundsTestEnable(c->cb, on ? VK_TRUE : VK_FALSE);
-    pvkCmdSetDepthBounds(c->cb, on ? lo : 0.0f, on ? hi : 1.0f);
+    if (nvmtl_vk_state_cache_on() && (c->dyn_valid & NVMTL_DYN_DEPTH_BOUNDS) && c->dyn_db_on == don
+        && !memcmp(&c->dyn_db_lo, &dlo, sizeof dlo) && !memcmp(&c->dyn_db_hi, &dhi, sizeof dhi)) return 0;
+    pvkCmdSetDepthBoundsTestEnable(c->cb, don ? VK_TRUE : VK_FALSE);
+    pvkCmdSetDepthBounds(c->cb, dlo, dhi);
+    c->dyn_db_on = don; c->dyn_db_lo = dlo; c->dyn_db_hi = dhi;
+    c->dyn_valid |= NVMTL_DYN_DEPTH_BOUNDS;
     return 0;
 }
 void nvmtl_vk_cmd_set_depth_bias(nvk_cmdbuf *c, float constant, float slope, float clamp)
 {
+    if (nvmtl_vk_state_cache_on() && (c->dyn_valid & NVMTL_DYN_DEPTH_BIAS)
+        && !memcmp(&c->dyn_bias_const, &constant, sizeof constant)
+        && !memcmp(&c->dyn_bias_slope, &slope, sizeof slope)
+        && !memcmp(&c->dyn_bias_clamp, &clamp, sizeof clamp)) return;
     pvkCmdSetDepthBiasEnable(c->cb, constant != 0.0f || slope != 0.0f);
     pvkCmdSetDepthBias(c->cb, constant, clamp, slope);
+    c->dyn_bias_const = constant; c->dyn_bias_slope = slope; c->dyn_bias_clamp = clamp;
+    c->dyn_valid |= NVMTL_DYN_DEPTH_BIAS;
 }
 void nvmtl_vk_cmd_set_line_width(nvk_cmdbuf *c, float w)
 {
     if (!g_wide) return;
     float px = !(w >= 1.0f) ? 1.0f : w > 64.0f ? 64.0f : (float)(int)(w + 0.5f);
+    if (nvmtl_vk_state_cache_on() && (c->dyn_valid & NVMTL_DYN_LINE_WIDTH)
+        && !memcmp(&c->dyn_line_width, &px, sizeof px)) return;
     pvkCmdSetLineWidth(c->cb, px);
+    c->dyn_line_width = px;
+    c->dyn_valid |= NVMTL_DYN_LINE_WIDTH;
 }
 
 int nvmtl_vk_fill_buffer(nvk_queue *q, nvk_buffer *b, size_t offset, size_t size, uint8_t value)
@@ -11171,13 +11238,21 @@ int nvmtl_vk_have_polygon_mode(void) { return g_dyn3; }
 int nvmtl_vk_have_provoking_last(void) { return g_provoking; }
 void nvmtl_vk_cmd_set_provoking_last(nvk_cmdbuf *c, int last)
 {
-    if (g_provoking)
-        pvkCmdSetProvokingVertexModeEXT(c->cb, last ? VK_PROVOKING_VERTEX_MODE_LAST_VERTEX_EXT : VK_PROVOKING_VERTEX_MODE_FIRST_VERTEX_EXT);
+    if (!g_provoking) return;
+    const uint32_t v = last ? 1u : 0u;
+    if (nvmtl_vk_state_cache_on() && (c->dyn_valid & NVMTL_DYN_PROVOKING) && c->dyn_provoking_last == v) return;
+    pvkCmdSetProvokingVertexModeEXT(c->cb, v ? VK_PROVOKING_VERTEX_MODE_LAST_VERTEX_EXT : VK_PROVOKING_VERTEX_MODE_FIRST_VERTEX_EXT);
+    c->dyn_provoking_last = v;
+    c->dyn_valid |= NVMTL_DYN_PROVOKING;
 }
 int nvmtl_vk_cmd_set_polygon_mode(nvk_cmdbuf *c, int line)
 {
     if (!g_dyn3 || !pvkCmdSetPolygonModeEXT) return -1;
-    pvkCmdSetPolygonModeEXT(c->cb, line ? VK_POLYGON_MODE_LINE : VK_POLYGON_MODE_FILL);
+    const uint32_t v = line ? 1u : 0u;
+    if (nvmtl_vk_state_cache_on() && (c->dyn_valid & NVMTL_DYN_POLY_MODE) && c->dyn_poly_line == v) return 0;
+    pvkCmdSetPolygonModeEXT(c->cb, v ? VK_POLYGON_MODE_LINE : VK_POLYGON_MODE_FILL);
+    c->dyn_poly_line = v;
+    c->dyn_valid |= NVMTL_DYN_POLY_MODE;
     return 0;
 }
 
@@ -11573,7 +11648,11 @@ int nvmtl_vk_cmd_copy_occlusion(nvk_cmdbuf *c, uint32_t first, uint32_t count, n
 int nvmtl_vk_cmd_set_depth_clip(nvk_cmdbuf *c, int clip)
 {
     if (!g_clip || !pvkCmdSetDepthClipEnableEXT) return -1;
-    pvkCmdSetDepthClipEnableEXT(c->cb, clip ? VK_TRUE : VK_FALSE);
+    const uint32_t v = clip ? 1u : 0u;
+    if (nvmtl_vk_state_cache_on() && (c->dyn_valid & NVMTL_DYN_DEPTH_CLIP) && c->dyn_depth_clip == v) return 0;
+    pvkCmdSetDepthClipEnableEXT(c->cb, v ? VK_TRUE : VK_FALSE);
+    c->dyn_depth_clip = v;
+    c->dyn_valid |= NVMTL_DYN_DEPTH_CLIP;
     return 0;
 }
 

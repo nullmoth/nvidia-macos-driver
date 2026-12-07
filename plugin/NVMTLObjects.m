@@ -4455,10 +4455,11 @@ static BOOL nvmtl_pixel_sampler_update(NSMutableDictionary *states, NSString *in
     // must be set before the first draw, so it is written here at pass begin even when the app never asks for it.
     if (nvmtl_vk_cmd_set_depth_bounds(&_cb->_c, _dbOn, _dbLo, _dbHi) && _dbOn) {
         static int said; if (!said++) nvlog("setDepthTestMinBound:maxBound: REFUSED - this device has no depthBounds feature, the test is not applied"); }
-    if (!_ps->_p.has_stencil) return;
+    if (!_ps->_p.has_stencil) { _dsApplied = YES; return; }
     static const uint32_t off[6] = { 7, 0, 0, 0, 0xff, 0xff };
     nvmtl_vk_cmd_set_stencil(&_cb->_c, _ds && _ds->_stencil, _ds ? _ds->_sf : off, _ds ? _ds->_sb : off);
     if (!_hasRef) { nvmtl_vk_cmd_set_stencil_ref(&_cb->_c, 0, 0); _hasRef = YES; }
+    _dsApplied = YES;
 }
 // Metal draws through the ATTACHMENT's format, not the pipeline's: a pipeline declared BGRA8 that renders into an RGBA8
 // texture (or the reverse) writes the colour the shader returned into the texture's own channel order and reports no error
@@ -4562,7 +4563,7 @@ static MTLPixelFormat nvmtl_swizzle_twin_mtl(MTLPixelFormat f) { return (MTLPixe
         BOOL visibility = _visActive || _visPending;
         [self nvmtlCloseVisibility];
         nvmtl_vk_cmd_end_render(&_cb->_c);
-        _begun = NO; _pass.load |= keep; _load |= keep; _visPending = visibility;
+        _begun = NO; _dsApplied = NO; _pass.load |= keep; _load |= keep; _visPending = visibility;
         static _Atomic unsigned long long transitions; const unsigned long long k = atomic_fetch_add(&transitions, 1) + 1;
         if (!(k & (k - 1))) nvlog("encoder: pipeline attachment transition #%llu preserves load mask 0x%x (pass %u colour, depth %u, %u samples -> pipeline %s / %s)",
                                  k, keep, _passSig.ncol, _passSig.has_depth, _passSig.samples, p->_vname.UTF8String ?: "?", p->_fname.UTF8String ?: "?");
@@ -4998,7 +4999,7 @@ static NVMTLBuffer *nvmtl_bytes_ring(NVMTLCommandBuffer *cb, NSUInteger len, siz
         BOOL visibility = _visActive || _visPending;
         [self nvmtlCloseVisibility];
         nvmtl_vk_cmd_end_render(&_cb->_c);
-        _begun = NO; _pass.load |= keep; _load |= keep; _visPending = visibility;
+        _begun = NO; _dsApplied = NO; _pass.load |= keep; _load |= keep; _visPending = visibility;
     }
     for (NSUInteger k = 0; k < cands.count; k++) {
         const uint64_t token = k ? ((id<MTLRenderPipelineState>)cands[k]).gpuResourceID._impl : 0;
@@ -5104,7 +5105,7 @@ static NVMTLBuffer *nvmtl_icb_scratch(uint32_t slots) {
         BOOL visibility = _visActive || _visPending;
         [self nvmtlCloseVisibility];
         nvmtl_vk_cmd_end_render(&_cb->_c);
-        _begun = NO; _pass.load |= keep; _load |= keep; _visPending = visibility;
+        _begun = NO; _dsApplied = NO; _pass.load |= keep; _load |= keep; _visPending = visibility;
     }
     if (nvmtl_vk_cmd_icb_mask(&_cb->_c, &sc->_b, &rb->_b, ioff, slots, NVMTL_ICB_ZERO_DRAW)) { nvlog("executeCommandsInBuffer:indirectBuffer: the range pass FAILED - nothing runs"); return; }
     if (_ps) [self setRenderPipelineState:_ps];   // begins the pass again with the attachments kept
@@ -5143,7 +5144,9 @@ static NVMTLBuffer *nvmtl_icb_scratch(uint32_t slots) {
               (unsigned long)mode);
 }
 - (void)setDepthStencilState:(id<MTLDepthStencilState>)s {
+    if (_dsApplied && _ds == (NVMTLDepthStencilState *)s && nvmtl_vk_state_cache_on()) return;
     _ds = (NVMTLDepthStencilState *)s;
+    _dsApplied = NO;
     [self nvmtlApplyDepthStencil];
 }
 // macOS 26: the depth bounds test. Setting a range turns the test on for the rest of the encoder; fragments whose STORED
