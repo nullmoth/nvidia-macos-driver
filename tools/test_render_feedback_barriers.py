@@ -36,8 +36,8 @@ fixture = r'''
 typedef struct { int shadow; } nvk_image;
 typedef struct { nvk_image *col[8]; uint32_t load; } nvk_pass;
 typedef struct { unsigned ncol, cfmts[8], has_depth; } Signature;
-typedef struct { unsigned has_stencil, view_mask, fetch_copy; } Pipeline;
-typedef struct { int hz_draw_due, hz_wm_dirty; } Commands;
+typedef struct { unsigned has_stencil, view_mask, fetch_copy, fetch_mask; } Pipeline;
+typedef struct { int hz_draw_due, hz_wm_dirty; void *active_render_shadows; } Commands;
 @interface NVMTLTexture : NSObject { @public nvk_image *image; NVMTLTexture *parent; }
 - (nvk_image *)nvi;
 @end
@@ -57,6 +57,7 @@ static void nvmtl_vk_cmd_end_render(Commands *c) { (void)c;ends++; }
 static void nvmtl_vk_cmd_barrier(Commands *c) { (void)c; }
 static void nvmtl_vk_barrier_site(int site) { restarts+=site==NVMTL_BARS_HAZARD_RESTART; }
 static int nvmtl_vk_pass_render_shadowed(const nvk_pass *p) { return p->col[0] && p->col[0]->shadow; }
+static uint32_t nvmtl_vk_pass_shadowed_mask(const nvk_pass *p) { return nvmtl_vk_pass_render_shadowed(p) ? 1u : 0u; }
 static void nvmtl_vk_cmd_bind_pipeline(Commands *c, Pipeline *p) { (void)c;(void)p;bindings++; }
 static void nvmtl_vk_cmd_bind_set(Commands *c, Pipeline *p) { (void)c;(void)p; }
 static void nvmtl_bind_embedded(id cb, int set, void *d, void *b, void *o) {}
@@ -118,8 +119,18 @@ int main(void) { @autoreleasepool {
         e=encoder(&shadow,NO);e->_ps=nil;assert(![e nvmtlBindSamplerPipeline]);assert(!e->_passWritten);
         e->_begun=NO;barrier(e,target,kind);assert(ends==n);
     }
+    {
+        nvk_image shadowed={1};
+        NVMTLRenderCommandEncoder *e=encoder(&shadowed,NO);unsigned n=ends;
+        e->_ps->_p.fetch_mask=1;
+        assert([e nvmtlBindSamplerPipeline]);assert(ends==n);
+        e->_cb->_c.active_render_shadows=(void *)1;
+        assert([e nvmtlBindSamplerPipeline]);assert(ends==n+1);
+        e->_cb->_c.active_render_shadows=NULL;e->_ps->_p.fetch_mask=0;
+        assert([e nvmtlBindSamplerPipeline]);assert(ends==n+1);
+    }
     assert(ends==restarts && bindings>0);
-    puts("PASS: all barrier forms, clear-only writes, hazard restart then draw, repeated barriers, texture views, unrelated resources and direct paths");
+    puts("PASS: native fetch from an active shadow restarts the pass once, all barrier forms, clear-only writes, hazard restart then draw, repeated barriers, texture views, unrelated resources and direct paths");
 } }
 '''
 
