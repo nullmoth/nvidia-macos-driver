@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleDevelopmentRegion</key><string>en</string>
+	<key>CFBundleIdentifier</key><string>com.nullmoth.NMTrustList</string>
+	<key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
+	<key>CFBundleName</key><string>NMTrustList</string>
+	<key>CFBundlePackageType</key><string>KEXT</string>
+	<key>CFBundleShortVersionString</key><string>1.0.0</string>
+	<key>CFBundleVersion</key><string>1.0.0</string>
+	<key>IOKitPersonalities</key>
+	<dict>
+		<key>NMTrustList</key>
+		<dict>
+			<key>CFBundleIdentifier</key><string>com.apple.kpi.iokit</string>
+			<key>IOClass</key><string>IOService</string>
+			<key>IOMatchCategory</key><string>NMTrustList</string>
+			<key>IOProviderClass</key><string>IOResources</string>
+			<key>IOResourceMatch</key><string>IOKit</string>
+			<key>NMTrustList</key><true/>
+			<key>NMTrustCDHashes</key><array/>
+		</dict>
+	</dict>
+	<key>NSHumanReadableCopyright</key><string>Copyright NullMoth Systems</string>
+	<key>OSBundleRequired</key><string>Root</string>
+</dict>
+</plist>

@@ -1,0 +1,1434 @@
+diff --git a/AppleIntelTGLCompat/AppleIntelTGLCompat.cpp b/AppleIntelTGLCompat/AppleIntelTGLCompat.cpp
+index 0a3d41d..3756ce5 100644
+--- a/AppleIntelTGLCompat/AppleIntelTGLCompat.cpp
++++ b/AppleIntelTGLCompat/AppleIntelTGLCompat.cpp
+@@ -32,7 +32,8 @@ static bool hardwareAllowed(void *controller) {
+     auto pci = OSDynamicCast(IOPCIDevice, service->getProvider());
+     const auto profile=XELP::deviceProfile(pci);
+     const auto adapter=XELP::displayAdapter(profile.family);
+-    if(!profile.admitted() || (adapter!=XELP::DisplayAdapter::TGL && adapter!=XELP::DisplayAdapter::ADLS))return false;
++    // Rocket Lake port: RKL is the Combo-only ADL-S class (admitted on opt-in + TGP PCH only).
++    if(!profile.admitted() || (adapter!=XELP::DisplayAdapter::TGL && !XELP::comboDesktopAdapter(adapter)))return false;
+     if(adapter==XELP::DisplayAdapter::TGL)
+         __atomic_store_n(&legacyTGLAccess,manager(controller),__ATOMIC_RELEASE);
+     return true;
+diff --git a/WhateverXe/kern_adls_boot.hpp b/WhateverXe/kern_adls_boot.hpp
+index f3ce595..97d397d 100644
+--- a/WhateverXe/kern_adls_boot.hpp
++++ b/WhateverXe/kern_adls_boot.hpp
+@@ -2,6 +2,8 @@
+ // first enabled transcoder. Retire the other linear GOP consumers before
+ // native startup. Keep clocks, PLLs and power requests for native accounting.
+ // Ordering: Linux v6.12 intel_display.c / intel_ddi.c, Display12 SST disable.
++// Rocket Lake port: RKL has no PW_2 (intel_display_power_map.c rkl_power_wells:
++// pipe B in PW_3, pipe C in PW_4), DDI A/B/TC1/TC2, DPLL0/1/4 and one DPCLKA.
+ #ifndef KERN_ADLS_BOOT_HPP
+ #define KERN_ADLS_BOOT_HPP
+ #include "kern_adls_clock.hpp"
+@@ -15,8 +17,9 @@ struct Result {
+     uint32_t version=1;Status status=Status::Unavailable;
+     uint32_t active {},primary=UINT32_MAX,parked {},stage {},writes {},reg {},value {};
+ };
+-template<class IO> Result prepare(IO &io,bool admitted,const Wiring &w) {
++template<class IO> Result prepare(IO &io,bool admitted,const Wiring &w,XELP::Family family=XELP::Family::AlderLakeS) {
+     Result r;
++    const bool rkl=family==XELP::Family::RocketLake;
+     if(!admitted || !w.valid || !w.selected())return r;
+     AlderLakeN::DisplayReadout s;s.status=AlderLakeN::ReadoutStatus::Complete;
+     const auto add=[&](uint32_t reg) {
+@@ -28,12 +31,14 @@ template<class IO> Result prepare(IO &io,bool admitted,const Wiring &w) {
+     const auto power=add(0x45404);
+     if(power==UINT32_MAX || !(power&1))return r;
+     const uint32_t common[] {0x45450,0x45454,0x45444,0x164280,0x1642BC,0x46010,0x46014,0x46018,0x46030};
+-    for(auto reg:common)add(reg);
+-    const unsigned ddis[] {0,3,4,5,6};
+-    for(auto d:ddis)add(0x64000+0x100*d);
++    const uint32_t rklCommon[] {0x45450,0x45454,0x45444,0x164280,0x46010,0x46014,0x46018};
++    if(rkl)for(auto reg:rklCommon)add(reg);else for(auto reg:common)add(reg);
++    const unsigned ddis[] {0,3,4,5,6},rklDDIs[] {0,1,3,4};
++    if(rkl)for(auto d:rklDDIs)add(0x64000+0x100*d);else for(auto d:ddis)add(0x64000+0x100*d);
+     uint32_t ports[3] {UINT32_MAX,UINT32_MAX,UINT32_MAX},used=0;
+     for(unsigned p=0;p<3;++p) {
+-        const uint32_t mask=p==0?1:p==1?0x15:0x55;
++        // PWR_WELL_CTL2 state bits: PW_1 0, PW_2 2, PW_3 4, PW_4 6.
++        const uint32_t mask=p==0?1:p==1?(rkl?0x11:0x15):(rkl?0x51:0x55);
+         if((power&mask)!=mask)continue;
+         s.poweredPipes|=1U<<p;
+         const auto bank=0x1000*p;
+@@ -68,7 +73,7 @@ template<class IO> Result prepare(IO &io,bool admitted,const Wiring &w) {
+         const auto func=get(0x60400+bank),encoding=(func>>27)&15,protocol=(func>>24)&7;
+         if(!encoding || protocol>2 || ((func>>20)&7) || get(0x60404+bank))return r;
+         const auto d=encoding-1;Port port;
+-        if(!Port::resolve(d,port) || !(w.selected()&(1U<<d)) || (used&(1U<<d)) ||
++        if(!Port::resolve(family,d,port) || !(w.selected()&(1U<<d)) || (used&(1U<<d)) ||
+            (protocol==2 ? !w.hasDP(d) : !(w.hdmi&(1U<<d))))return r;
+         ports[p]=d;used|=1U<<d;
+         const auto tp=get(0x60540+bank),buffer=get(port.buffer),clock=get(0x46140+4*p);
+@@ -104,7 +109,7 @@ template<class IO> Result prepare(IO &io,bool admitted,const Wiring &w) {
+             reg,r.value,r.status,Status::Drift);
+     };
+     for(unsigned p=r.primary+1;p<3;++p)if(r.active&(1U<<p)) {
+-        const auto bank=0x1000*p;Port port;Port::resolve(ports[p],port);
++        const auto bank=0x1000*p;Port port;Port::resolve(family,ports[p],port);
+         current=p;r.stage=1;
+         const auto frame=io.read(0x70040+bank);
+         if(frame==UINT32_MAX || !write(0x70180+bank,get(0x70180+bank)&~0x80000000U) ||
+diff --git a/WhateverXe/kern_alderlake_s.hpp b/WhateverXe/kern_alderlake_s.hpp
+index 58c4800..376fba5 100644
+--- a/WhateverXe/kern_alderlake_s.hpp
++++ b/WhateverXe/kern_alderlake_s.hpp
+@@ -1,6 +1,8 @@
+ // ADL-S coordinates from Linux v6.12 intel_bios.c, intel_ddi.c and i915_reg.h.
+ // Physical DDI, Combo PHY and GMBUS pin are distinct namespaces. This module
+ // describes hardware; it does not grant donor or runtime admission.
++// Rocket Lake port: RKL coordinates (Linux v6.12 intel_bios.c, intel_ddi.c,
++// i915_reg.h) select through the family argument; ADL-S values are unchanged.
+ #ifndef KERN_ALDERLAKE_S_HPP
+ #define KERN_ALDERLAKE_S_HPP
+ #include <stdint.h>
+@@ -33,6 +35,18 @@ struct Port {
+              2*(phy%3),1U<<off[phy],1U<<(ddi?ddi+21:16)};
+         return true;
+     }
++    // RKL: one DPCLKA_CFGCR0, RKL_DPCLKA_CFGCR0_DDI_CLK_SEL_SHIFT(phy)=0/2/4/27,
++    // RKL_DPCLKA_CFGCR0_DDI_CLK_OFF(phy)=bit phy+10. TGP HPD (rkl_hpd_pin with
++    // PCH_TGP): A/B SDE bits 16/17, TC1/TC2 bits 24/25.
++    static bool resolve(XELP::Family family,uint32_t ddi,Port &out) {
++        if(family!=XELP::Family::RocketLake)return resolve(ddi,out);
++        out={};
++        const auto phy=XELP::RKLComboResources::phy(ddi);
++        if(phy>=XELP::RKLComboResources::physicalCount)return false;
++        const uint32_t shift[]={0,2,4,27},hpd[]={16,17,24,25};
++        out={ddi,phy,0x64000+0x100*ddi,0x164280U,shift[phy],1U<<(phy+10),1U<<hpd[phy]};
++        return true;
++    }
+     uint32_t phyBase() const {
+         const uint32_t bases[]={0x162000,0x6C000,0x160000,0x161000,0x16B000};
+         return bases[phy];
+@@ -59,11 +73,20 @@ struct LanePower {
+ inline uint32_t gmbus(uint32_t vbtPin) {
+     return vbtPin==1?1:vbtPin>=2 && vbtPin<=5?vbtPin+7:0;
+ }
++// RKL with a TGP PCH: VBT 1/2/3/4 -> GMBUS 1/2/9/10 (rkl_pch_tgp_ddc_pin_map).
++inline uint32_t gmbus(XELP::Family family,uint32_t vbtPin) {
++    if(family!=XELP::Family::RocketLake)return gmbus(vbtPin);
++    return vbtPin==1||vbtPin==2?vbtPin:vbtPin==3||vbtPin==4?vbtPin+6:0;
++}
++constexpr uint32_t backendMask(XELP::Family family) {
++    return XELP::comboDesktopBackendMask(XELP::displayAdapter(family),XELP::Donor::C004FC1A);
++}
+ // Immutable firmware-derived routing shared by startup, clocks, training and
+ // hotplug. Unsupported or ambiguous routes stay excluded; never guess a port.
+ struct Wiring {
+     uint32_t hdmi {},dp {},excluded {},pin[XELP::PortCount] {},panel {};
+     bool valid {};
++    uint32_t backend {ComboBackendMask}; // Rocket Lake port: per-family slots
+     uint32_t selected() const {return hdmi|dp|panel;}
+     bool hasDP(uint32_t d) const {return valid && d<XELP::PortCount && (dp&(1U<<d));}
+     bool matches(const uint32_t *c,bool wantDP) const {
+@@ -104,7 +127,7 @@ struct Wiring {
+         return ready && boundDP(platform,c) && hpdCaller && caller==hpdCaller && requested==4 ? 1 : requested;
+     }
+     bool apply(void *platform,size_t bytes) const {
+-        if(!valid || !selected() || (panel&~1U) || (panel&(hdmi|dp)) || (selected()&~ComboBackendMask) || !platform || bytes<0x1C0)return false;
++        if(!valid || !selected() || (panel&~1U) || (panel&(hdmi|dp)) || (selected()&~backend) || !platform || bytes<0x1C0)return false;
+         auto p=static_cast<uint8_t *>(platform);
+         if(p[0x12]!=9)return false;
+         // The exact donor's platform tail selects no TCON / Camellia / Banksia.
+@@ -127,25 +150,27 @@ struct Wiring {
+         if(panel)*reinterpret_cast<uint32_t *>(p+0x190)=0;
+         return true;
+     }
+-    static Wiring fromFirmware(const XELP::VBT::Ports &ports) {
++    static Wiring fromFirmware(const XELP::VBT::Ports &ports,XELP::Family family=XELP::Family::AlderLakeS) {
+         Wiring out;
++        if(!XELP::comboDesktopAdapter(XELP::displayAdapter(family)))return out;
++        out.backend=backendMask(family);
+         if(!ports.valid())return out;
+         out.excluded=ports.present;
+-        if(XELP::PanelPower::nativePPS0(ports,XELP::Family::AlderLakeS)) {
++        if(XELP::PanelPower::nativePPS0(ports,family)) {
+             const uint32_t zero[5]={};
+             if(XELP::PanelPower::select(ports.panel,zero,0,0,0).valid){out.panel=1;out.excluded&=~1U;}
+         }
+         for(unsigned d=0;d<XELP::PortCount;++d) {
+-            if(!(ports.present&ComboBackendMask&(1U<<d)))continue;
++            if(!(ports.present&out.backend&(1U<<d)))continue;
+             const auto &p=ports.port[d];Port port;
+-            if(!Port::resolve(d,port) || XELP::VBT::ddi(XELP::Family::AlderLakeS,p.dvo)!=d)continue;
++            if(!Port::resolve(family,d,port) || XELP::VBT::ddi(family,p.dvo)!=d)continue;
+             const bool isHDMI=p.fixedTMDS();
+             const bool isDP=(p.type&0x14)==0x14 && !(p.type&(0x1000|0x400|0x20|1)) &&
+                 !(p.flags&0x17) && !(p.capabilities&3);
+             if(!isHDMI && !isDP)continue;
+             // The native AUX engine is tied to physical DDI. Cross-routed
+             // AUX requires its own backend; DDC is independently programmable.
+-            const auto bus=isHDMI?gmbus(p.ddc):(d>=3?d+6:d+1);
++            const auto bus=isHDMI?gmbus(family,p.ddc):(d>=3?d+6:d+1);
+             if(!bus || (isDP && p.aux!=port.aux()))continue;
+             bool shared=false;
+             for(unsigned other=0;other<XELP::PortCount;++other)if(other!=d && (ports.present&(1U<<other))) {
+@@ -169,10 +194,13 @@ struct PLL {
+ };
+ // Keep physical DDI/AUX registers; populate only the separate Combo bank.
+ // PHY A has a native table: validate it and correct its duplicated lane2 slot.
+-inline bool comboRegisters(uint32_t ddi,uint32_t *registers,size_t count) {
++inline bool comboRegisters(uint32_t ddi,uint32_t *registers,size_t count,XELP::Family family=XELP::Family::AlderLakeS) {
+     Port port;
+-    if(!Port::resolve(ddi,port) || !(ComboBackendMask&(1U<<ddi)) || !registers ||
+-       count!=0x128/4 || registers[4]!=port.buffer ||
++    if(!Port::resolve(family,ddi,port) || !(backendMask(family)&(1U<<ddi)) || !registers)return false;
++    // RKL DDI B is the donor's own Combo PHY B record (TGL-U has Combo A/B):
++    // keep its native bank. Only the TC1-labelled DDI receives PHY C.
++    if(family==XELP::Family::RocketLake && ddi==1)return count==0x128/4 && registers[4]==port.buffer;
++    if(count!=0x128/4 || registers[4]!=port.buffer ||
+        registers[(0x64C-0x580)/4]!=(ddi?0x46100+4*ddi:0))return false;
+     const uint32_t offsets[]={
+         0,0x100,0x104,0x10C,0x124,0x128,0x014,0x028,0x030,0x03C,
+@@ -197,14 +225,16 @@ inline bool comboRegisters(uint32_t ddi,uint32_t *registers,size_t count) {
+ // Five-word ClockParams ABI at the exact donor's combo-HDMI call boundary.
+ // Keep logical divisors separate from register encodings. Display WA
+ // 22010492432 halves only the DCO fraction for a 38.4 MHz reference.
++// Rocket Lake port: Linux v6.12 ehl_combo_pll_div_frac_wa_needed() lists
++// EHL B0+, TGL, ADL-S and ADL-P, not RKL; RKL callers pass fractionWA=false.
+ struct HDMIClock {
+     uint32_t cfg0 {},cfg1 {};
+-    static bool encode(const uint32_t *params,uint32_t refCode,HDMIClock &out) {
++    static bool encode(const uint32_t *params,uint32_t refCode,HDMIClock &out,bool fractionWA=true) {
+         out={};if(!params || refCode>2 || !params[0] || params[0]>0x3FF ||
+             params[1]>0x7FFF || !params[3] || params[3]>255 || !params[4] || params[4]>3)return false;
+         uint32_t p=0;
+         switch(params[2]) {case 2:p=1;break;case 3:p=2;break;case 5:p=4;break;case 7:p=8;break;default:return false;}
+-        const auto fraction=refCode==2?(params[1]+1)/2:params[1];
++        const auto fraction=fractionWA && refCode==2?(params[1]+1)/2:params[1];
+         const uint32_t k[]={0,1,2,4};
+         out.cfg0=params[0]|(fraction<<10);
+         out.cfg1=(p<<2)|(k[params[4]]<<6);
+diff --git a/WhateverXe/kern_host.cpp b/WhateverXe/kern_host.cpp
+index 4db9913..4ec77ff 100644
+--- a/WhateverXe/kern_host.cpp
++++ b/WhateverXe/kern_host.cpp
+@@ -61,6 +61,11 @@ void XeHost::processKernel(KernelPatcher &patcher) {
+  auto gpu=OSDynamicCast(IOPCIDevice,info->videoBuiltin);
+  // Match WEG ordering: PCI config reads require a published IOPCIDevice.
+  const bool published=gpu && WIOKit::awaitPublishing(gpu);
++ // Rocket Lake port: -wex-rkl is the boot-argument form of the iGPU property
++ // that both WhateverXe and the Graphics provider read in deviceProfile().
++ if(published && checkKernelArgument("-wex-rkl") && !gpu->getProperty("wex-rocket-lake")) {
++  uint8_t request[]={1,0,0,0};gpu->setProperty("wex-rocket-lake",request,sizeof(request));
++ }
+  const auto profile=published ? XELP::deviceProfile(gpu) : XELP::Profile {};
+  // The host must dispatch framebuffer patches and accelerator rejection
+  // hooks even when the selected profile deliberately has no Render backend.
+@@ -68,7 +73,7 @@ void XeHost::processKernel(KernelPatcher &patcher) {
+ 
+  const auto display=XELP::displayAdapter(profile.family);
+  systemWakeRecovery=active && (display==XELP::DisplayAdapter::ADLP || display==XELP::DisplayAdapter::ADLN);
+- backlightEnabled=active && (display==XELP::DisplayAdapter::TGL || display==XELP::DisplayAdapter::ADLS ||
++ backlightEnabled=active && (display==XELP::DisplayAdapter::TGL || XELP::comboDesktopAdapter(display) || // Rocket Lake port
+   display==XELP::DisplayAdapter::ADLP || display==XELP::DisplayAdapter::ADLN) &&
+   info->firmwareVendor!=DeviceInfo::FirmwareVendor::Apple;
+  backlightGPU=backlightEnabled ? gpu : nullptr;
+@@ -80,7 +85,8 @@ void XeHost::processKernel(KernelPatcher &patcher) {
+   if(!gpu->getProperty("model"))if(const auto name=XELP::model(profile))gpu->setProperty("model",const_cast<char *>(name),strlen(name)+1);
+  }
+  // Capture the unmodified firmware/GT state before admitting a new backend.
+- if(!active && (profile.family==XELP::Family::AlderLakeS ||
++ // Rocket Lake port: an unselected RKL iGPU reaches only the -wex-rkl-readout sampler.
++ if(!active && (profile.family==XELP::Family::AlderLakeS || profile.family==XELP::Family::RocketLake ||
+                 profile.family==XELP::Family::AlderLakeP))xe.processKernel(patcher,info);
+  if(active) {
+   XeDataAccess::processKernel(patcher);
+diff --git a/WhateverXe/kern_rocketlake.hpp b/WhateverXe/kern_rocketlake.hpp
+new file mode 100644
+index 0000000..71b1622
+--- /dev/null
++++ b/WhateverXe/kern_rocketlake.hpp
+@@ -0,0 +1,125 @@
++// Rocket Lake port.
++// Rocket Lake (RKL) desktop display facts that differ from the ADL-S Combo
++// adapter, and the bounded translations that let the fixed TGL donor run on
++// them. Sources: Linux v6.12 (MIT) i915_pci.c, soc/intel_pch.[ch],
++// display/intel_display_device.c, intel_display_power_map.c, intel_ddi.c,
++// intel_dpll_mgr.c and i915_reg.h. This module describes hardware and pure
++// value translations; it grants no admission by itself.
++#ifndef KERN_ROCKETLAKE_HPP
++#define KERN_ROCKETLAKE_HPP
++#include <stdint.h>
++#include <stddef.h>
++
++namespace RocketLake {
++
++// --- PCH ------------------------------------------------------------------
++// RKL boards carry a 400-series (Comet Lake, i915 PCH_CNP) or a 500-series
++// (Tiger Lake-H, i915 PCH_TGP) PCH. The TGL donor programs the ICP/TGP GMBUS
++// and SDE hotplug banks, and Linux maps RKL+TGP pins with
++// rkl_pch_tgp_ddc_pin_map but RKL+CMP pins with cnp_ddc_pin_map. Only TGP is
++// a supported pairing here. Classification uses the ISA bridge (00:1f.0)
++// device ID masked by INTEL_PCH_DEVICE_ID_MASK, exactly as intel_pch.c does.
++enum class PCH : uint32_t { Unknown, CMP, TGP };
++constexpr uint32_t PCHDeviceMask=0xFF80;
++constexpr PCH pch(uint32_t isaBridgeIdentity) {
++    return (isaBridgeIdentity&0xFFFF)!=0x8086 ? PCH::Unknown :
++        ((isaBridgeIdentity>>16)&PCHDeviceMask)==0xA080 || ((isaBridgeIdentity>>16)&PCHDeviceMask)==0x4380 ? PCH::TGP :
++        ((isaBridgeIdentity>>16)&PCHDeviceMask)==0x0280 || ((isaBridgeIdentity>>16)&PCHDeviceMask)==0x0680 ||
++        ((isaBridgeIdentity>>16)&PCHDeviceMask)==0xA380 ? PCH::CMP : PCH::Unknown;
++}
++
++// --- Power wells ----------------------------------------------------------
++// rkl_power_wells: "There is no PW_2/PG_2 on RKL." Pipe B, TC1/TC2 lanes and
++// their AUX live in PW_3, pipe C in PW_4. The donor's hwSetPowerWellStatePG
++// nevertheless requests PW_2 before PW_3/PW_4 (it ORs 0x2A) and then polls
++// PW_2 state and FUSE_STATUS PG2 distribution. Emulate PW_2 for the donor
++// only: its request is never written to hardware, its state equals the
++// donor's own request, and PG2 distribution reads as complete while PW_2 is
++// requested. WhateverXe's own register readers continue to see hardware.
++constexpr uint32_t PowerWellBIOS=0x45400,PowerWellDriver=0x45404,FuseStatus=0x42000;
++constexpr uint32_t PW2Request=1U<<3,PW2State=1U<<2,PG2Distribution=1U<<25;
++struct PowerWells {
++    uint32_t request[2] {}; // donor-visible PW_2 request for BIOS/driver
++    static int slot(unsigned long reg) {return reg==PowerWellBIOS?0:reg==PowerWellDriver?1:-1;}
++    bool requested() const {return (request[0]|request[1])&PW2Request;}
++    // Donor write: remember PW_2 request, keep it out of hardware.
++    uint32_t write(unsigned long reg,uint32_t value) {
++        const auto s=slot(reg);
++        if(s<0)return value;
++        request[s]=value&PW2Request;
++        return value&~PW2Request;
++    }
++    // Donor read: present the emulated PW_2 request/state bits.
++    uint32_t read(unsigned long reg,uint32_t value) const {
++        if(value==UINT32_MAX)return value;
++        const auto s=slot(reg);
++        if(s>=0)return (value&~(PW2Request|PW2State))|request[s]|(requested()?PW2State:0);
++        if(reg==FuseStatus && requested())return value|PG2Distribution;
++        return value;
++    }
++};
++
++// --- Combo clock mux --------------------------------------------------------
++// The donor's view of DPCLKA_CFGCR0 is the TGL/ICL one: PHY C clock-off is
++// bit 24 (ICL_DPCLKA_CFGCR0_DDI_CLK_OFF), bits 12-14/21-23 gate TC1..TC6.
++// RKL uses one register with RKL_DPCLKA_CFGCR0_DDI_CLK_OFF(phy)=bit phy+10
++// (PHY C=12, PHY D=13) and DDI_CLK_SEL_SHIFT(phy)=0/2/4/27. Select fields for
++// PHY A/B/C and clock-off for A/B coincide. The donor (3 slots) never owns
++// PHY D, so its fields are preserved from hardware on every donor write.
++constexpr uint32_t DPCLKA=0x164280;
++constexpr uint32_t DonorPassMask=0x3FU|(1U<<10)|(1U<<11); // sel A/B/C, off A/B
++constexpr uint32_t DonorPHYCOff=1U<<24,PHYCOff=1U<<12;
++constexpr uint32_t DonorTCOff=(7U<<12)|(7U<<21); // TGL TC1..TC6 clocks
++constexpr uint32_t donorView(uint32_t physical) {
++    return physical==UINT32_MAX ? physical :
++        (physical&DonorPassMask) | ((physical&PHYCOff)?DonorPHYCOff:0) | DonorTCOff;
++}
++constexpr uint32_t physical(uint32_t donor,uint32_t current) {
++    return (current&~(DonorPassMask|PHYCOff)) | (donor&DonorPassMask) | ((donor&DonorPHYCOff)?PHYCOff:0);
++}
++
++// --- Donor clock body ---------------------------------------------------------
++// The exact donor indexes its three Combo PLL/clock slots by physical DDI
++// (TGL Combo A/B/C are DDI 0/1/2). RKL PHY C sits on DDI 3 (TC1), so the slot
++// is ddi-(ddi>=3): 0/1/3 -> 0/1/2, 4 and above stay >= 3 and are rejected by
++// the donor's own bound check. Same byte length as the ADL-S replacements;
++// the removed instructions are profiling counters.
++struct ClockPatch {uint32_t offset;const uint8_t *find,*replace;size_t bytes;};
++// enableClocks +0x1C3: inc [counter]; movsxd rax,[rax]; cmp rax,3 (then jae)
++constexpr uint8_t ClockOnFind[]={0x48,0xff,0x05,0xbe,0x86,0x07,0x00,0x48,0x63,0x00,0x48,0x83,0xf8,0x03};
++// movsxd rax,[rax]; cmp eax,3; adc eax,-1; cmp rax,3; nop
++constexpr uint8_t ClockOnReplace[]={0x48,0x63,0x00,0x83,0xf8,0x03,0x83,0xd0,0xff,0x48,0x83,0xf8,0x03,0x90};
++// The PHY C mux path (and ~0x01000030 | sel) serves DDI 3, not DDI 2.
++constexpr uint8_t ClockSelectCFind[]={0x83,0xf9,0x02};
++constexpr uint8_t ClockSelectCReplace[]={0x83,0xf9,0x03};
++// PHY C selects DPLL4, the third RKL PLL (DPLL_ID_EHL_DPLL4=2), not DPLL1.
++constexpr uint8_t ClockSelectCPLLFind[]={0x83,0xc8,0x10};
++constexpr uint8_t ClockSelectCPLLReplace[]={0x83,0xc8,0x20};
++// disableClocks +0x1C2: inc [counter]; mov rcx,[rbx+0x548]; movsxd r12,[rcx]; cmp r12,3
++constexpr uint8_t ClockOffFind[]={0x48,0xff,0x05,0xe9,0x79,0x07,0x00,0x48,0x8b,0x8b,0x48,0x05,0x00,0x00,0x4c,0x63,0x21,0x49,0x83,0xfc,0x03};
++// mov rcx,[rbx+0x548]; mov ecx,[rcx]; cmp ecx,3; adc ecx,-1; mov r12d,ecx; cmp ecx,3
++// rcx is reloaded by the next native instruction (lea rcx,[rip+...]).
++constexpr uint8_t ClockOffReplace[]={0x48,0x8b,0x8b,0x48,0x05,0x00,0x00,0x8b,0x09,0x83,0xf9,0x03,0x83,0xd1,0xff,0x41,0x89,0xcc,0x83,0xf9,0x03};
++static_assert(sizeof(ClockOnFind)==sizeof(ClockOnReplace),"clock-on patch length");
++static_assert(sizeof(ClockOffFind)==sizeof(ClockOffReplace),"clock-off patch length");
++// Model of both replacements, for CPU tests: donor slot for a physical DDI.
++constexpr uint32_t donorSlot(uint32_t ddi) {return ddi-(ddi>=3?1U:0U);}
++
++// --- Read-only boot readout ---------------------------------------------------
++// Registers sampled by -wex-rkl-readout before any backend is admitted.
++constexpr uint32_t ReadoutRegisters[]={
++    0x42000,0x45400,0x45404,0x45450,0x45454,          // fuse, power wells, AUX/DDI IO
++    0x46010,0x46014,0x46018,                          // DPLL0/1/4 enable
++    0x164280,0x164284,0x164288,0x16428C,0x164290,0x164294,0x164298, // DPCLKA, CFGCR
++    0x64000,0x64100,0x64300,0x64400,                  // DDI_BUF_CTL A/B/TC1/TC2
++    0x60400,0x61400,0x62400,                          // TRANS_DDI_FUNC_CTL A/B/C
++    0x46140,0x46144,0x46148,                          // TRANS_CLK_SEL A/B/C
++    0x70008,0x71008,0x72008,                          // PIPECONF A/B/C
++    0x70180,0x71180,0x72180,                          // PLANE_CTL_1 A/B/C
++    0xC4000,0xC4030,0xC4034,0xC5014,0x44470,          // SDEISR, SHOTPLUG DDI/TC, PCH and DE hotplug
++    0x1082C0,0x1082C4                                 // as in ADLSDisplayBoot
++};
++// GT fuses are not raw reads: they need ForceWake and use AlderLakeN::readGT.
++constexpr size_t ReadoutCount=sizeof(ReadoutRegisters)/sizeof(ReadoutRegisters[0]);
++}
++#endif
+diff --git a/WhateverXe/kern_tgl_combo_signal.hpp b/WhateverXe/kern_tgl_combo_signal.hpp
+index 4943f08..afc54ad 100644
+--- a/WhateverXe/kern_tgl_combo_signal.hpp
++++ b/WhateverXe/kern_tgl_combo_signal.hpp
+@@ -48,12 +48,16 @@ struct TGLComboSignal {
+         if(!policy.select(XELP::ComboPolicy::Platform::ADLP,rate,panel,lowSwing,false,voltage,emphasis))return false;
+         base=ddi?0x6C000:0x162000;lanes=count;linkRate=rate;low=panel && lowSwing;assign(policy);return true;
+     }
+-    bool selectADLS(uint32_t ddi,uint32_t count,uint32_t rate,uint32_t voltage,uint32_t emphasis,bool panel=false,bool lowSwing=false) {
++    // Rocket Lake port: RKL uses its own PHY map and Linux v6.12
++    // rkl_get_combo_buf_trans tables (ComboPolicy::Platform::RKL).
++    bool selectADLS(uint32_t ddi,uint32_t count,uint32_t rate,uint32_t voltage,uint32_t emphasis,bool panel=false,bool lowSwing=false,
++                    XELP::Family family=XELP::Family::AlderLakeS) {
+         if(count!=1 && count!=2 && count!=4)return false;
+         AlderLakeS::Port route;
+-        if(!AlderLakeS::Port::resolve(ddi,route) || !(AlderLakeS::ComboBackendMask&(1U<<ddi)))return false;
++        if(!AlderLakeS::Port::resolve(family,ddi,route) || !(AlderLakeS::backendMask(family)&(1U<<ddi)))return false;
+         XELP::ComboPolicy policy;
+-        if(!policy.select(XELP::ComboPolicy::Platform::ADLS,rate,panel,lowSwing,false,voltage,emphasis))return false;
++        if(!policy.select(family==XELP::Family::RocketLake?XELP::ComboPolicy::Platform::RKL:XELP::ComboPolicy::Platform::ADLS,
++                          rate,panel,lowSwing,false,voltage,emphasis))return false;
+         base=route.phyBase();lanes=count;linkRate=rate;low=panel && lowSwing;assign(policy);return true;
+     }
+     void assign(const XELP::ComboPolicy &p) {
+diff --git a/WhateverXe/kern_vbt.hpp b/WhateverXe/kern_vbt.hpp
+index 5153dd6..f57dbac 100644
+--- a/WhateverXe/kern_vbt.hpp
++++ b/WhateverXe/kern_vbt.hpp
+@@ -211,6 +211,8 @@ inline uint32_t ddi(Family family,uint32_t dvo) {
+         if(adapter==DisplayAdapter::TGL)return p==2 ? PortCount : p;
+         if((adapter==DisplayAdapter::ADLN || adapter==DisplayAdapter::ADLP))return p<2 ? p : p>=5 ? p-2 : PortCount;
+         if(adapter==DisplayAdapter::ADLS)return p==0 ? 0 : p<5 ? p+2 : PortCount;
++        // Rocket Lake port: Linux v6.12 rkl_port_mapping, VBT A/B/C/D -> DDI A/B/TC1/TC2.
++        if(adapter==DisplayAdapter::RKL)return p<2 ? p : p<4 ? p+1 : PortCount;
+     }
+     return PortCount;
+ }
+diff --git a/WhateverXe/kern_xe.cpp b/WhateverXe/kern_xe.cpp
+index f3988c2..b80bf71 100644
+--- a/WhateverXe/kern_xe.cpp
++++ b/WhateverXe/kern_xe.cpp
+@@ -4007,7 +4007,10 @@ void XE::selectProfile(const XELP::Profile &profile) {
+     xeProfile=profile;
+     tglGT2Detected=profile.admitted() && !profile.overridden() && XELP::tigerLakeGT2Device(profile.identity);
+     display12SmallGTDetected=profile.admitted() && XELP::display12SmallGT(profile.gt);
+-    adlsDisplaySelected=profile.admitted() && XELP::displayAdapter(profile.family)==XELP::DisplayAdapter::ADLS;
++    // Rocket Lake port: RKL runs the ADL-S Combo adapter with RKL coordinates.
++    adlsDisplaySelected=profile.admitted() && XELP::comboDesktopAdapter(XELP::displayAdapter(profile.family));
++    rklDisplaySelected=adlsDisplaySelected && profile.family==XELP::Family::RocketLake;
++    adlsFamily=adlsDisplaySelected?profile.family:XELP::Family::AlderLakeS;
+     adlnNativeRCSProfileRequested=false;
+     adlnRequested=profile.admitted() && profile.family==XELP::Family::AlderLakeN &&
+         profile.display==XELP::Display::XeLPD && profile.gt==XELP::GT::ADLNSmall;
+@@ -4471,7 +4474,7 @@ bool XE::xelpBindProbe(void *controller) {
+     XELP::ProbeConfig config;config.profile=xeProfile;
+     if(adlsDisplaySelected) {
+         if(!tglHDMIWiringApplied || !adlsWiring.valid || !adlsWiring.selected())return false;
+-        config.combo=adlsWiring.selected();config.comboBackend=AlderLakeS::ComboBackendMask;
++        config.combo=adlsWiring.selected();config.comboBackend=AlderLakeS::backendMask(adlsFamily); // Rocket Lake port
+         config.excluded=adlsWiring.excluded;
+     } else if(xeProfile.display==XELP::Display::XeD) {
+         if(!tglHDMIWiringApplied || !tglTCWiringLoaded || !tglTCWiring.valid)return false;
+@@ -4532,6 +4535,39 @@ void XE::processKernel(KernelPatcher &patcher, DeviceInfo *info) {
+         return;
+     }
+     // ADLP_LOAD_ONLY_KERNEL_END
++    // Rocket Lake port: -wex-rkl-readout samples GT fuses, PCH and display
++    // state of an unselected RKL iGPU. Only ForceWake is written; no backend,
++    // donor patch or Apple driver is admitted by this path.
++    if(physicalGPU && !xeProfile.admitted() && XELP::rocketLakeDevice(xeProfile.identity) &&
++       XELP::hostOS(XELP::kernelOS(version)) && checkKernelArgument("-wex-rkl-readout")) {
++        const uint32_t pch=XELP::pchIdentity(physicalGPU);
++        uint32_t identity[]={1,xeProfile.identity,xeProfile.revision,pch,static_cast<uint32_t>(RocketLake::pch(pch))};
++        physicalGPU->setProperty("RKLIdentity",identity,sizeof(identity));
++        if(!(physicalGPU->configRead16(4)&2))return;
++        auto map=physicalGPU->mapDeviceMemoryWithRegister(0x10,kIOMapInhibitCache);
++        if(map && map->getVirtualAddress() && map->getLength()==0x1000000) {
++            struct IO {
++                volatile uint8_t *base;
++                bool readable(uint32_t o) const {return o<=0xFFFFFC;}
++                uint32_t read(uint32_t o) {return *reinterpret_cast<volatile uint32_t *>(base+o);}
++                void write(uint32_t o,uint32_t v) {*reinterpret_cast<volatile uint32_t *>(base+o)=v;}
++                void delay() {IODelay(100);}
++            } io {reinterpret_cast<volatile uint8_t *>(map->getVirtualAddress())};
++            uint32_t edram=UINT32_MAX;
++            auto gt=AlderLakeN::readGT(io,true,&edram,nullptr);
++            XELP::GTResources resources;
++            const bool small=XELP::decodeSmallGT(gt.fuses,resources);
++            physicalGPU->setProperty("RKLGTBoot",&gt,sizeof(gt));
++            physicalGPU->setProperty("RKLGTSmallContract",small);
++            uint32_t registers[RocketLake::ReadoutCount][2] {};
++            for(size_t i=0;i<RocketLake::ReadoutCount;++i)registers[i][0]=RocketLake::ReadoutRegisters[i],registers[i][1]=io.read(RocketLake::ReadoutRegisters[i]);
++            physicalGPU->setProperty("RKLDisplayBoot",registers,sizeof(registers));
++            SYSLOG("igfx","RKL readout pch=%x fuses=%x/%x/%x/%x/%x small=%d; no backend selected",
++                pch,gt.fuses[0],gt.fuses[1],gt.fuses[2],gt.fuses[3],gt.fuses[4],small);
++        }
++        if(map)map->release();
++        return;
++    }
+     // Explicit diagnostic keeps both native drivers blocked even after the
+     // mobile family is admitted automatically. Only the bounded readout runs.
+     if(xeProfile.mobileDisplay13() && physicalGPU && checkKernelArgument("-wex-adlp-readout") &&
+@@ -14430,18 +14466,28 @@ bool XE::processKextFull(KernelPatcher &patcher, size_t index, mach_vm_address_t
+      orgTGLRegisterRead && orgTGLRegisterWrite && orgTGLDisableClocks && tglClockOffCaller && tglComboPLLFractionCaller &&
+      fn==address+0x6CE10 && size>0x6DCBD && !memcmp(reinterpret_cast<void *>(fn),entry,sizeof(entry));
+     struct Site {uint32_t offset;const uint8_t *find,*replace;size_t bytes;};
+-    const Site sites[]={{0x6CFD3,adlsClockOnFind,adlsClockOnReplace,sizeof(adlsClockOnFind)},
++    const Site adlsSites[]={{0x6CFD3,adlsClockOnFind,adlsClockOnReplace,sizeof(adlsClockOnFind)},
+      {0x6D4A2,adlsClockSelectCPLLFind,adlsClockSelectCPLLReplace,sizeof(adlsClockSelectCPLLFind)},
+      {0x6D219,adlsClockSelectCFind,adlsClockSelectCReplace,sizeof(adlsClockSelectCFind)},
+      {0x6D222,adlsClockSelectFind,adlsClockSelectReplace,sizeof(adlsClockSelectFind)},
+      {0x6DCA8,adlsClockOffFind,adlsClockOffReplace,sizeof(adlsClockOffFind)},
+      {0x53B66,adlsClockBusFind,adlsClockBusReplace,sizeof(adlsClockBusFind)}};
+-    for(const auto &site:sites)ready=ready && !memcmp(reinterpret_cast<void *>(address+site.offset),site.find,site.bytes);
++    // Rocket Lake port: DDI 0/1/3 -> slot 0/1/2; DDI B keeps the native B mux
++    // path; TC1 takes the PHY C path with DPLL4. GMBUS 9/10 need the same range.
++    const Site rklSites[]={{0x6CFD3,RocketLake::ClockOnFind,RocketLake::ClockOnReplace,sizeof(RocketLake::ClockOnFind)},
++     {0x6D4A2,RocketLake::ClockSelectCPLLFind,RocketLake::ClockSelectCPLLReplace,sizeof(RocketLake::ClockSelectCPLLFind)},
++     {0x6D219,RocketLake::ClockSelectCFind,RocketLake::ClockSelectCReplace,sizeof(RocketLake::ClockSelectCFind)},
++     {0x6DCA8,RocketLake::ClockOffFind,RocketLake::ClockOffReplace,sizeof(RocketLake::ClockOffFind)},
++     {0x53B66,adlsClockBusFind,adlsClockBusReplace,sizeof(adlsClockBusFind)}};
++    const Site *sites=rklDisplaySelected?rklSites:adlsSites;
++    const size_t siteCount=rklDisplaySelected?arrsize(rklSites):arrsize(adlsSites);
++    for(size_t i=0;i<siteCount;++i)ready=ready && !memcmp(reinterpret_cast<void *>(address+sites[i].offset),sites[i].find,sites[i].bytes);
+     patcher.clearError();
+     if(ready) {
+      KernelPatcher::RouteRequest route(symbol,wrapADLSEnableClocks,orgComboEnableClocks);
+      ready=patcher.routeMultiple(index,&route,1,address,size);patcher.clearError();
+-     if(ready)for(const auto &site:sites) {
++     if(ready)for(size_t i=0;i<siteCount;++i) {
++      const auto &site=sites[i];
+       KernelPatcher::LookupPatch patch {currentFramebuffer,site.find,site.replace,site.bytes,1};
+       patcher.applyLookupPatch(&patch,reinterpret_cast<uint8_t *>(address+site.offset),site.bytes+1);
+       ready &= !memcmp(reinterpret_cast<void *>(address+site.offset),site.replace,site.bytes);
+@@ -15081,9 +15127,10 @@ bool XE::tglLoadHDMIWiring(IOService *provider) {
+    self->tglHDMIB=false;
+    // The legacy five-word property addresses TGL Combo A/B/C, not ADL-S.
+    if(provider && provider->getProperty("tgl-hdmi-wiring"))return false;
+-   self->adlsWiring=AlderLakeS::Wiring::fromFirmware(self->firmwarePorts);
++   // Rocket Lake port: RKL VBT/PHY/GMBUS coordinates come from its family.
++   self->adlsWiring=AlderLakeS::Wiring::fromFirmware(self->firmwarePorts,self->adlsFamily);
+    self->tglHDMIB=self->adlsWiring.valid && self->adlsWiring.selected();
+-   uint32_t routes[]={self->adlsWiring.hdmi,self->adlsWiring.dp,self->adlsWiring.excluded,AlderLakeS::ComboBackendMask,self->adlsWiring.panel};
++   uint32_t routes[]={self->adlsWiring.hdmi,self->adlsWiring.dp,self->adlsWiring.excluded,self->adlsWiring.backend,self->adlsWiring.panel};
+    IORegistryEntry::getRegistryRoot()->setProperty("ADLSFirmwareRoutes",routes,sizeof(routes));
+   }
+   return self->tglHDMIB;
+@@ -15231,7 +15278,7 @@ bool XE::adlsPrepareBoot(IOService *provider) {
+     void write(uint32_t reg,uint32_t value){*reinterpret_cast<volatile uint32_t *>(base+reg)=value;}
+     void delay(){IODelay(100);}
+    } io {reinterpret_cast<volatile uint8_t *>(map->getVirtualAddress())};
+-   result=AlderLakeS::Boot::prepare(io,true,self->adlsWiring);
++   result=AlderLakeS::Boot::prepare(io,true,self->adlsWiring,self->adlsFamily); // Rocket Lake port
+   }
+   if(map)map->release();
+  }
+@@ -18603,6 +18650,11 @@ uint32_t XE::wrapTGLRegisterRead(void *access, unsigned long reg) {
+  const bool trace=tglTransitionRegister(reg);
+  if(trace)tglTransitionRecord(35,false,access,reg,tglConnectionCaller(__builtin_return_address(0)),0);
+ 	auto value = FunctionCast(wrapTGLRegisterRead, callbackXE->orgTGLRegisterRead)(access, reg);
++ // Rocket Lake port: donor-only views of the absent PW_2 and the TGL mux layout.
++ if(callbackXE->rklDisplaySelected) {
++  value=callbackXE->rklPowerWells.read(reg,value);
++  if(reg==RocketLake::DPCLKA)value=RocketLake::donorView(value);
++ }
+  if(trace)tglTransitionRecord(35,true,access,reg,tglConnectionCaller(__builtin_return_address(0)),value);
+ 	const auto caller = reinterpret_cast<uintptr_t>(__builtin_return_address(0));
+ 	auto s = callbackXE;
+@@ -20225,9 +20277,10 @@ bool XE::adlsClockTarget(void *controller,void *port,void *otherPort) {
+     auto access=*reinterpret_cast<uint8_t **>(static_cast<uint8_t *>(controller)+0xC40);
+     if(!config)return false;
+     AlderLakeS::Port route;uint32_t slot;
++    // Rocket Lake port: RKL slots are PHY A/B/C on DDI 0/1/3.
+     return self->adlsWiring.bound(self->tglPlatformCopy,config) &&
+-        XELP::ADLSComboBackend::clockSlot(XELP::Donor::C004FC1A,config[0],slot) &&
+-        AlderLakeS::Port::resolve(config[0],route) && slot==route.phy && access &&
++        XELP::comboDesktopClockSlot(XELP::displayAdapter(self->adlsFamily),XELP::Donor::C004FC1A,config[0],slot) &&
++        AlderLakeS::Port::resolve(self->adlsFamily,config[0],route) && slot==route.phy && access &&
+         *reinterpret_cast<void **>(p+0x578)==access && *reinterpret_cast<uint32_t *>(p+0x5B8)==route.phyBase()+0x10C &&
+         *reinterpret_cast<uint32_t *>(access+0x60)>=0x1642C8;
+ }
+@@ -20283,12 +20336,14 @@ bool XE::comboBeginClock(void *controller,void *port,bool enable,bool &keepPLL,v
+         comboClockPower(power,false);IORecursiveLockUnlock(t.lock);return false;
+     }
+     const auto ddi=(*reinterpret_cast<uint32_t **>(static_cast<uint8_t *>(port)+0x548))[0];
+-    XELPComboClock::Port route(s->adlsDisplaySelected?(ddi?ddi-2:0):ddi);
++    // Rocket Lake port: RKL PHY = DDI-(DDI>=3); one mux register, PLL 0/1/4.
++    XELPComboClock::Port route(s->rklDisplaySelected?XELP::RKLComboResources::phy(ddi):s->adlsDisplaySelected?(ddi?ddi-2:0):ddi,
++        s->rklDisplaySelected?XELPComboClock::Layout::RKL:XELPComboClock::Layout::ADLS);
+     XELPComboClock::ClockSnapshot snapshot;
+-    snapshot.layout=s->adlsDisplaySelected?XELPComboClock::Layout::ADLS:
++    snapshot.layout=s->rklDisplaySelected?XELPComboClock::Layout::RKL:s->adlsDisplaySelected?XELPComboClock::Layout::ADLS:
+         s->display13FramebufferRequested?XELPComboClock::Layout::Display13:XELPComboClock::Layout::TGL;
+     snapshot.mux[0]=comboClockRead(access,0x164280);
+-    if(s->adlsDisplaySelected)snapshot.mux[1]=comboClockRead(access,0x1642BC);
++    if(s->adlsDisplaySelected && !s->rklDisplaySelected)snapshot.mux[1]=comboClockRead(access,0x1642BC);
+     for(unsigned i=0;i<snapshot.pllCount();++i){XELPComboClock::PLL pll;XELPComboClock::PLL::resolve(i,pll);snapshot.enable[i]=comboClockRead(access,pll.enable);}
+     if(s->display13FramebufferRequested && display13FBPower.transcoders.dsi0Pipe<3) {
+         // The adoption boundary installs the qualified source/power binding
+@@ -20320,7 +20375,7 @@ bool XE::comboBeginClock(void *controller,void *port,bool enable,bool &keepPLL,v
+         comboClockPower(power,false);IORecursiveLockUnlock(t.lock);return false;
+     }
+     if(enable)t.allocation.binding[route.phy]=choice.pll+1;
+-    t.translation={route.phy,choice.pll,enable};t.before=snapshot;
++    t.translation={route.phy,choice.pll,enable};t.translation.layout=snapshot.layout;t.before=snapshot;
+     t.access=access;t.power=power;t.keepPLL=keepPLL=choice.keepPLL;
+     __atomic_store_n(&t.thread,reinterpret_cast<uintptr_t>(current_thread()),__ATOMIC_RELEASE);
+     return true;
+@@ -20341,15 +20396,24 @@ void XE::comboEndClock() {
+ }
+ 
+ void XE::comboClockTranslateWrite(void *access,unsigned long &reg,uint32_t &value,uintptr_t caller) {
+-    if(!comboClockAccess(access))return;
++    // Rocket Lake port: every donor DPCLKA_CFGCR0 write is in the TGL layout;
++    // convert it to RKL bits against current hardware (PHY D untouched).
++    const auto rklMux=[&] {
++        if(callbackXE->rklDisplaySelected && reg==RocketLake::DPCLKA)
++            value=RocketLake::physical(value,comboClockRead(access,RocketLake::DPCLKA));
++    };
++    if(!comboClockAccess(access)){rklMux();return;}
+     const auto pc=XELPComboClock::donorPC(callbackXE->framebufferClockImage,caller);
+     const auto &tr=comboClockTransaction.translation;
+     reg=tr.reg(reg,pc);
+     if(reg==0x164280 && tr.enabling && pc==0x6D77E) {
+         value=tr.mux(value,pc);
++        rklMux();
+         tr.prepareMux([&](uint32_t r){return comboClockRead(access,r);},
+             [&](uint32_t r,uint32_t v){comboClockWrite(access,r,v);},value);
++        return;
+     }
++    rklMux();
+ }
+ 
+ void XE::routeTGLDisplayRetention(KernelPatcher &patcher,size_t index,mach_vm_address_t address,size_t size) {
+@@ -20557,7 +20621,8 @@ void XE::wrapADLSEnableClocks(void *controller,void *port,void *otherPort,uint32
+     AlderLakeS::HDMIClock encoded;
+     if(!adlsClockTarget(controller,port,otherPort) ||
+        ((*reinterpret_cast<uint32_t **>(static_cast<uint8_t *>(port)+0x548))[2]==2 &&
+-       !AlderLakeS::HDMIClock::encode(params,*reinterpret_cast<uint32_t *>(static_cast<uint8_t *>(controller)+0xEA8),encoded))) {
++       !AlderLakeS::HDMIClock::encode(params,*reinterpret_cast<uint32_t *>(static_cast<uint8_t *>(controller)+0xEA8),encoded,
++        !callbackXE->rklDisplaySelected))) { // Rocket Lake port: no RKL fraction WA
+         IORegistryEntry::getRegistryRoot()->setProperty("ADLSClockEnableRejected",true);return;
+     }
+     bool keepPLL=false;
+@@ -20577,7 +20642,7 @@ bool XE::wrapADLSPortInit(void *port,uint32_t *config) {
+     const bool ready=callbackXE->adlsPortInitReady &&
+         callbackXE->adlsWiring.bound(callbackXE->tglPlatformCopy,config) &&
+         *reinterpret_cast<uint32_t **>(bytes+0x548)==config &&
+-        AlderLakeS::comboRegisters(config[0],reinterpret_cast<uint32_t *>(bytes+0x580),0x128/4);
++        AlderLakeS::comboRegisters(config[0],reinterpret_cast<uint32_t *>(bytes+0x580),0x128/4,callbackXE->adlsFamily); // Rocket Lake port
+     char key[40];snprintf(key,sizeof(key),"ADLSComboPort%uReady",config[0]);
+     IORegistryEntry::getRegistryRoot()->setProperty(key,ready);
+     return ready;
+@@ -20591,14 +20656,16 @@ void XE::wrapTGLEnableCombo(void *port) {
+         // PHY A also supplies the shared reference even with no wired port.
+         if(config[0]==0) {FunctionCast(wrapTGLEnableCombo,callbackXE->orgTGLEnableCombo)(port);return;}
+         // Native startup enumerates PHY slots 0..2, not physical DDI IDs.
+-        if(config[0]==1 || config[0]==2) {
++        // Rocket Lake port: RKL slot 1 is DDI B itself; slot 2 is DDI TC1.
++        const bool rkl=callbackXE->rklDisplaySelected;
++        if((!rkl && (config[0]==1 || config[0]==2)) || (rkl && config[0]==2)) {
+             if(!callbackXE->tglPortByDDI)return;
+-            port=reinterpret_cast<void *(*)(uint32_t)>(callbackXE->tglPortByDDI)(config[0]+2);
++            port=reinterpret_cast<void *(*)(uint32_t)>(callbackXE->tglPortByDDI)(rkl?3:config[0]+2);
+         }
+         b=static_cast<uint8_t *>(port);config=b?*reinterpret_cast<uint32_t **>(b+0x548):nullptr;
+         AlderLakeS::Port route;
+         if(callbackXE->adlsWiring.bound(callbackXE->tglPlatformCopy,config) &&
+-           AlderLakeS::Port::resolve(config[0],route) && *reinterpret_cast<uint32_t *>(b+0x5B8)==route.phyBase()+0x10C)
++           AlderLakeS::Port::resolve(callbackXE->adlsFamily,config[0],route) && *reinterpret_cast<uint32_t *>(b+0x5B8)==route.phyBase()+0x10C)
+             FunctionCast(wrapTGLEnableCombo,callbackXE->orgTGLEnableCombo)(port);
+         return;
+     }
+@@ -20842,13 +20909,17 @@ void XE::wrapTGLRegisterWrite(void *access, unsigned long reg, uint32_t value) {
+ 		if (ctl && *reinterpret_cast<void **>(ctl + 0xC40) == access) {
+ 			const auto refCode = *reinterpret_cast<uint32_t *>(ctl + 0xEA8);
+ 			const auto nominal = value;
+-			if (TGLComboPLLFraction::adjust(refCode, callbackXE->adlsDisplaySelected && reg==0x164294 ? 0x164284 : reg, value)) {
++			// Rocket Lake port: Display WA 22010492432 does not list RKL.
++			if (!callbackXE->rklDisplaySelected &&
++				TGLComboPLLFraction::adjust(refCode, callbackXE->adlsDisplaySelected && reg==0x164294 ? 0x164284 : reg, value)) {
+ 				const uint64_t detail[] {refCode, nominal};
+ 				tglTransitionRecord(70,true,access,reg,nominal,value,detail,sizeof(detail));
+ 			}
+ 		}
+ 	}
+     comboClockTranslateWrite(access,reg,value,reinterpret_cast<uintptr_t>(__builtin_return_address(0)));
++    // Rocket Lake port: RKL has no PW_2; keep the donor's request out of hardware.
++    if(callbackXE->rklDisplaySelected)value=callbackXE->rklPowerWells.write(reg,value);
+ 	auto &tx = tglClockOffTransaction;
+ 	if (callbackXE->tglClockOffCaller && reinterpret_cast<uintptr_t>(__builtin_return_address(0)) == callbackXE->tglClockOffCaller &&
+ 		reg == tx.clockReg && !(value & 0xF0000000U) &&
+@@ -21316,7 +21387,7 @@ bool XE::tglProgramComboSignal(void *port,uint32_t swing,uint32_t emphasis,void
+ 	TGLComboSignal selected;
+ 	const auto lanes=*reinterpret_cast<uint32_t *>(p+0x124);
+ 	const auto rate=*reinterpret_cast<uint32_t *>(p+0x128);
+-	if(!(adls ? selected.selectADLS(config[0],lanes,rate,swing,emphasis,route.panel,panel.lowSwing):
++	if(!(adls ? selected.selectADLS(config[0],lanes,rate,swing,emphasis,route.panel,panel.lowSwing,self->adlsFamily): // Rocket Lake port
+         selected.select(config[0],lanes,rate,panel.lowSwing,panel.hobl,swing,emphasis,
+             XELP::ComboPolicy::tigerLake(self->xeProfile.identity),!fixed)))return false;
+ 	// The native fields identify this very bank. No guessed framebuffer index
+diff --git a/WhateverXe/kern_xe.hpp b/WhateverXe/kern_xe.hpp
+index f37e212..4bee192 100644
+--- a/WhateverXe/kern_xe.hpp
++++ b/WhateverXe/kern_xe.hpp
+@@ -29,6 +29,7 @@
+ #include "kern_xelp_sst_program.hpp"
+ #include "kern_vbt.hpp"
+ #include "kern_alderlake_s.hpp"
++#include "kern_rocketlake.hpp"
+ #include "kern_xelp_panel_pwm.hpp"
+ #include "kern_xelp_donor.hpp"
+ #include "kern_xelp_display_contract.hpp"
+@@ -123,6 +124,10 @@ private:
+     XELP::GTResources tglGT2Resources;
+     bool mobilePrimaryVCS2 {};
+     bool adlsDisplaySelected {},adlsDisplayHooksReady {};
++    // Rocket Lake port: RKL selects the ADL-S Combo adapter with RKL
++    // coordinates; rklPowerWells is the donor-only PW_2 emulation.
++    bool rklDisplaySelected {};
++    RocketLake::PowerWells rklPowerWells;
+     bool adlsPortInitReady {},tglHPDHookReady {};
+     bool adlsPLLTableReady {},adlsClockReady {},adlsPowerReady {},adlsPanelPWMReady {};
+  XELP::PanelPWM adlsPanelPWM;
+@@ -617,6 +622,7 @@ private:
+ 	bool tglHDMIB {false};
+  TGLHDMIWiring tglHDMIWiring;
+  AlderLakeS::Wiring adlsWiring;
++ XELP::Family adlsFamily {XELP::Family::AlderLakeS}; // Rocket Lake port: coordinate family of adlsWiring
+  bool tglHDMIWiringLoaded {},tglHDMIWiringExplicit {},tglHDMIWiringApplied {};
+  uint32_t tglHDMIBackendMask {3}; // TGL-U combo PHY A/B; C is absent
+  static bool tglLoadHDMIWiring(IOService *provider);
+diff --git a/WhateverXe/kern_xelp_combo_clock.hpp b/WhateverXe/kern_xelp_combo_clock.hpp
+index 0504267..8f64db2 100644
+--- a/WhateverXe/kern_xelp_combo_clock.hpp
++++ b/WhateverXe/kern_xelp_combo_clock.hpp
+@@ -1,5 +1,6 @@
+ // Combo clocks are shared resources, not a PHY-numbered array of owners.
+ // Linux v6.12 intel_ddi.c and intel_dpll_mgr.c (icl_get_combo_phy_dpll).
++// Rocket Lake port: RKL layout (rkl_plls DPLL0/1/4, one DPCLKA register).
+ #ifndef KERN_XELP_COMBO_CLOCK_HPP
+ #define KERN_XELP_COMBO_CLOCK_HPP
+ #include <stdint.h>
+@@ -8,13 +9,19 @@ namespace XELPComboClock {
+ // Hardware inventory, independent of connector wiring or native port mode.
+ // TGL/ADL-P/N allocate only DPLL0/1: PLL2 is not a third Combo resource.
+ // ADL-S preserves the existing three-slot donor backend and fourth live peer.
+-enum class Layout {ADLS,TGL,Display13};
++// RKL: DPLL0, DPLL1 and DPLL4 (id 2; ICL_DPLL_ENABLE(2)=0x46018,
++// RKL_DPLL_CFGCR0(2)=0x164294) serve PHY A..D through DPCLKA_CFGCR0 only.
++enum class Layout {ADLS,TGL,Display13,RKL};
+ inline uint32_t donorPC(uintptr_t image,uintptr_t caller) {
+     return image && caller>=image && caller-image<0x6DE58 ? uint32_t(caller-image):UINT32_MAX;
+ }
+ struct Port {
+     uint32_t phy {},clockShift {},clockOff {};
+     explicit Port(uint32_t p):phy(p),clockShift(2*(p%3)),clockOff(1U<<(p==0?10:p==1?11:p==2?24:p+1)){}
++    // RKL_DPCLKA_CFGCR0_DDI_CLK_SEL_SHIFT(phy)=0/2/4/27, DDI_CLK_OFF(phy)=bit phy+10.
++    Port(uint32_t p,Layout layout):Port(p) {
++        if(layout==Layout::RKL){clockShift=p<3?2*p:27;clockOff=1U<<(p+10);}
++    }
+ };
+ struct PLL {
+     uint32_t enable {},cfg0 {},cfg1 {};
+@@ -28,20 +35,20 @@ struct PLL {
+ struct ClockSnapshot {
+     uint32_t mux[2] {},enable[4] {};
+     Layout layout=Layout::ADLS;
+-    unsigned pllCount() const {return layout==Layout::ADLS?4:2;}
+-    unsigned slots() const {return layout==Layout::ADLS?3:2;}
++    unsigned pllCount() const {return layout==Layout::ADLS?4:layout==Layout::RKL?3:2;}
++    unsigned slots() const {return layout==Layout::ADLS || layout==Layout::RKL?3:2;}
+     bool valid() const {
+         for(auto v:mux)if(v==UINT32_MAX)return false;
+         for(auto v:enable)if(v==UINT32_MAX)return false;
+         return true;
+     }
+-    template<class P> uint32_t value(const P &p) const {return mux[p.phy<3?0:1];}
++    template<class P> uint32_t value(const P &p) const {return mux[p.phy<3 || layout==Layout::RKL?0:1];}
+     template<class P> bool active(const P &p) const {return !(value(p)&p.clockOff);}
+     template<class P> uint32_t selected(const P &p) const {return (value(p)>>p.clockShift)&3;}
+     template<class P> uint32_t peers(const P &target) const {
+         uint32_t mask=0;
+-        for(unsigned phy=0;phy<(layout==Layout::ADLS?5U:2U);++phy) {
+-            Port p(phy);
++        for(unsigned phy=0;phy<(layout==Layout::ADLS?5U:layout==Layout::RKL?4U:2U);++phy) {
++            Port p(phy,layout);
+             if(p.phy!=target.phy && active(p))mask|=1U<<selected(p);
+         }
+         return mask;
+@@ -72,9 +79,9 @@ struct ClockAllocation {
+     }
+     bool retain(unsigned phy,unsigned pll,uintptr_t owner,const ClockSnapshot &s) {
+         if(!owner || phy>=s.slots() || pll>=s.pllCount() || !s.valid() ||
+-           s.selected(Port(phy))!=pll || (s.enable[pll]&0xCC000000U)!=0xCC000000U)return false;
++           s.selected(Port(phy,s.layout))!=pll || (s.enable[pll]&0xCC000000U)!=0xCC000000U)return false;
+         if(external[phy])return external[phy]==owner && binding[phy]==pll+1;
+-        if(binding[phy] || (s.peers(Port(phy))&(1U<<pll)))return false;
++        if(binding[phy] || (s.peers(Port(phy,s.layout))&(1U<<pll)))return false;
+         for(unsigned p=0;p<3;++p)if(p!=phy && binding[p]==pll+1)return false;
+         external[phy]=owner;binding[phy]=static_cast<uint8_t>(pll+1);return true;
+     }
+@@ -106,6 +113,7 @@ struct ClockAllocation {
+ struct ClockTranslation {
+     uint32_t phy {},pll {};
+     bool enabling {};
++    Layout layout {Layout::ADLS}; // Rocket Lake port: physical mux coordinates
+     bool caller(uint32_t pc) const {
+         return enabling?(pc>=0x6CE10 && pc<0x6DA26):(pc>=0x6DAE6 && pc<0x6DE58);
+     }
+@@ -124,7 +132,7 @@ struct ClockTranslation {
+     }
+     template<class Read,class Write> void prepareMux(Read read,Write write,uint32_t value) const {
+         const auto old=read(0x164280);
+-        Port route(phy);
++        Port route(phy,layout);
+         if((old^value)&(3U<<route.clockShift)) {
+             if(!(old&route.clockOff))write(0x164280,old|route.clockOff);
+             write(0x164280,value|route.clockOff);
+diff --git a/WhateverXe/kern_xelp_device.hpp b/WhateverXe/kern_xelp_device.hpp
+index 82593ed..1403ab3 100644
+--- a/WhateverXe/kern_xelp_device.hpp
++++ b/WhateverXe/kern_xelp_device.hpp
+@@ -1,16 +1,47 @@
+ // Shared IOKit adapter. Call only after IOPCIDevice has been published.
++// Rocket Lake port: RKL admission gate (explicit opt-in and a TGP PCH).
+ #ifndef KERN_XELP_DEVICE_HPP
+ #define KERN_XELP_DEVICE_HPP
+ #include <IOKit/pci/IOPCIDevice.h>
+ #include <libkern/c++/OSData.h>
+ #include "kern_xelp_platform.hpp"
++#include "kern_rocketlake.hpp"
+ namespace XELP {
++// The ISA/LPC bridge at device 0x1F function 0 identifies the PCH, as in
++// Linux intel_detect_pch(). Zero when it is absent or not a PCI sibling.
++inline uint32_t pchIdentity(IOPCIDevice *gpu) {
++    auto parent=gpu ? gpu->getParentEntry(gIOServicePlane) : nullptr;
++    auto children=parent ? parent->getChildIterator(gIOServicePlane) : nullptr;
++    uint32_t identity=0;
++    if(children) {
++        while(auto entry=children->getNextObject()) {
++            auto pci=OSDynamicCast(IOPCIDevice,entry);
++            if(pci && pci->getDeviceNumber()==0x1F && pci->getFunctionNumber()==0) {identity=pci->configRead32(0);break;}
++        }
++        children->release();
++    }
++    return identity;
++}
++// RKL keeps its 0.8.7 closed default. A user opts in with the iGPU property
++// wex-rocket-lake (WhateverXe also sets it for -wex-rkl before selection), so
++// the provider reads hardware description only, never plugin boot arguments.
++// A 400-series PCH or an unidentified PCH keeps RKL closed.
++inline bool rocketLakeAdmitted(IOPCIDevice *pci) {
++    auto request=OSDynamicCast(OSData,pci->getProperty("wex-rocket-lake"));
++    if(!request || request->getLength()<1 || !*static_cast<const uint8_t *>(request->getBytesNoCopy()))return false;
++    return RocketLake::pch(pchIdentity(pci))==RocketLake::PCH::TGP;
++}
+ inline Profile deviceProfile(IOPCIDevice *pci) {
+     if(!pci)return {};
+     const auto property=pci->getProperty("device-id");
+     const auto data=OSDynamicCast(OSData,property);
+-    return select(pci->configRead32(0),pci->configRead8(8),property!=nullptr,
++    auto profile=select(pci->configRead32(0),pci->configRead8(8),property!=nullptr,
+         data ? data->getBytesNoCopy() : nullptr,data ? data->getLength() : 0);
++    if(rocketLakeDevice(profile.identity) && profile.gt!=GT::Unknown && !rocketLakeAdmitted(pci)) {
++        // Catalogued but not selected: no backend, no donor binding.
++        profile.gt=GT::Unknown;profile.donor=Donor::Unknown;
++    }
++    return profile;
+ }
+ }
+ #endif
+diff --git a/WhateverXe/kern_xelp_devices.hpp b/WhateverXe/kern_xelp_devices.hpp
+index b696dc5..42b1541 100644
+--- a/WhateverXe/kern_xelp_devices.hpp
++++ b/WhateverXe/kern_xelp_devices.hpp
+@@ -1,4 +1,5 @@
+ // PCI families verified against Linux v6.12 i915_pciids.h.
++// Rocket Lake port: RKL IDs and backend from INTEL_RKL_IDS and rkl_info.
+ // Display-name suggestions and limitations: see docs/device-selection.md.
+ // No EU, board wiring or transport assumptions belong in this table.
+ #ifndef KERN_XELP_DEVICES_HPP
+@@ -47,8 +48,16 @@ constexpr DeviceEntry DeviceTable[] {
+     {0x46D2, Family::AlderLakeN, Display::XeLPD, GT::ADLNSmall, "Intel UHD Graphics"},
+     {0x46D3, Family::AlderLakeN, Display::XeLPD, GT::ADLNSmall, "Intel Graphics"},
+     {0x46D4, Family::AlderLakeN, Display::XeLPD, GT::ADLNSmall, "Intel Graphics"},
+-    {0x4C8A, Family::RocketLake, Display::XeD, GT::Unknown, "Intel UHD Graphics 750"},
+-    {0x4C8B, Family::RocketLake, Display::XeD, GT::Unknown, "Intel UHD Graphics 730"},
++    // RKL GT1 is Gen12.0 with one slice, up to two DSS (32/24 EU), VCS0 and
++    // VECS0 (Linux v6.12 i915_pci.c rkl_info): the ADL-S small-GT contract.
++    // Selection stays closed until deviceProfile() sees the explicit opt-in
++    // and a 500-series PCH (kern_xelp_device.hpp).
++    {0x4C80, Family::RocketLake, Display::XeD, GT::ADLSSmall, "Intel UHD Graphics"},
++    {0x4C8A, Family::RocketLake, Display::XeD, GT::ADLSSmall, "Intel UHD Graphics 750"},
++    {0x4C8B, Family::RocketLake, Display::XeD, GT::ADLSSmall, "Intel UHD Graphics 730"},
++    {0x4C8C, Family::RocketLake, Display::XeD, GT::ADLSSmall, "Intel UHD Graphics"},
++    {0x4C90, Family::RocketLake, Display::XeD, GT::ADLSSmall, "Intel UHD Graphics"},
++    {0x4C9A, Family::RocketLake, Display::XeD, GT::ADLSSmall, "Intel UHD Graphics"},
+     {0x9A40, Family::TigerLake, Display::XeD, GT::TGLGT2, "Intel Iris Xe Graphics"},
+     {0x9A49, Family::TigerLake, Display::XeD, GT::TGLGT2, "Intel Iris Xe Graphics"},
+     {0x9A59, Family::TigerLake, Display::XeD, GT::TGLGT2, "Intel UHD Graphics"},
+@@ -97,6 +106,11 @@ inline bool desktopGTDevice(uint32_t pci) {
+     return e && (e->family==Family::AlderLakeS || e->family==Family::RaptorLakeS);
+ }
+ 
++inline bool rocketLakeDevice(uint32_t pci) {
++    const auto e=deviceEntry(pci);
++    return e && e->family==Family::RocketLake;
++}
++
+ inline bool display12SmallGT(GT gt) {return gt==GT::ADLSSmall || gt==GT::TGLGT1;}
+ inline bool display12SmallGTDevice(uint32_t pci) {
+     const auto e=deviceEntry(pci);
+diff --git a/WhateverXe/kern_xelp_display_resources.hpp b/WhateverXe/kern_xelp_display_resources.hpp
+index 81570f8..bbb1a8a 100644
+--- a/WhateverXe/kern_xelp_display_resources.hpp
++++ b/WhateverXe/kern_xelp_display_resources.hpp
+@@ -1,4 +1,5 @@
+ // Hardware coordinates and donor capacity are separate from firmware wiring.
++// Rocket Lake port: RKL adapter and PHY map added.
+ // A resource description does not grant GPU, protocol or live-owner admission.
+ #ifndef KERN_XELP_DISPLAY_RESOURCES_HPP
+ #define KERN_XELP_DISPLAY_RESOURCES_HPP
+@@ -8,7 +9,9 @@ namespace XELP {
+ // v6.12 intel_display_device.c binds ADL-S and RPL-S to adl_s_desc; intel_bios.c
+ // consequently uses the same PHY-based VBT mapping for both. This selector
+ // grants no physical identity, stepping, fuse or donor qualification.
+-enum class DisplayAdapter : uint32_t { Unknown, TGL, ADLS, ADLN, ADLP };
++// RKL (Linux v6.12 rkl_desc) is the Combo-only desktop layout that ADL-S
++// extends: PHY-based VBT, no Type-C, three pipes, no PW_2.
++enum class DisplayAdapter : uint32_t { Unknown, TGL, ADLS, ADLN, ADLP, RKL };
+ constexpr DisplayAdapter displayAdapter(Family family) {
+     switch(family) {
+         case Family::TigerLake:return DisplayAdapter::TGL;
+@@ -17,6 +20,7 @@ constexpr DisplayAdapter displayAdapter(Family family) {
+         case Family::AlderLakeP:
+         case Family::RaptorLakeP:return DisplayAdapter::ADLP;
+         case Family::AlderLakeN:return DisplayAdapter::ADLN;
++        case Family::RocketLake:return DisplayAdapter::RKL;
+         default:return DisplayAdapter::Unknown;
+     }
+ }
+@@ -29,6 +33,16 @@ struct ADLSComboResources {
+         uint32_t mask=0;for(uint32_t i=0;i<physicalCount;++i)mask|=1U<<ddi(i);return mask;
+     }
+ };
++struct RKLComboResources {
++    // Linux v6.12 intel_bios.c: "RKL VBT uses PHY based mapping. Combo PHYs
++    // A,B,C,D map to DDI A,B,TC1,TC2 respectively." No DDI C exists.
++    static constexpr uint32_t physicalCount=4;
++    static constexpr uint32_t ddi(uint32_t phy) {return phy<2 ? phy : phy<physicalCount ? phy+1 : 9;}
++    static constexpr uint32_t phy(uint32_t port) {return port<2 ? port : port==3 || port==4 ? port-1 : physicalCount;}
++    static constexpr uint32_t physicalMask() {
++        uint32_t mask=0;for(uint32_t i=0;i<physicalCount;++i)mask|=1U<<ddi(i);return mask;
++    }
++};
+ struct DisplayDonorCapacity {
+     // Exact C004FC1A enableClocks/disableClocks use three Combo entries.
+     // A fourth physical PLL register does not extend these native tables.
+@@ -47,5 +61,32 @@ struct ADLSComboBackend {
+         slot=~0U;return false;
+     }
+ };
++struct RKLComboBackend {
++    // The donor's three Combo slots carry PHY A/B/C (DDI A, B, TC1). PHY D
++    // (TC2) needs a fourth clock slot and stays excluded.
++    static constexpr uint32_t mask(Donor donor) {
++        uint32_t mask=0;
++        for(uint32_t i=0;i<RKLComboResources::physicalCount;++i)
++            if(i<DisplayDonorCapacity::comboSlots(donor))mask|=1U<<RKLComboResources::ddi(i);
++        return mask;
++    }
++    static constexpr bool clockSlot(Donor donor,uint32_t port,uint32_t &slot) {
++        slot=RKLComboResources::phy(port);
++        if(slot<DisplayDonorCapacity::comboSlots(donor))return true;
++        slot=~0U;return false;
++    }
++};
++// Combo-only desktop adapters share the ADL-S donor path; coordinates differ.
++constexpr bool comboDesktopAdapter(DisplayAdapter adapter) {
++    return adapter==DisplayAdapter::ADLS || adapter==DisplayAdapter::RKL;
++}
++constexpr uint32_t comboDesktopBackendMask(DisplayAdapter adapter,Donor donor) {
++    return adapter==DisplayAdapter::ADLS ? ADLSComboBackend::mask(donor) :
++        adapter==DisplayAdapter::RKL ? RKLComboBackend::mask(donor) : 0;
++}
++constexpr bool comboDesktopClockSlot(DisplayAdapter adapter,Donor donor,uint32_t port,uint32_t &slot) {
++    return adapter==DisplayAdapter::RKL ? RKLComboBackend::clockSlot(donor,port,slot) :
++        ADLSComboBackend::clockSlot(donor,port,slot);
++}
+ }
+ #endif
+diff --git a/WhateverXe/kern_xelp_panel_power.hpp b/WhateverXe/kern_xelp_panel_power.hpp
+index 546c8f4..7c6b3e7 100644
+--- a/WhateverXe/kern_xelp_panel_power.hpp
++++ b/WhateverXe/kern_xelp_panel_power.hpp
+@@ -18,7 +18,7 @@ struct PanelPower {
+   const auto &p=v.panel;
+   const auto adapter=displayAdapter(family);
+   const bool backend=(adapter==DisplayAdapter::TGL && p.ddi<2) ||
+-                     (adapter==DisplayAdapter::ADLS && p.ddi==0) ||
++                     (comboDesktopAdapter(adapter) && p.ddi==0) || // Rocket Lake port: RKL as ADL-S
+                      ((adapter==DisplayAdapter::ADLP || adapter==DisplayAdapter::ADLN) && p.ddi<2);
+   if(!backend || !v.valid() || v.unmapped || !p.valid ||
+      !p.backlightValid || (!(p.pwmPresent && p.backlightType==2) && !(allowAux && auxBacklight(p))) || p.controller)return false;
+diff --git a/WhateverXe/kern_xelp_platform.hpp b/WhateverXe/kern_xelp_platform.hpp
+index c98f6c2..c718d45 100644
+--- a/WhateverXe/kern_xelp_platform.hpp
++++ b/WhateverXe/kern_xelp_platform.hpp
+@@ -113,8 +113,9 @@ struct ProbeConfig {
+            !same(profile,identify(profile.identity,profile.revision,profile.effectiveIdentity)))return false;
+         // ADL-S firmware routes use the donor's three Combo PHY slots.
+         // Its TC label grants neither Type-C nor Dekel register access.
+-        if(displayAdapter(profile.family)==DisplayAdapter::ADLS) {
+-            const auto capacity=ADLSComboBackend::mask(profile.donor);
++        // Rocket Lake port: RKL uses the same Combo-only rule with its own slots.
++        if(comboDesktopAdapter(displayAdapter(profile.family))) {
++            const auto capacity=comboDesktopBackendMask(displayAdapter(profile.family),profile.donor);
+             return profile.display==Display::XeD && combo && !(combo&~capacity) && comboBackend==capacity &&
+                 !(excluded&~PortMask) && !(excluded&combo) && !legacy && !typeC && !legacyBackend;
+         }
+diff --git a/WhateverXe/kern_xelp_probe.hpp b/WhateverXe/kern_xelp_probe.hpp
+index fdc5b10..d3c1ebe 100644
+--- a/WhateverXe/kern_xelp_probe.hpp
++++ b/WhateverXe/kern_xelp_probe.hpp
+@@ -30,9 +30,14 @@ template<class IO> uint32_t legacyTGLMode(IO &io,uint32_t ddi,uint32_t selected)
+ }
+ template<class IO> uint32_t probeMode(IO &io,const ProbeBinding &b,uintptr_t manager,uintptr_t record,const uint32_t *c) {
+     if(!b.bound(manager,record,c))return 0;
+-    if(displayAdapter(b.config.profile.family)==DisplayAdapter::ADLS) {
++    // Rocket Lake port: RKL shares the ADL-S fixed Combo classification; its
++    // TGP GMBUS pins are 1/2/9/10 (Linux v6.12 rkl_pch_tgp_ddc_pin_map).
++    const auto adapter=displayAdapter(b.config.profile.family);
++    if(comboDesktopAdapter(adapter)) {
+         if(!(b.config.combo&b.config.comboBackend&(1U<<c[0])))return 0;
+-        const bool hdmi=(c[1]==1 || (c[1]>=9 && c[1]<=12)) && c[2]==2 && !c[3] && c[4]==0x800 && (c[5]&0xB)==2;
++        const bool pin=adapter==DisplayAdapter::RKL ? (c[1]==1 || c[1]==2 || c[1]==9 || c[1]==10) :
++            (c[1]==1 || (c[1]>=9 && c[1]<=12));
++        const bool hdmi=pin && c[2]==2 && !c[3] && c[4]==0x800 && (c[5]&0xB)==2;
+         const bool dp=c[1]==(c[0]>=3?c[0]+6:c[0]+1) && c[2]==1 && !c[3] && c[4]==0x400 && c[5]==0x201;
+         const bool panel=c[0]==0 && !c[1] && !c[2] && !c[3] && c[4]==2 && c[5]==0x18;
+         return hdmi || dp || panel ? 1 : 0;
+diff --git a/tests/accelerator_resources.py b/tests/accelerator_resources.py
+index 09b03f8..9b3d203 100644
+--- a/tests/accelerator_resources.py
++++ b/tests/accelerator_resources.py
+@@ -54,7 +54,8 @@ struct XE {
+  static XE *callbackXE;
+  bool tglGT2Detected=false,tglGT2Ready=false,display12SmallGTDetected=false,display12SmallGTReady=false;
+  bool mobilePrimaryVCS2=false;
+- bool adlsDisplaySelected=false,adlsDisplayHooksReady=true,adlsBootConsumersFailed=false;
++ bool adlsDisplaySelected=false,adlsDisplayHooksReady=true,adlsBootConsumersFailed=false,rklDisplaySelected=false; // Rocket Lake port
++ XELP::Family adlsFamily=XELP::Family::AlderLakeS;
+  bool adlnDetected=false,tglAcceleratorRequested=true,tglAcceleratorReady=false;
+  XELP::GTResources tglGT2Resources,display12SmallGT;
+  XELP::Profile xeProfile;
+diff --git a/tests/adlp_fb_candidate.py b/tests/adlp_fb_candidate.py
+index 3cb2ee4..e1d638d 100644
+--- a/tests/adlp_fb_candidate.py
++++ b/tests/adlp_fb_candidate.py
+@@ -25,6 +25,7 @@ struct XE {
+  bool dsiPanelOnly=false,dsiCommandTest=false,dsiPanelTest=false,dsiHostTest=false,dsiStopTest=false,dsiPowerTest=false;
+  XELP::Profile xeProfile=XELP::identify(0x46A68086,12,0x9A498086);
+  XELP::VBT::Ports firmwarePorts;
++ XELP::Family adlsFamily=XELP::Family::AlderLakeS; // Rocket Lake port
+  bool adlpDisplaySelected=true,adlsDisplaySelected=false,tglHDMIWiringApplied=false,tglTCWiringLoaded=false;
+  bool display13PanelProbeReady=true,display13PanelPowerReady=true;
+  bool dsiResourcesReady=false,profileReady=true;
+diff --git a/tests/adls_clock_guard.py b/tests/adls_clock_guard.py
+index 6a9dbd9..19f3619 100644
+--- a/tests/adls_clock_guard.py
++++ b/tests/adls_clock_guard.py
+@@ -11,6 +11,7 @@ code='''#include "kern_alderlake_s.hpp"
+ struct XE {
+  bool adlsClockReady=true;void *tglObservationController;uint8_t tglPlatformCopy[0x1c0] {};
+  AlderLakeS::Wiring adlsWiring;static bool adlsClockTarget(void*,void*,void*);
++ XELP::Family adlsFamily=XELP::Family::AlderLakeS; // Rocket Lake port
+ };
+ XE state;XE *callbackXE=&state;
+ FUNCTION
+diff --git a/tests/adls_clock_runtime.py b/tests/adls_clock_runtime.py
+index a9dac3d..2d2a233 100644
+--- a/tests/adls_clock_runtime.py
++++ b/tests/adls_clock_runtime.py
+@@ -34,7 +34,7 @@ uint32_t readNative(void *a,unsigned long reg){assert(a==access && refs && mmio.
+ void getPG(void *p,uint32_t pg){assert(p==power && pg==1);++refs;++getCount;}
+ void putPG(void *p,uint32_t pg){assert(p==power && pg==1 && refs);--refs;++putCount;}
+ struct XE {
+- bool adlsDisplaySelected=true,display13FramebufferRequested=false;
++ bool adlsDisplaySelected=true,display13FramebufferRequested=false,rklDisplaySelected=false; // Rocket Lake port
+  bool dsiStopAttempted=false,dsiIRQParked=false,dsiResourcesReady=false;
+  XELP::DSI::Quiesce::Result dsiStop;XELP::DSI::Panel::Shutdown dsiPanelStop;
+  struct {bool sleeping=false,failed=false;XELP::DSI::Restart::State host;} dsiRuntimePower;
+diff --git a/tests/boot_arguments.py b/tests/boot_arguments.py
+index 6ef56fd..6b48085 100644
+--- a/tests/boot_arguments.py
++++ b/tests/boot_arguments.py
+@@ -67,6 +67,7 @@ struct XE {
+  XELP::Profile xeProfile;
+  bool tglGT2Detected=false,tglGT2Ready=false;
+  bool adlnRequested=false, adlnDetected=false, adlnKernelReady=false, adlnNativeRequested=false, adlsDisplaySelected=false, display12SmallGTDetected=false;
++ bool rklDisplaySelected=false; XELP::Family adlsFamily=XELP::Family::AlderLakeS; // Rocket Lake port
+  bool display13FramebufferRequested=false, display13TraceEnabled=false, adlpDisplaySelected=false, adlpRenderRequested=false;
+  bool display12SmallGTReady=false, adlsDisplayHooksReady=false;
+  bool adlsBootConsumersFailed=false;
+diff --git a/tests/compat_kernel_fixture.hpp b/tests/compat_kernel_fixture.hpp
+index 8a1bb7e..989364c 100644
+--- a/tests/compat_kernel_fixture.hpp
++++ b/tests/compat_kernel_fixture.hpp
+@@ -31,8 +31,17 @@ struct IORegistryEntry {
+     }
+ };
+ struct IOService:OSObject {OSObject *provider{}; OSObject *getProvider(){return provider;}};
++// Rocket Lake port: deviceProfile() also reads the RKL opt-in property and
++// may walk PCI siblings for the PCH; the fixture has no RKL opt-in or tree.
++static const void *gIOServicePlane=nullptr;
+ struct IOPCIDevice:OSObject {uint32_t identity{};uint8_t revision{};OSObject *property{};
+-    OSObject *getProperty(const char *key){assert(!strcmp(key,"device-id"));return property;}
++    struct Children {OSObject *getNextObject(){return nullptr;} void release(){}};
++    OSObject *getProperty(const char *key){
++        if(!strcmp(key,"wex-rocket-lake"))return nullptr;
++        assert(!strcmp(key,"device-id"));return property;}
++    IOPCIDevice *getParentEntry(const void *){return nullptr;}
++    Children *getChildIterator(const void *){return nullptr;}
++    unsigned getDeviceNumber(){return 0;} unsigned getFunctionNumber(){return 0;}
+     uint32_t configRead32(unsigned r){assert(!r);return identity;}
+     uint8_t configRead8(unsigned r){assert(r==8);return revision;}
+ };
+diff --git a/tests/compat_producer_fixture.cpp b/tests/compat_producer_fixture.cpp
+index 7765a38..33b27ac 100644
+--- a/tests/compat_producer_fixture.cpp
++++ b/tests/compat_producer_fixture.cpp
+@@ -44,6 +44,7 @@ struct XE {
+     XELP::ProbePort xelpProviderProbe=providerProbe;
+     XELP::ConfigureProbe xelpProviderConfigureProbe=xelpConfigureDisplay;
+     bool adlsDisplaySelected=false,tglHDMIWiringApplied=false,tglTCWiringLoaded=false;
++    XELP::Family adlsFamily=XELP::Family::AlderLakeS; // Rocket Lake port
+     TGLHDMIWiring tglHDMIWiring;
+     AlderLakeS::Wiring adlsWiring;
+     TGLTCWiring tglTCWiring;
+diff --git a/tests/device_selection.cpp b/tests/device_selection.cpp
+index ced500d..74e3343 100644
+--- a/tests/device_selection.cpp
++++ b/tests/device_selection.cpp
+@@ -25,7 +25,7 @@ int main() {
+   assert(!strcmp(model(f),entry.model));
+   auto nonIntel=select(0x123410DE,0,true,&value,4);assert(!nonIntel.admitted());
+  }
+- assert(implemented==60); // Recognition of other table rows adds no native backend.
++ assert(implemented==66); // 60 plus the six Rocket Lake port rows; RKL admission is gated in deviceProfile().
+  uint32_t id=0x46D2;
+  assert(select(0x12348086,0,true,&id,4).admitted());
+  assert(select(0x12348086,1,true,&id,4).admitted());
+diff --git a/tests/display13_boot_handoff.py b/tests/display13_boot_handoff.py
+index 3432f3a..8854f89 100644
+--- a/tests/display13_boot_handoff.py
++++ b/tests/display13_boot_handoff.py
+@@ -28,6 +28,7 @@ struct IORegistryEntry {static IORegistryEntry*getRegistryRoot(){static IORegist
+ base=r'''
+ #include <cassert>
+ #include "kern_display13_handoff.hpp"
++#include "kern_rocketlake.hpp" // Rocket Lake port: comboClockTranslateWrite references RKL mux view
+ #include "kern_display13_panel.hpp"
+ #include "kern_dsi_panel.hpp"
+ #include "kern_dsi_restart.hpp"
+@@ -76,7 +77,7 @@ base=base.replace('struct XE {','''struct XE {
+  static uint32_t wrapDisplay13PortTraining(void*,void*);
+  uintptr_t display13DPImage=0,framebufferClockImage=0,tglPortByDDI=0;
+  uintptr_t orgDisplay13TCEnableClocks=0,orgDisplay13TCDisableClocks=0;
+- bool adlsDisplaySelected=false,dsiStopAttempted=false,dsiIRQParked=false,dsiResourcesReady=false;
++ bool adlsDisplaySelected=false,dsiStopAttempted=false,dsiIRQParked=false,dsiResourcesReady=false,rklDisplaySelected=false; // Rocket Lake port
+  bool tglActive=false;void *tglObservationController=nullptr,*tglPlatformCopy=nullptr;
+  XELP::DSI::Quiesce::Result dsiStop;
+  XELP::DSI::Panel::Shutdown dsiPanelStop;
+diff --git a/tests/firmware_ports.cpp b/tests/firmware_ports.cpp
+index be3f2d0..b032175 100644
+--- a/tests/firmware_ports.cpp
++++ b/tests/firmware_ports.cpp
+@@ -88,7 +88,7 @@ int main(int argc,char **argv){
+  for(unsigned dvo=0;dvo<256;++dvo)
+   assert(ddi(Family::RaptorLakeS,dvo)==ddi(Family::AlderLakeS,dvo));
+  for(unsigned dvo=0;dvo<256;++dvo)assert(ddi(Family::RaptorLakeP,dvo)==ddi(Family::AlderLakeP,dvo));
+- for(auto family:{Family::Unknown,Family::RocketLake})
++ for(auto family:{Family::Unknown}) // Rocket Lake port: RKL now has its PHY-based adapter
+   assert(parse(desktop.data(),desktop.size(),family).status==Status::Platform);
+ 
+  auto a=parse(adl.data(),adl.size(),Family::AlderLakeN);assert(a.valid()&&a.present==0xB&&a.hdmi(3).hdmi==3);
+diff --git a/tests/firmware_readout.py b/tests/firmware_readout.py
+index 7484e10..c904ef7 100644
+--- a/tests/firmware_readout.py
++++ b/tests/firmware_readout.py
+@@ -127,6 +127,7 @@ int main(int argc,char **argv){
+ 
+  for(unsigned kind=0;kind<5;++kind){XE x;IOPCIDevice pci;
+   x.xeProfile=kind==0?XELP::identify(0x46a68086,12,0x9a498086):kind==1?XELP::identify(0x46a68086,12):kind==2?XELP::identify(0x9a498086,1):kind==3?XELP::identify(0x46d18086,0):XELP::identify(0x4c8a8086,0);
++  if(kind==4){x.xeProfile.gt=XELP::GT::Unknown;x.xeProfile.donor=XELP::Donor::Unknown;} // Rocket Lake port: closed RKL as deviceProfile() returns it
+   const bool expected=kind!=4;
+   if(!kind)assert(x.xeProfile.admitted() && x.xeProfile.displayAdmitted());
+   x.xelpReadFirmware(&pci);assert(pci.reads==unsigned(expected));assert(bool(pci.publications)==expected);
+diff --git a/tests/fixtures/boot_argument_names.json b/tests/fixtures/boot_argument_names.json
+index 7209f72..a4a05b1 100644
+--- a/tests/fixtures/boot_argument_names.json
++++ b/tests/fixtures/boot_argument_names.json
+@@ -150,5 +150,7 @@
+   "-wex-display13-offline": [],
+   "-wex-dsi-hdmi-test": [],
+   "-wex-dsi-power-test": [],
+-  "-wex-no-edp": []
++  "-wex-no-edp": [],
++  "-wex-rkl": [],
++  "-wex-rkl-readout": []
+ }
+diff --git a/tests/host_publication.py b/tests/host_publication.py
+index eb1510f..5d17b7c 100644
+--- a/tests/host_publication.py
++++ b/tests/host_publication.py
+@@ -25,6 +25,8 @@ code=r'''
+ #define arrsize(x) (sizeof(x)/sizeof((x)[0]))
+ #define SYSLOG(...) ((void)0)
+ #include "kern_xelp_platform.hpp"
++#include "kern_rocketlake.hpp"
++static bool checkKernelArgument(const char *){return false;} // Rocket Lake port: no -wex-rkl here
+ #include "kern_host_power_contract.hpp"
+ #include "kern_xelp_native_placement.hpp"
+ size_t hostInstructionSize(const uint8_t*,size_t){return 0;}
+@@ -36,11 +38,16 @@ std::vector<int> events;bool publish=true,published=false;uint32_t identity=0x9a
+ struct Object {virtual ~Object()=default;};
+ struct OSData:Object {uint32_t value=0;void *getBytesNoCopy(){return &value;}size_t getLength(){return 4;}};
+ OSData fake;Object customModel;bool hasModel=false;unsigned modelWrites=0;Object *deviceProperty=nullptr;
++static const void *gIOServicePlane=nullptr;
+ struct IOPCIDevice {
+  const char *name="GFX0";unsigned renames=0;
+  uint32_t configRead32(int){assert(published);events.push_back(2);return identity;}
+  uint8_t configRead8(int){assert(published);events.push_back(3);return revision;}
+  uint16_t configRead16(int){assert(published);events.push_back(4);return 0x300;}
++ // Rocket Lake port: RKL PCH discovery walks siblings; this fixture has none.
++ struct Children {Object *getNextObject(){return nullptr;} void release(){}};
++ IOPCIDevice *getParentEntry(const void *){return nullptr;} Children *getChildIterator(const void *){return nullptr;}
++ unsigned getDeviceNumber(){return 0;} unsigned getFunctionNumber(){return 0;}
+  const char *getName(){return name;}Object *getProperty(const char *key){return !strcmp(key,"device-id")?deviceProperty:!strcmp(key,"model")&&hasModel?&customModel:nullptr;}
+  void setProperty(const char *,const char *){}void setProperty(const char *key,const void *value,unsigned size){if(!strcmp(key,"model")){assert(value && size>1);++modelWrites;}}void setProperty(const char *,uint64_t,unsigned){}
+ };
+@@ -379,7 +386,9 @@ for(unsigned rev:{0U,12U,255U}) {
+  DeviceInfo::value.videoBuiltin=&gpu;DeviceInfo::value.managementEngine=nullptr;
+  publish=true;published=false;deviceProperty=nullptr;identity=0x4C8A8086;revision=rev;events.clear();graphics.off=false;
+  XeHost host;host.processKernel(patcher);assert(!host.active && graphics.off && !host.backlightEnabled);
+- for(auto e:events)assert(e!=8); // Unsupported family never dispatches the GPU.
++ // Rocket Lake port: a closed RKL reaches only XE::processKernel's opt-in
++ // -wex-rkl-readout sampler; it stays inactive with graphics off.
++ assert(std::count(events.begin(),events.end(),8)==1);
+ }
+ for(unsigned rev:{0U,12U,255U})for(bool override:{false,true}) {
+  DeviceInfo::value.videoBuiltin=&gpu;DeviceInfo::value.managementEngine=nullptr;
+diff --git a/tests/profile_admission.py b/tests/profile_admission.py
+index 31b46a8..568b861 100644
+--- a/tests/profile_admission.py
++++ b/tests/profile_admission.py
+@@ -20,7 +20,7 @@ bool adlnNativeRCSProfileRequested=false,display13TraceEnabled=false,display13Of
+ struct XE {
+  XELP::Profile xeProfile;
+  bool tglGT2Detected=false,tglGT2Ready=false;
+- bool display12SmallGTDetected=false,adlsDisplaySelected=false;
++ bool display12SmallGTDetected=false,adlsDisplaySelected=false,rklDisplaySelected=false; XELP::Family adlsFamily=XELP::Family::AlderLakeS;
+  bool adlnRequested=false,adlnDetected=false,adlnKernelReady=false,adlnNativeRequested=false;
+  bool adlpDisplaySelected=false,adlpRenderRequested=false,display13FramebufferRequested=false;
+  bool tglRequested=false,tglAcceleratorRequested=false,tglInactivePorts=false,tglPG1Poll=false;
+@@ -99,7 +99,10 @@ int main(){
+   assert(!x.tglRequested && !x.tglAcceleratorRequested && !x.display13FramebufferRequested);
+   assert(!x.currentFramebuffer && !x.currentGraphics);
+  }
+- noaccel=false;XE unknown;unknown.selectProfile(XELP::identify(0x4c8a8086,12));
++ // Rocket Lake port: a physical RKL is closed by deviceProfile() unless opted in; that
++ // demoted profile (no backend, no donor) must select nothing, like an unknown ID.
++ auto rkl=XELP::identify(0x4c8a8086,12);rkl.gt=XELP::GT::Unknown;rkl.donor=XELP::Donor::Unknown;
++ noaccel=false;XE unknown;unknown.selectProfile(rkl);assert(!unknown.adlsDisplaySelected && !unknown.rklDisplaySelected && !unknown.tglRequested);
+  assert(!unknown.adlpRenderRequested && !unknown.adlnDetected && !unknown.tglAcceleratorRequested);
+  puts("PASS production profile selections: complete profile selection, independent backend families, servicing metadata and opt-outs");
+ }
+diff --git a/tests/rocket_lake.py b/tests/rocket_lake.py
+new file mode 100644
+index 0000000..e10bc6b
+--- /dev/null
++++ b/tests/rocket_lake.py
+@@ -0,0 +1,125 @@
++#!/usr/bin/env python3
++"""Rocket Lake port: RKL selection, coordinates and donor-only translations.
++
++Independent expectations come from Linux v6.12 (MIT): i915_pciids.h
++INTEL_RKL_IDS, intel_bios.c rkl_port_mapping/rkl_pch_tgp_ddc_pin_map,
++i915_reg.h RKL_DPCLKA_CFGCR0_*, intel_ddi.c rkl_hpd_pin, intel_dpll_mgr.c
++rkl_plls, intel_display_power_map.c rkl_power_wells and soc/intel_pch.h.
++CPU-only: no donor bytes are executed and no hardware behaviour is claimed.
++"""
++from pathlib import Path
++import subprocess
++import tempfile
++
++r = Path(__file__).resolve().parents[1]
++code = r'''
++#include <cassert>
++#include <cstdio>
++#include <cstring>
++#include <cstdint>
++#include <initializer_list>
++#include "kern_xelp_platform.hpp"
++#include "kern_alderlake_s.hpp"
++#include "kern_rocketlake.hpp"
++#include "kern_xelp_combo_clock.hpp"
++using namespace XELP;
++int main() {
++ const uint16_t rkl[]={0x4C80,0x4C8A,0x4C8B,0x4C8C,0x4C90,0x4C9A};
++ for(auto id:rkl) {
++  const auto p=identify((uint32_t(id)<<16)|0x8086,4);
++  assert(p.family==Family::RocketLake && p.display==Display::XeD && display12SmallGT(p.gt));
++  assert(p.admitted() && displayAdapter(p.family)==DisplayAdapter::RKL);
++  // A spoofed RKL selector on other hardware is never a physical RKL backend.
++  assert(!identify(0x46808086,12,(uint32_t(id)<<16)|0x8086).admitted());
++  assert(!identify((uint32_t(id)<<16)|0x8086,4,0x46808086).admitted());
++ }
++ puts("ok every INTEL_RKL_IDS entry selects the RKL Combo adapter and small GT on physical identity only");
++
++ // VBT DVO ports A,B,C,D (HDMI 0..3, DP 10,7,8,9) are PHY A..D -> DDI A,B,TC1,TC2.
++ const unsigned hdmi[]={0,1,2,3},dp[]={10,7,8,9},want[]={0,1,3,4};
++ for(unsigned i=0;i<4;++i)assert(VBT::ddi(Family::RocketLake,hdmi[i])==want[i] && VBT::ddi(Family::RocketLake,dp[i])==want[i]);
++ assert(VBT::ddi(Family::RocketLake,12)==PortCount && VBT::ddi(Family::RocketLake,11)==PortCount);
++ puts("ok RKL VBT uses PHY-based mapping and has no port E");
++
++ const uint32_t shift[]={0,2,4,27},off[]={10,11,12,13},hpd[]={16,17,24,25};
++ for(unsigned i=0;i<4;++i) {
++  AlderLakeS::Port port;assert(AlderLakeS::Port::resolve(Family::RocketLake,want[i],port));
++  assert(port.phy==i && port.clock==0x164280 && port.clockShift==shift[i] && port.clockOff==(1U<<off[i]));
++  assert(port.hpd==(1U<<hpd[i]) && port.buffer==0x64000+0x100*want[i]);
++  const uint32_t base[]={0x162000,0x6C000,0x160000,0x161000},aux[]={0x40,0x10,0x20,0x30};
++  assert(port.phyBase()==base[i] && port.aux()==aux[i]);
++ }
++ AlderLakeS::Port none;
++ for(uint32_t d:{2U,5U,6U,7U,8U,9U})assert(!AlderLakeS::Port::resolve(Family::RocketLake,d,none));
++ puts("ok RKL DDI C does not exist; PHY A..D use one DPCLKA register, off bits 10..13 and TGP HPD bits");
++
++ assert(AlderLakeS::backendMask(Family::RocketLake)==0x0B);
++ uint32_t slot;
++ assert(comboDesktopClockSlot(DisplayAdapter::RKL,Donor::C004FC1A,3,slot) && slot==2);
++ assert(!comboDesktopClockSlot(DisplayAdapter::RKL,Donor::C004FC1A,4,slot) && slot==~0U);
++ for(uint32_t d:{0U,1U,3U})assert(RocketLake::donorSlot(d)==RKLComboResources::phy(d));
++ for(uint32_t d=4;d<64;++d)assert(RocketLake::donorSlot(d)>=3);
++ puts("ok RKL PHY D needs a fourth donor clock slot and stays outside the backend");
++
++ const uint32_t pins[][2]={{1,1},{2,2},{3,9},{4,10},{5,0},{0,0}};
++ for(auto p:pins)assert(AlderLakeS::gmbus(Family::RocketLake,p[0])==p[1]);
++ for(uint32_t p=0;p<16;++p)assert(AlderLakeS::gmbus(Family::AlderLakeS,p)==AlderLakeS::gmbus(p));
++ puts("ok RKL with TGP maps VBT DDC 1/2/3/4 to GMBUS 1/2/9/10; ADL-S is unchanged");
++
++ using RocketLake::PCH;
++ assert(RocketLake::pch(0x43878086)==PCH::TGP && RocketLake::pch(0xA0828086)==PCH::TGP);
++ assert(RocketLake::pch(0x06858086)==PCH::CMP && RocketLake::pch(0xA3C88086)==PCH::CMP && RocketLake::pch(0x02848086)==PCH::CMP);
++ assert(RocketLake::pch(0x7A848086)==PCH::Unknown && RocketLake::pch(0x43871022)==PCH::Unknown && RocketLake::pch(0)==PCH::Unknown);
++ puts("ok only a 500-series (TGP) PCH qualifies; 400-series and unknown bridges stay closed");
++
++ RocketLake::PowerWells w;
++ assert(w.write(0x45404,0x2A)==0x22 && w.read(0x45404,0x33)==(0x33|0x8|0x4));
++ assert(w.read(0x45400,0x0)==0x4 && w.read(0x42000,0x01000000)==0x03000000);
++ assert(w.read(0x45404,UINT32_MAX)==UINT32_MAX && w.read(0x45450,0x5)==0x5);
++ assert(w.write(0x45400,0x0A)==0x02 && w.write(0x45404,0x22)==0x22 && w.read(0x45404,0x33)==0x37);
++ assert(w.read(0x45400,0x0)==0xC && w.write(0x45400,0)==0 && !w.requested());
++ assert(w.read(0x42000,0x01000000)==0x01000000 && w.read(0x45404,0x37)==0x33);
++ puts("ok PW_2 is never written to RKL hardware; its donor-visible state follows the donor request only");
++
++ const uint32_t hw=(1U<<12)|(1U<<13)|(2U<<27)|(1U<<4)|(1U<<2)|(1U<<11);
++ const auto view=RocketLake::donorView(hw);
++ assert((view&(1U<<24)) && (view&0x3F)==((1U<<4)|(1U<<2)) && (view&(1U<<11)) && !(view&(3U<<27)));
++ assert((view&RocketLake::DonorTCOff)==RocketLake::DonorTCOff);
++ const auto back=RocketLake::physical(view,hw);assert(back==hw);
++ const auto on=RocketLake::physical(((view&~(1U<<24))&~(3U<<4))|(2U<<4),hw);
++ assert(!(on&(1U<<12)) && ((on>>4)&3)==2 && (on&(1U<<13)) && ((on>>27)&3)==2);
++ assert(!(RocketLake::physical(0xFFFFFFFF&~(1U<<24),0)&((7U<<21)|(1U<<14)|(1U<<13)|(1U<<12))));
++ assert(RocketLake::donorView(UINT32_MAX)==UINT32_MAX);
++ puts("ok the donor sees PHY C clock-off at bit 24 and TC clocks gated; PHY D and reserved bits keep hardware values");
++
++ using namespace XELPComboClock;
++ for(unsigned p=0;p<5;++p){Port a(p),b(p,Layout::ADLS),c(p,Layout::TGL);assert(a.clockOff==b.clockOff && a.clockShift==b.clockShift && a.clockOff==c.clockOff);}
++ Port c(2,Layout::RKL),d(3,Layout::RKL);assert(c.clockOff==(1U<<12) && c.clockShift==4 && d.clockOff==(1U<<13) && d.clockShift==27);
++ ClockSnapshot s;s.layout=Layout::RKL;s.mux[0]=(1U<<13)|(1U<<11)|(1U<<10)|(2U<<4);s.enable[2]=0xCC000000U;
++ assert(s.slots()==3 && s.pllCount()==3 && s.valid() && s.active(c) && s.selected(c)==2 && !s.active(d));
++ assert(s.peers(Port(0,Layout::RKL))==(1U<<2));
++ ClockAllocation alloc;auto choice=alloc.choose(Port(0,Layout::RKL),s,true);assert(choice.valid && choice.pll==0);
++ PLL pll;assert(PLL::resolve(2,pll) && pll.enable==0x46018 && pll.cfg0==0x164294 && pll.cfg1==0x164298);
++ puts("ok RKL clock layout has DPLL0/1/4 in one mux, distinct from ADL-S and TGL layouts");
++
++ ProbeConfig cfg;cfg.profile=identify(0x4C8A8086,4);cfg.combo=0x0B;cfg.comboBackend=0x0B;assert(cfg.valid());
++ cfg.combo=0x1B;assert(!cfg.valid());cfg.combo=0x08;cfg.comboBackend=7;assert(!cfg.valid());
++ cfg.comboBackend=0x0B;cfg.typeC=0x8;assert(!cfg.valid());
++ puts("ok the provider probe binds only RKL Combo slots A/B/TC1 and no Type-C role");
++
++ for(uint32_t d=0;d<9;++d){AlderLakeS::Port a,b;const bool x=AlderLakeS::Port::resolve(d,a),y=AlderLakeS::Port::resolve(Family::AlderLakeS,d,b);
++  assert(x==y && !memcmp(&a,&b,sizeof(a)));}
++ assert(AlderLakeS::backendMask(Family::AlderLakeS)==AlderLakeS::ComboBackendMask && AlderLakeS::backendMask(Family::RaptorLakeS)==AlderLakeS::ComboBackendMask);
++ AlderLakeS::HDMIClock h1,h2;const uint32_t params[]={0x150,0x200,2,1,1};
++ assert(AlderLakeS::HDMIClock::encode(params,2,h1) && AlderLakeS::HDMIClock::encode(params,2,h2,false));
++ assert(((h1.cfg0>>10)&0x7FFF)==0x100 && ((h2.cfg0>>10)&0x7FFF)==0x200);
++ puts("ok ADL-S/RPL-S coordinates are unchanged and only RKL skips Display WA 22010492432");
++ puts("PASS Rocket Lake port CPU contract (no donor execution, no hardware)");
++}
++'''
++with tempfile.TemporaryDirectory(prefix='wex-rkl-') as d:
++    p = Path(d)
++    (p / 'test.cpp').write_text(code)
++    subprocess.run(['clang++', '-std=c++17', '-O1', '-fsanitize=address,undefined', '-I' + str(r / 'WhateverXe'),
++                    str(p / 'test.cpp'), '-o', str(p / 'test')], check=True)
++    subprocess.run([str(p / 'test')], check=True)
+diff --git a/tests/tgl_combo_pll_write.py b/tests/tgl_combo_pll_write.py
+index 4b8447f..b91060d 100644
+--- a/tests/tgl_combo_pll_write.py
++++ b/tests/tgl_combo_pll_write.py
+@@ -20,7 +20,7 @@ code=r'''
+ #include <cstdint>
+ #include <cstring>
+ #include <cstdio>
+-struct State { bool adlsDisplaySelected=false; bool tglActive=true; uintptr_t tglComboPLLFractionCaller=0x1000; void *tglObservationController=nullptr; } state,*callbackXE=&state;
++struct State { bool adlsDisplaySelected=false; bool rklDisplaySelected=false; bool tglActive=true; uintptr_t tglComboPLLFractionCaller=0x1000; void *tglObservationController=nullptr; } state,*callbackXE=&state;
+ unsigned records=0;
+ void tglTransitionRecord(unsigned stage,bool done,void *,unsigned long reg,uint32_t nominal,uint32_t actual,const uint64_t *detail,unsigned size) {
+  assert(stage==70 && done && reg==0x164284 && nominal==0x1c001a5 && actual==0xe001a5);
+diff --git a/tests/tgl_combo_signal_guard.py b/tests/tgl_combo_signal_guard.py
+index 91dffe7..e690907 100644
+--- a/tests/tgl_combo_signal_guard.py
++++ b/tests/tgl_combo_signal_guard.py
+@@ -20,7 +20,7 @@ code=r'''
+ #include <map>
+ #include <cstdio>
+ struct State {
+- uint32_t tglComboDPMask=0;bool adlsDisplaySelected=false;AlderLakeS::Wiring adlsWiring;alignas(8) uint8_t tglPlatformCopy[0x1c0]{};
++ uint32_t tglComboDPMask=0;bool adlsDisplaySelected=false;AlderLakeS::Wiring adlsWiring;XELP::Family adlsFamily=XELP::Family::AlderLakeS; /* Rocket Lake port */alignas(8) uint8_t tglPlatformCopy[0x1c0]{};
+  void *tglObservationController=nullptr;bool tglActive=true,tglComboSignalReady=true;
+  struct {uint32_t identity=0x9A498086;XELP::Family family=XELP::Family::TigerLake;} xeProfile;
+  XELP::VBT::Ports firmwarePorts;
+diff --git a/tests/xelp_platform.cpp b/tests/xelp_platform.cpp
+index be11012..38d767f 100644
+--- a/tests/xelp_platform.cpp
++++ b/tests/xelp_platform.cpp
+@@ -50,7 +50,8 @@ int main() {
+   const bool adls=id==0x4680 || id==0x4682 || id==0x4688 || id==0x468A || id==0x468B || id==0x4690 || id==0x4692 || id==0x4693;
+   const bool rpls=id==0xA780 || id==0xA781 || id==0xA782 || id==0xA783 || id==0xA788 || id==0xA789 || id==0xA78A || id==0xA78B;
+   const bool mobile=id==0x4626 || id==0x4628 || id==0x462a || (id>=0x46a0 && id<=0x46a2) || (id>=0x46b0 && id<=0x46b2) || (id>=0x46c0 && id<=0x46c2) || id==0xa720 || id==0xa721 || id==0x46a3 || id==0x46a6 || id==0x46a8 || id==0x46aa || id==0x46b3 || id==0x46c3 || id==0xa7a0 || id==0xa7a1 || (id>=0xa7a8 && id<=0xa7ad);
+-  assert(p.admitted()==(tgl || adln || adls || rpls || mobile));
++  const bool rkl=id==0x4C80 || id==0x4C8A || id==0x4C8B || id==0x4C8C || id==0x4C90 || id==0x4C9A; // Rocket Lake port
++  assert(p.admitted()==(tgl || adln || adls || rpls || mobile || rkl));
+   if(mobile){assert(p.mobileDisplay13());assert(!identify((id<<16)|0x8086,rev,0x46d18086).admitted());}
+   if(adls||rpls)assert(!identify((id<<16)|0x8086,rev,0x9A498086).admitted());
+   assert(!adln || p.display==Display::XeLPD);
+diff --git a/tools/test.py b/tools/test.py
+index 30e0e46..2bcd511 100644
+--- a/tools/test.py
++++ b/tools/test.py
+@@ -38,7 +38,7 @@ display13_retirement display13_trial_retirement display13_port_wait display13_ag
+ display13_boot_handoff display13_clock_runtime display13_training_frontend framebuffer_donor_runtime compat_bundle_version dsi_backlight_adapter
+ dsi_restart dsi_panel dsi_command_adapter dsi_irq_live dsi_surface_adapter dsi_aperture_adapter
+ display13_shutdown display13_wake_notifications released_physical_admission released_topology
+-accelerator_resources display13_power_dispatch tgl_recovery test_runner_contract
++accelerator_resources display13_power_dispatch tgl_recovery test_runner_contract rocket_lake
+ """.split()
+ FAMILIES = {'BigSur':'bigsur', 'Monterey':'monterey', 'Ventura':'ventura',
+             'Sonoma':'sonoma', 'Sequoia':'sequoia', 'Tahoe':'tahoe'}

@@ -18,6 +18,14 @@ if [ -d "$ROOT/$V" ]; then
   vw=$(shasum -a 256 "$ROOT/$V/libvulkan.1.dylib" 2>/dev/null | cut -d' ' -f1)
   grep -qE "^$vw  (\./)?$V/libvulkan.1.dylib\$" "$ROOT/SHA256SUMS" 2>/dev/null || { echo "STOP: SHA256SUMS has no matching line for the Vulkan loader"; fail=1; }
 fi
+# The macOS libdrm for NVK's nouveau backend is optional (package/stage_nouveau_libdrm.sh); a package that carries it must have it right
+NV="Library/NullMoth/nouveau"
+if [ -d "$ROOT/$NV" ]; then
+  lipo -archs "$ROOT/$NV/libdrm.2.dylib" 2>/dev/null | grep -qx x86_64 || { echo "STOP: $NV/libdrm.2.dylib is missing or not x86_64"; fail=1; }
+  [ -s "$ROOT/licenses/libdrm-MIT-LICENSE.txt" ] || { echo "STOP: licenses/libdrm-MIT-LICENSE.txt is missing (the MIT licence travels with libdrm)"; fail=1; }
+  dw=$(shasum -a 256 "$ROOT/$NV/libdrm.2.dylib" 2>/dev/null | cut -d' ' -f1)
+  grep -qE "^$dw  (\./)?$NV/libdrm.2.dylib\$" "$ROOT/SHA256SUMS" 2>/dev/null || { echo "STOP: SHA256SUMS has no matching line for libdrm.2.dylib"; fail=1; }
+fi
 # The Ryzen power parts (package/stage_nmsmn.sh): required, so a release cannot go out without them. The kext is carried only
 # (install.sh never loads it; the Mac app installs it on request), the RyzenAdj build must be the one the app pins.
 N="Library/NullMoth/kexts/NMSMN.kext"; R="Library/NullMoth/ryzenadj/ryzenadj"

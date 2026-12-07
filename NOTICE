@@ -15,6 +15,13 @@ kexts/       Builds against NVIDIA's open GPU kernel modules 620.70.06, MIT (wit
 NVK          Vulkan driver from Mesa, MIT (licenses/Mesa-license.rst). NullMoth's changes ship as patches.
              NAK's Rust crates (paste, proc-macro2, quote, rustc-hash, syn, unicode-ident; MIT and/or Apache-2.0): licenses/nvk-rust-crates.txt.
 
+Local AI     Hackintosh-cuda by GeekAudio (https://github.com/GeekAudio), https://github.com/GeekAudio/Hackintosh-cuda,
+             with contributions from manmuouo: the CUDA Driver, Runtime and
+             cuBLAS libraries over NVK, the llama.cpp build and the installer in package/ai/Hackintosh-cuda-v3.3.0.zip.
+             PolyForm Noncommercial License 1.0.0; bundled with the author's permission. The package carries its own
+             LICENSE, NOTICE and third-party licences (llama.cpp, MIT). NullMoth Systems contributed the RTX 5060 speed
+             and stability changes in the bundled copy (Hackintosh-cuda v3.3.0, which NullMoth maintains for the driver); they are released under the same licence.
+
 Vulkan loader  The Khronos Vulkan-Loader v1.4.367 (commit aa6dee8385afe4b2cc0152d086af2184743e16fd), built unmodified from source
              for x86_64 by build/build_vulkan_loader.sh and offered to applications by package/vulkan-for-apps.sh,
              Apache-2.0 (licenses/Vulkan-Loader-LICENSE.txt), https://github.com/KhronosGroup/Vulkan-Loader. Built against

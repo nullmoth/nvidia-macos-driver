@@ -22,6 +22,7 @@ with (r/'calls.jsonl').open('a') as f:f.write(json.dumps([name]+a)+'\n')
 if name=='id':print('0')
 elif name=='uname':print('x86_64')
 elif name=='sw_vers':print('25G241' if a==['-buildVersion'] else os.environ.get('FAKE_OS_VERSION','15.8.1'))
+elif name=='csrutil':print(os.environ.get('FAKE_SIP','System Integrity Protection status: unknown (Custom Configuration).\n\nConfiguration:\n\tFilesystem Protections: disabled'))
 elif name=='ioreg':print('+-o GFX0@0  <class IOPCIDevice>\n    {\n      "device-id" = <'+os.environ.get('FAKE_NV_DEVICE','052d0000')+'>\n      "vendor-id" = <de100000>\n    }')
 elif name=='nvram':print('boot-args\tnvfb=1 nvaccel=1')
 elif name=='stat':
@@ -106,7 +107,7 @@ class Install(unittest.TestCase):
             p=self.root/rel;p.parent.mkdir(parents=True,exist_ok=True);p.write_text(value);self.old[p]=p.read_bytes()
         other=self.root/'Library/Extensions/NVMeFix.kext/fixture';other.parent.mkdir();other.write_text('unrelated');other.chmod(0o400);self.other=other
         self.bin=self.root/'bin';self.bin.mkdir()
-        for name in ['id','uname','sw_vers','ioreg','nvram','chown','mktemp','kmutil','stat','sudo','launchctl','shutdown']:
+        for name in ['id','uname','sw_vers','csrutil','ioreg','nvram','chown','mktemp','kmutil','stat','sudo','launchctl','shutdown']:
             p=self.bin/name;p.write_text('#!'+sys.executable+'\n'+MOCK);p.chmod(0o755)
         source=(REPO/'package/install.sh').read_text().replace('PATH=/usr/bin:/bin:/usr/sbin:/sbin; export PATH', 'PATH='+str(self.bin)+':/usr/bin:/bin:/usr/sbin:/sbin; export PATH')
         # Every installed path points into the private fixture. Real kmutil/ioreg/id are shadowed.

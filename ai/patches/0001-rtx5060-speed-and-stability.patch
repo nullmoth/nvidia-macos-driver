@@ -1,0 +1,2436 @@
+diff --git a/cuda/backend.c b/cuda/backend.c
+index 6750bbff..2d98a7ea 100644
+--- a/cuda/backend.c
++++ b/cuda/backend.c
+@@ -81,12 +81,29 @@ struct CudaVkFunctions {
+     PFN_vkCreateCuFunctionNVX CreateCuFunctionNVX;
+     PFN_vkDestroyCuFunctionNVX DestroyCuFunctionNVX;
+     PFN_vkCmdCuLaunchKernelNVX CmdCuLaunchKernelNVX;
++    PFN_vkCmdExecuteCommands CmdExecuteCommands;
+ };
+ 
+ struct CudaVkContext {
+     void *icd_library;
+     PFN_vkGetInstanceProcAddr GetInstanceProcAddr;
+     VkInstance instance;
++    VkDebugUtilsMessengerEXT debug_messenger;
++    struct CudaVkBuffer *download_staging;   /* cached system RAM, see download_through_staging */
++    /* Recorded but not yet submitted work, oldest first (flush_pending_submissions). */
++    VkCommandBuffer pending_command_buffers[66];   /* closed buffers + the host release */
++    uint32_t pending_cb_count;
++    struct CudaVkSubmission *pending_submissions[64];
++    uint32_t pending_count;
++    /* Consecutive kernel launches record into one open command buffer; it is
++     * owned (freed at retire) by the last submission recorded into it. */
++    VkCommandBuffer open_command_buffer;
++    struct CudaVkSubmission *open_command_buffer_last;
++    uint32_t poll_tick;
++    int retire_poll_only;
++    /* Reusable 64 KiB upload staging buffers, see acquire_upload_staging. */
++    struct CudaVkBuffer *upload_pool[32];
++    uint32_t upload_pool_count;   /* prepare_submission_slot: retire finished work, do not flush */
+     VkPhysicalDevice physical_device;
+     VkDevice device;
+     VkQueue queue;
+@@ -95,6 +112,7 @@ struct CudaVkContext {
+     enum nvk_calibrated_clock_extension calibrated_clock_extension;
+     struct nvk_calibrated_clock calibrated_clock;
+     bool kernel_trace_enabled;
++    bool kernel_profile_requested;   /* enable tracing once the device is ready */
+     int sparse_vmm_supported;
+     VkCommandPool command_pool;
+     VkPhysicalDeviceMemoryProperties memory_properties;
+@@ -135,6 +153,7 @@ struct CudaVkBuffer {
+     VkMemoryPropertyFlags memory_flags;
+     size_t size;
+     int host_pinned;
++    int upload_pooled;   /* returns to context->upload_pool instead of being freed */
+     bool borrowed;
+     uint32_t sparse_memory_types;
+ };
+@@ -168,11 +187,19 @@ struct CudaVkTimestamp {
+     unsigned int references;
+ };
+ 
++/* One fence shared by every command buffer of a batched vkQueueSubmit. */
++struct CudaVkFenceRef {
++    VkFence fence;
++    unsigned int references;
++};
++
+ struct CudaVkSubmission {
+     struct CudaVkSubmission *next;
+     CudaVkFunction *function;
+     VkCommandBuffer command_buffer;
+     VkFence fence;
++    struct CudaVkFenceRef *fence_ref;   /* NULL: this submission owns fence */
++    VkCommandBuffer release_command_buffer;   /* batch-end host release, see flush */
+     size_t wait_pins;
+     int retired;
+     uint64_t serial;
+@@ -411,6 +438,7 @@ load_device_dispatch(CudaVkContext *context, char *error, size_t capacity)
+     D(CreateCuFunctionNVX, PFN_vkCreateCuFunctionNVX, "vkCreateCuFunctionNVX");
+     D(DestroyCuFunctionNVX, PFN_vkDestroyCuFunctionNVX, "vkDestroyCuFunctionNVX");
+     D(CmdCuLaunchKernelNVX, PFN_vkCmdCuLaunchKernelNVX, "vkCmdCuLaunchKernelNVX");
++    D(CmdExecuteCommands, PFN_vkCmdExecuteCommands, "vkCmdExecuteCommands");
+ #undef D
+     return 0;
+ }
+@@ -600,11 +628,30 @@ select_physical_device(CudaVkContext *context, char *error, size_t capacity)
+     return 0;
+ }
+ 
++static int
++choose_memory_type_placed(CudaVkContext *context, uint32_t type_bits,
++                          VkMemoryPropertyFlags required, int prefer_host_cached,
++                          uint32_t *index, VkMemoryPropertyFlags *flags);
++
+ static int
+ choose_memory_type_with_flags(CudaVkContext *context, uint32_t type_bits,
+                               VkMemoryPropertyFlags required,
+                               uint32_t *index,
+                               VkMemoryPropertyFlags *flags)
++{
++    return choose_memory_type_placed(context, type_bits, required, 0, index, flags);
++}
++
++/* Pinned host memory and download staging belong in cached system RAM, as
++ * CUDA places them. NVK on an RTX 5060 offers DEVICE_LOCAL (VRAM),
++ * DEVICE_LOCAL|HOST_VISIBLE|COHERENT (VRAM through BAR1, write-combined) and
++ * HOST_VISIBLE|COHERENT|CACHED (system RAM). The device-side score picks the
++ * BAR1 type, where CPU reads run at 50-80 MB/s: a 600 KB logits copy took
++ * 7-13 ms per token. prefer_host_cached ranks CACHED, then not DEVICE_LOCAL. */
++static int
++choose_memory_type_placed(CudaVkContext *context, uint32_t type_bits,
++                          VkMemoryPropertyFlags required, int prefer_host_cached,
++                          uint32_t *index, VkMemoryPropertyFlags *flags)
+ {
+     uint32_t chosen = UINT32_MAX;
+     int best_score = -1;
+@@ -618,10 +665,19 @@ choose_memory_type_with_flags(CudaVkContext *context, uint32_t type_bits,
+             continue;
+ 
+         int score = 1;
+-        if ((properties & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) != 0)
+-            score += 4;
+-        if ((properties & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) != 0)
+-            score += 2;
++        if (prefer_host_cached) {
++            if ((properties & VK_MEMORY_PROPERTY_HOST_CACHED_BIT) != 0)
++                score += 8;
++            if ((properties & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) == 0)
++                score += 4;
++            if ((properties & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) != 0)
++                score += 2;
++        } else {
++            if ((properties & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) != 0)
++                score += 4;
++            if ((properties & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) != 0)
++                score += 2;
++        }
+         if (score > best_score) {
+             chosen = i;
+             chosen_flags = properties;
+@@ -637,6 +693,154 @@ choose_memory_type_with_flags(CudaVkContext *context, uint32_t type_bits,
+ }
+ 
+ static void context_finalize(CudaVkContext *context);
++
++static void
++release_submission_fence(CudaVkContext *context, struct CudaVkSubmission *submission)
++{
++    struct CudaVkFenceRef *shared = submission->fence_ref;
++    submission->fence_ref = NULL;
++    if (!shared) {
++        if (submission->fence)
++            context->vk.DestroyFence(context->device, submission->fence, NULL);
++        return;
++    }
++    if (--shared->references == 0) {
++        context->vk.DestroyFence(context->device, shared->fence, NULL);
++        free(shared);
++    }
++}
++
++/* A kernel launch used to be one vkQueueSubmit with its own new fence:
++ * Qwen3-8B decode made ~750 submits per token on an RTX 5060 and the GPU
++ * idled between tiny kernels (28 ms/token). Launches and copies now queue
++ * here in serial order and go out together under one shared fence. Anything
++ * that waits on, pins or orders after GPU work flushes first, so the GPU sees
++ * exactly the old sequence; only the submit boundaries move.
++ * NVK_CUDA_SUBMIT_BATCH=1 restores one submit per command. */
++/* Kernels order against each other and against copies on the GPU; the CPU
++ * sees results only after a batch's fence, so the host half of the barrier is
++ * recorded once per batch (flush_pending_submissions) rather than around every
++ * kernel, where each one cost a cache flush and a wait for idle.
++ * NVK_CUDA_KERNEL_HOST_BARRIERS=1 restores the per-kernel host barriers. */
++static int
++kernel_host_barriers(void)
++{
++    static int value = -1;
++    if (value < 0) {
++        const char *text = getenv("NVK_CUDA_KERNEL_HOST_BARRIERS");
++        value = text && text[0] && strcmp(text, "0") != 0;
++    }
++    return value;
++}
++
++static int begin_command_buffer(CudaVkContext *context, VkCommandBuffer *out,
++                                char *error, size_t error_capacity);
++
++static uint32_t
++submit_batch_limit(void)
++{
++    static uint32_t limit;
++    if (!limit) {
++        const char *text = getenv("NVK_CUDA_SUBMIT_BATCH");
++        long value = text ? strtol(text, NULL, 10) : 64;
++        limit = value < 1 ? 1 : value > 64 ? 64 : (uint32_t)value;
++    }
++    return limit;
++}
++
++static int
++close_open_command_buffer(CudaVkContext *context, char *error, size_t error_capacity)
++{
++    VkCommandBuffer command_buffer = context->open_command_buffer;
++    struct CudaVkSubmission *owner = context->open_command_buffer_last;
++    if (command_buffer == VK_NULL_HANDLE)
++        return 0;
++    context->open_command_buffer = VK_NULL_HANDLE;
++    context->open_command_buffer_last = NULL;
++    VkResult result = context->vk.EndCommandBuffer(command_buffer);
++    if (result != VK_SUCCESS || !owner) {
++        context->vk.FreeCommandBuffers(context->device, context->command_pool, 1, &command_buffer);
++        if (result == VK_SUCCESS)
++            return 0;   /* nothing was recorded into it */
++        context->poisoned = 1;
++        return vk_error(error, error_capacity, "vkEndCommandBuffer (batched launches)", result);
++    }
++    owner->command_buffer = command_buffer;
++    context->pending_command_buffers[context->pending_cb_count++] = command_buffer;
++    return 0;
++}
++
++static int
++flush_pending_submissions(CudaVkContext *context, char *error, size_t error_capacity)
++{
++    if (close_open_command_buffer(context, error, error_capacity) != 0)
++        return -1;
++    const uint32_t count = context->pending_count;
++    if (count == 0)
++        return 0;
++    context->pending_count = 0;
++    uint32_t buffer_count = context->pending_cb_count;
++    context->pending_cb_count = 0;
++    VkCommandBuffer release = VK_NULL_HANDLE;
++    if (begin_command_buffer(context, &release, NULL, 0) == 0) {
++        VkMemoryBarrier to_host = {
++            .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
++            .srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
++            .dstAccessMask = VK_ACCESS_HOST_READ_BIT | VK_ACCESS_HOST_WRITE_BIT,
++        };
++        context->vk.CmdPipelineBarrier(release, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
++                                       VK_PIPELINE_STAGE_HOST_BIT,
++                                       0, 1, &to_host, 0, NULL, 0, NULL);
++        if (context->vk.EndCommandBuffer(release) == VK_SUCCESS) {
++            context->pending_command_buffers[buffer_count++] = release;
++            context->pending_submissions[count - 1]->release_command_buffer = release;
++        } else {
++            context->vk.FreeCommandBuffers(context->device, context->command_pool, 1, &release);
++            release = VK_NULL_HANDLE;
++        }
++    }
++    if (release == VK_NULL_HANDLE && !kernel_host_barriers()) {
++        context->poisoned = 1;
++        return set_error(error, error_capacity,
++                         "could not record the batch host-release barrier");
++    }
++    struct CudaVkFenceRef *shared = calloc(1, sizeof(*shared));
++    VkResult result = VK_ERROR_OUT_OF_HOST_MEMORY;
++    if (shared) {
++        VkFenceCreateInfo fence_info = {.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
++        result = context->vk.CreateFence(context->device, &fence_info, NULL, &shared->fence);
++    }
++    if (result == VK_SUCCESS) {
++        VkSubmitInfo submit = {
++            .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
++            .commandBufferCount = buffer_count,
++            .pCommandBuffers = context->pending_command_buffers,
++        };
++        result = context->vk.QueueSubmit(context->queue, 1, &submit, shared->fence);
++        if (result != VK_SUCCESS && result != VK_ERROR_DEVICE_LOST)
++            context->vk.DestroyFence(context->device, shared->fence, NULL);
++    }
++    if (result != VK_SUCCESS && result != VK_ERROR_DEVICE_LOST) {
++        /* Nothing reached the GPU: the queued submissions can never complete. */
++        free(shared);
++        context->poisoned = 1;
++        return vk_error(error, error_capacity, "vkQueueSubmit (batched)", result);
++    }
++    shared->references = count;
++    for (uint32_t index = 0; index < count; ++index) {
++        context->pending_submissions[index]->fence = shared->fence;
++        context->pending_submissions[index]->fence_ref = shared;
++    }
++    if (result == VK_ERROR_DEVICE_LOST) {
++        context->poisoned = 1;
++        return vk_error(error, error_capacity, "vkQueueSubmit (batched)", result);
++    }
++    return 0;
++}
++
++/* Set only while download staging is created (under download_staging_lock). */
++static int buffer_create_host_staging;
++static pthread_mutex_t download_staging_lock = PTHREAD_MUTEX_INITIALIZER;
+ static int wait_for_serial(CudaVkContext *context,
+                            uint64_t serial,
+                            int wait,
+@@ -653,6 +857,12 @@ buffer_finalize(CudaVkBuffer *buffer)
+     if (!buffer)
+         return;
+     CudaVkContext *context = buffer->context;
++    if (buffer->upload_pooled && !context->poisoned && !context->finalizing &&
++        !context->destroy_requested &&
++        context->upload_pool_count < sizeof(context->upload_pool) / sizeof(context->upload_pool[0])) {
++        context->upload_pool[context->upload_pool_count++] = buffer;
++        return;
++    }
+     if (!context->poisoned && !buffer->borrowed) {
+         if (buffer->mapped)
+             context->vk.UnmapMemory(context->device, buffer->memory);
+@@ -726,9 +936,17 @@ prepare_submission_slot(CudaVkContext *context,
+                          "CUDA submission serial space is exhausted");
+     /* Poll completed work without stalling normal submissions, while keeping
+      * command buffers, fences, and staging allocations bounded. */
+-    if (wait_for_serial(context, context->submitted_serial, 0,
+-                        error, error_capacity) != 0)
+-        return -1;
++    /* Retiring finished work costs a fence query per submission; once every
++     * 16 submits keeps the bounded lists bounded without paying it each launch. */
++    if ((++context->poll_tick & 15u) == 0 ||
++        context->pending_submission_count >= CUDA_VK_MAX_PENDING_SUBMISSIONS / 2) {
++        context->retire_poll_only = 1;
++        int polled = wait_for_serial(context, context->submitted_serial, 0,
++                                     error, error_capacity);
++        context->retire_poll_only = 0;
++        if (polled != 0)
++            return -1;
++    }
+     if (context->pending_submission_count >= CUDA_VK_MAX_PENDING_SUBMISSIONS) {
+         uint64_t oldest_serial = context->submission_head->serial;
+         if (wait_for_serial(context, oldest_serial, 1,
+@@ -961,6 +1179,10 @@ cuda_vk_launch_host(CudaVkContext *context, void (*function)(void *), void *data
+             .pWaitDstStageMask = &all_commands,
+         },
+     };
++    if (flush_pending_submissions(context, NULL, 0) != 0) {
++        result = VK_ERROR_DEVICE_LOST;
++        goto cleanup;
++    }
+     result = context->vk.QueueSubmit(context->queue, 2, submits, submission->fence);
+     if (result != VK_SUCCESS && result != VK_ERROR_DEVICE_LOST)
+         goto cleanup;
+@@ -1074,10 +1296,85 @@ kernel_trace_create(CudaVkContext *context, CudaVkFunction *function,
+     return 0;
+ }
+ 
++/* NVK_CUDA_KERNEL_PROFILE=1: GPU time per kernel name, printed at exit. It
++ * reuses the CUPTI timestamp pair around each launch, so it costs a little
++ * speed while on; nothing is collected when it is unset. */
++struct kernel_profile_entry { char name[128]; double ns; unsigned long long count; };
++static struct kernel_profile_entry kernel_profile[1024];
++static unsigned kernel_profile_used;
++static double kernel_profile_total_ns;
++
++static int
++kernel_profile_on(void)
++{
++    static int value = -1;
++    if (value < 0) {
++        const char *text = getenv("NVK_CUDA_KERNEL_PROFILE");
++        value = text && text[0] && strcmp(text, "0") != 0;
++    }
++    return value;
++}
++
++static int
++kernel_profile_compare(const void *left, const void *right)
++{
++    const double a = ((const struct kernel_profile_entry *)left)->ns;
++    const double b = ((const struct kernel_profile_entry *)right)->ns;
++    return a < b ? 1 : a > b ? -1 : 0;
++}
++
++static void
++kernel_profile_print(void)
++{
++    qsort(kernel_profile, kernel_profile_used, sizeof(kernel_profile[0]), kernel_profile_compare);
++    fprintf(stderr, "nvk-cuda profile: %.1f ms GPU kernel time, %u kernel names\n",
++            kernel_profile_total_ns / 1e6, kernel_profile_used);
++    for (unsigned index = 0; index < kernel_profile_used && index < 20; ++index)
++        fprintf(stderr, "nvk-cuda profile: %9.2f ms %8llu x %8.2f us  %.100s\n",
++                kernel_profile[index].ns / 1e6, kernel_profile[index].count,
++                kernel_profile[index].ns / 1e3 / (double)kernel_profile[index].count,
++                kernel_profile[index].name);
++}
++
++static void
++kernel_profile_add(const char *name, double ns)
++{
++    static int registered;
++    if (!registered) {
++        registered = 1;
++        atexit(kernel_profile_print);
++    }
++    kernel_profile_total_ns += ns;
++    if (!name)
++        name = "(unnamed)";
++    unsigned index = 0;
++    while (index < kernel_profile_used && strncmp(kernel_profile[index].name, name, 127) != 0)
++        ++index;
++    if (index == kernel_profile_used) {
++        if (kernel_profile_used == sizeof(kernel_profile) / sizeof(kernel_profile[0]))
++            return;
++        snprintf(kernel_profile[index].name, sizeof(kernel_profile[index].name), "%s", name);
++        ++kernel_profile_used;
++    }
++    kernel_profile[index].ns += ns;
++    kernel_profile[index].count++;
++}
++
+ static int
+ kernel_trace_complete(CudaVkContext *context,
+                       struct CudaVkKernelTrace *trace)
+ {
++    if (kernel_profile_on()) {
++        uint64_t ticks[2] = {0, 0};
++        if (context->vk.GetQueryPoolResults(context->device, trace->pool, 0, 2, sizeof(ticks),
++                                            ticks, sizeof(uint64_t), VK_QUERY_RESULT_64_BIT) ==
++                VK_SUCCESS && ticks[1] > ticks[0])
++            kernel_profile_add(trace->name,
++                               (double)(ticks[1] - ticks[0]) *
++                                   context->properties.limits.timestampPeriod);
++        (void)kernel_trace_discard(context, trace);
++        return 0;
++    }
+     struct nvk_calibrated_clock_sample after = {0};
+     uint64_t raw[2] = {0, 0};
+     struct nvk_calibrated_clock_map map = {0};
+@@ -1160,50 +1457,42 @@ submit_recorded_command(CudaVkContext *context,
+                          "out of memory tracking GPU submission");
+     }
+ 
+-    VkFence fence = VK_NULL_HANDLE;
+-    VkFenceCreateInfo fence_info = {
+-        .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO,
+-    };
+-    VkResult result = context->vk.CreateFence(context->device, &fence_info,
+-                                               NULL, &fence);
+-    if (result != VK_SUCCESS) {
++    if (context->pending_count == submit_batch_limit() &&
++        flush_pending_submissions(context, error, error_capacity) != 0) {
+         context->vk.FreeCommandBuffers(context->device, context->command_pool,
+                                        1, &command_buffer);
+         free(submission);
+         buffer_finalize(retained_buffer);
+         cuda_vk_timestamp_release(retained_timestamp);
+         kernel_trace_discard(context, kernel_trace);
+-        return vk_error(error, error_capacity, "vkCreateFence", result);
++        return -1;
+     }
+-
+-    VkSubmitInfo submit = {
+-        .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+-        .commandBufferCount = 1,
+-        .pCommandBuffers = &command_buffer,
+-    };
+-    result = context->vk.QueueSubmit(context->queue, 1, &submit, fence);
+-    if (result != VK_SUCCESS && result != VK_ERROR_DEVICE_LOST) {
+-        context->vk.DestroyFence(context->device, fence, NULL);
++    if (command_buffer != VK_NULL_HANDLE &&
++        close_open_command_buffer(context, error, error_capacity) != 0) {
+         context->vk.FreeCommandBuffers(context->device, context->command_pool,
+                                        1, &command_buffer);
+         free(submission);
+         buffer_finalize(retained_buffer);
+         cuda_vk_timestamp_release(retained_timestamp);
+         kernel_trace_discard(context, kernel_trace);
+-        return vk_error(error, error_capacity, "vkQueueSubmit", result);
++        return -1;
+     }
+-
+     submission->function = function;
+-    submission->command_buffer = command_buffer;
+-    submission->fence = fence;
++    submission->command_buffer = command_buffer;   /* NULL: recorded into the open buffer */
++    submission->fence = VK_NULL_HANDLE;   /* set by flush_pending_submissions */
+     submission->retained_buffer = retained_buffer;
+     submission->retained_timestamp = retained_timestamp;
+     submission->kernel_trace = kernel_trace;
+     append_submission(context, submission, function);
+-    if (result == VK_ERROR_DEVICE_LOST) {
+-        context->poisoned = 1;
+-        return vk_error(error, error_capacity, "vkQueueSubmit", result);
+-    }
++    if (command_buffer != VK_NULL_HANDLE)
++        context->pending_command_buffers[context->pending_cb_count++] = command_buffer;
++    else
++        context->open_command_buffer_last = submission;
++    context->pending_submissions[context->pending_count] = submission;
++    context->pending_count++;
++    if (context->pending_count == submit_batch_limit() &&
++        flush_pending_submissions(context, error, error_capacity) != 0)
++        return -1;
+     if (submission_serial)
+         *submission_serial = submission->serial;
+     return 0;
+@@ -1423,6 +1712,12 @@ context_finalize(CudaVkContext *context)
+                             NULL, 0) != 0)
+             context->poisoned = 1;
+     }
++    if (context->download_staging) {
++        buffer_finalize(context->download_staging);
++        context->download_staging = NULL;
++    }
++    while (context->upload_pool_count)
++        buffer_finalize(context->upload_pool[--context->upload_pool_count]);
+     close_host_queue(context);
+     while (context->submission_head) {
+         struct CudaVkSubmission *submission = context->submission_head;
+@@ -1438,6 +1733,13 @@ context_finalize(CudaVkContext *context)
+             context->vk.DestroyCommandPool(context->device, context->command_pool, NULL);
+         if (context->device != VK_NULL_HANDLE && context->vk.DestroyDevice)
+             context->vk.DestroyDevice(context->device, NULL);
++        if (context->instance != VK_NULL_HANDLE && context->debug_messenger != VK_NULL_HANDLE) {
++            PFN_vkDestroyDebugUtilsMessengerEXT destroy_messenger =
++                (PFN_vkDestroyDebugUtilsMessengerEXT)context->GetInstanceProcAddr(
++                    context->instance, "vkDestroyDebugUtilsMessengerEXT");
++            if (destroy_messenger)
++                destroy_messenger(context->instance, context->debug_messenger, NULL);
++        }
+         if (context->instance != VK_NULL_HANDLE && context->vk.DestroyInstance)
+             context->vk.DestroyInstance(context->instance, NULL);
+         if (context->icd_library)
+@@ -1497,10 +1799,14 @@ retire_submission(CudaVkContext *context)
+         (void)kernel_trace_complete(context, trace);
+     }
+     if (submission->wait_pins == 0)
+-        context->vk.DestroyFence(context->device, submission->fence, NULL);
++        release_submission_fence(context, submission);
+     if (submission->command_buffer)
+         context->vk.FreeCommandBuffers(context->device, context->command_pool, 1,
+                                        &submission->command_buffer);
++    if (submission->release_command_buffer)
++        context->vk.FreeCommandBuffers(context->device, context->command_pool, 1,
++                                       &submission->release_command_buffer);
++    submission->release_command_buffer = VK_NULL_HANDLE;
+     if (submission->host_task) {
+         pthread_mutex_lock(&context->host_queue->lock);
+         context->vk.DestroySemaphore(context->device, submission->host_task->timeline, NULL);
+@@ -1575,6 +1881,11 @@ wait_for_serial(CudaVkContext *context,
+                 char *error,
+                 size_t error_capacity)
+ {
++    /* The per-submit housekeeping poll must not flush, or every launch would
++     * become its own vkQueueSubmit again; every other wait or query does. */
++    if (serial > context->completed_serial && !context->retire_poll_only &&
++        flush_pending_submissions(context, error, error_capacity) != 0)
++        return -1;
+     if (serial > context->submitted_serial)
+         return set_error(error, error_capacity,
+                          "submission serial %llu has not been submitted",
+@@ -1587,6 +1898,8 @@ wait_for_serial(CudaVkContext *context,
+            context->submission_head->serial <= serial) {
+         struct CudaVkSubmission *submission = context->submission_head;
+         VkResult result;
++        if (submission->fence == VK_NULL_HANDLE)
++            break;   /* still queued in pending_submissions: not complete */
+         if (wait) {
+             result = wait_for_fence(context, submission->fence,
+                                     context->wait_mode);
+@@ -1646,6 +1959,25 @@ default_icd_library(char path[PATH_MAX])
+     return path;
+ }
+ 
++/* NVK_CUDA_VK_DEBUG=1 prints the renderer's own validation and error text.
++ * vkCreateCuModuleNVX, for one, returns only VK_ERROR_INITIALIZATION_FAILED;
++ * the reason (an unsupported relocation, a section the cubin linker cannot
++ * place) reaches the application only through VK_EXT_debug_utils. */
++static VKAPI_ATTR VkBool32 VKAPI_CALL
++renderer_debug_message(VkDebugUtilsMessageSeverityFlagBitsEXT severity,
++                       VkDebugUtilsMessageTypeFlagsEXT types,
++                       const VkDebugUtilsMessengerCallbackDataEXT *data,
++                       void *user_data)
++{
++    (void)types;
++    (void)user_data;
++    fprintf(stderr, "nvk-cuda renderer %s: %s\n",
++            severity >= VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT ? "error" :
++            severity >= VK_DEBUG_UTILS_MESSAGE_SEVERITY_WARNING_BIT_EXT ? "warning" : "info",
++            data && data->pMessage ? data->pMessage : "(no message)");
++    return VK_FALSE;
++}
++
+ int
+ cuda_vk_context_create(CudaVkContext **out,
+                        const char *icd_library_path,
+@@ -1657,6 +1989,12 @@ cuda_vk_context_create(CudaVkContext **out,
+     if (!out)
+         return set_error(error, error_capacity, "context output pointer is null");
+ 
++    /* The NullMoth NVK keeps DEVICE_LOCAL|HOST_VISIBLE memory in system RAM
++     * unless told otherwise, a default chosen for WindowServer. Every CUDA
++     * allocation here uses that type, so model weights were partly read over
++     * PCIe: Qwen3-8B decode 34.5 -> 42.5 tokens/s on an RTX 5060 with VRAM
++     * placement. Set for this process only, and never over a user's choice. */
++    setenv("NVK_LOCAL_MAP_SYSMEM", "0", 0);
+     const char *override_path = getenv("CUDA_VK_ICD_LIBRARY");
+     char packaged_path[PATH_MAX];
+     const char *library_path = icd_library_path;
+@@ -1726,6 +2064,25 @@ cuda_vk_context_create(CudaVkContext **out,
+         .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
+         .pApplicationInfo = &application,
+     };
++    const char *debug_env = getenv("NVK_CUDA_VK_DEBUG");
++    static const char *const debug_extensions[] = {VK_EXT_DEBUG_UTILS_EXTENSION_NAME};
++    VkDebugUtilsMessengerCreateInfoEXT debug_messenger = {
++        .sType = VK_STRUCTURE_TYPE_DEBUG_UTILS_MESSENGER_CREATE_INFO_EXT,
++        .messageSeverity = VK_DEBUG_UTILS_MESSAGE_SEVERITY_WARNING_BIT_EXT |
++                           VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT,
++        .messageType = VK_DEBUG_UTILS_MESSAGE_TYPE_GENERAL_BIT_EXT |
++                       VK_DEBUG_UTILS_MESSAGE_TYPE_VALIDATION_BIT_EXT |
++                       VK_DEBUG_UTILS_MESSAGE_TYPE_PERFORMANCE_BIT_EXT,
++        .pfnUserCallback = renderer_debug_message,
++    };
++    if (debug_env && debug_env[0] && strcmp(debug_env, "0") != 0) {
++        if (debug_env[0] == '2')
++            debug_messenger.messageSeverity |= VK_DEBUG_UTILS_MESSAGE_SEVERITY_INFO_BIT_EXT |
++                                               VK_DEBUG_UTILS_MESSAGE_SEVERITY_VERBOSE_BIT_EXT;
++        instance_info.pNext = &debug_messenger;
++        instance_info.enabledExtensionCount = 1;
++        instance_info.ppEnabledExtensionNames = debug_extensions;
++    }
+     VkResult result = create_instance(&instance_info, NULL, &context->instance);
+     if (result != VK_SUCCESS) {
+         vk_error(error, error_capacity, "vkCreateInstance", result);
+@@ -1733,10 +2090,20 @@ cuda_vk_context_create(CudaVkContext **out,
+         return -1;
+     }
+ 
++    if (instance_info.pNext) {
++        PFN_vkCreateDebugUtilsMessengerEXT create_messenger =
++            (PFN_vkCreateDebugUtilsMessengerEXT)context->GetInstanceProcAddr(
++                context->instance, "vkCreateDebugUtilsMessengerEXT");
++        if (!create_messenger ||
++            create_messenger(context->instance, &debug_messenger, NULL,
++                             &context->debug_messenger) != VK_SUCCESS)
++            fprintf(stderr, "nvk-cuda: renderer debug messenger unavailable\n");
++    }
+     if (load_instance_dispatch(context, error, error_capacity) != 0)
+         goto fail;
+     if (select_physical_device(context, error, error_capacity) != 0)
+         goto fail;
++    context->kernel_profile_requested = kernel_profile_on();
+ 
+     float priority = 1.0f;
+     VkDeviceQueueCreateInfo queue_info = {
+@@ -1827,6 +2194,11 @@ cuda_vk_context_create(CudaVkContext **out,
+         goto fail;
+     }
+ 
++    if (context->kernel_profile_requested) {
++        char trace_error[256] = {0};
++        if (cuda_vk_kernel_trace_enable(context, 1, trace_error, sizeof(trace_error)) != 0)
++            fprintf(stderr, "nvk-cuda profile: unavailable: %s\n", trace_error);
++    }
+     *out = context;
+     return 0;
+ 
+@@ -2030,7 +2402,22 @@ cuda_vk_context_destroy(CudaVkContext *context)
+     if (!context)
+         return;
+     context->destroy_requested = 1;
+-    if (context->child_count == 0)
++    /* The persistent staging buffers are context children too; without this
++     * a destroy request would wait on them forever. In-flight users return a
++     * pooled buffer through buffer_finalize, which frees it now. */
++    const int was_retiring = context->retiring_submissions;
++    context->retiring_submissions = 1;   /* context_release_child must not finalize mid-drain */
++    pthread_mutex_lock(&download_staging_lock);
++    if (context->download_staging) {
++        CudaVkBuffer *staging = context->download_staging;
++        context->download_staging = NULL;
++        buffer_finalize(staging);
++    }
++    pthread_mutex_unlock(&download_staging_lock);
++    while (context->upload_pool_count)
++        buffer_finalize(context->upload_pool[--context->upload_pool_count]);
++    context->retiring_submissions = was_retiring;
++    if (context->child_count == 0 && !context->retiring_submissions && !context->finalizing)
+         context_finalize(context);
+ }
+ 
+@@ -2133,6 +2520,8 @@ cuda_vk_wait_ticket_prepare(CudaVkContext *context,
+     *ticket = NULL;
+     if (!context)
+         return set_error(error, error_capacity, "Vulkan context is null");
++    if (flush_pending_submissions(context, error, error_capacity) != 0)
++        return -1;
+     if (context->poisoned || context->destroy_requested)
+         return context_unavailable_error(context, error, error_capacity);
+     if (submission_serial > context->submitted_serial)
+@@ -2239,8 +2628,7 @@ cuda_vk_wait_ticket_finish(CudaVkWaitTicket **ticket,
+         submission->wait_pins--;
+         if (submission->retired && submission->wait_pins == 0) {
+             if (!context->poisoned)
+-                context->vk.DestroyFence(context->device,
+-                                         submission->fence, NULL);
++                release_submission_fence(context, submission);
+             free(submission);
+         }
+     }
+@@ -2451,9 +2839,10 @@ buffer_create_internal(CudaVkContext *context,
+     VkMemoryPropertyFlags required_memory = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT;
+     if (require_coherent)
+         required_memory |= VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+-    if (choose_memory_type_with_flags(context, requirements.memoryTypeBits,
+-                                      required_memory,
+-                                      &memory_type_index, &memory_flags) != 0) {
++    if (choose_memory_type_placed(context, requirements.memoryTypeBits,
++                                  required_memory,
++                                  host_pinned || buffer_create_host_staging,
++                                  &memory_type_index, &memory_flags) != 0) {
+         context->vk.DestroyBuffer(context->device, buffer->buffer, NULL);
+         free(buffer);
+         return set_error(error, error_capacity,
+@@ -2782,6 +3171,45 @@ async_copy_buffers(CudaVkBuffer *destination,
+                                submission_serial, error, error_capacity);
+ }
+ 
++/* llama.cpp uploads token ids, positions and masks with cuMemcpyHtoDAsync
++ * every decode step. Each upload allocated and freed its own staging memory:
++ * 446 uploads cost 1546 ms in a 100-token Qwen3-8B run, half of every token.
++ * Small uploads now reuse 64 KiB buffers from cached system RAM; a buffer
++ * returns to the pool when the copy that reads it retires. */
++#define UPLOAD_POOL_BUFFER_SIZE ((size_t)64 * 1024)
++
++static int
++acquire_upload_staging(CudaVkContext *context, size_t size, CudaVkBuffer **out,
++                       char *error, size_t error_capacity)
++{
++    if (size > UPLOAD_POOL_BUFFER_SIZE)
++        return buffer_create_internal(context, size, 0, 0, out, error, error_capacity);
++    if (context->upload_pool_count) {
++        *out = context->upload_pool[--context->upload_pool_count];
++        return 0;
++    }
++    pthread_mutex_lock(&download_staging_lock);
++    buffer_create_host_staging = 1;
++    int result = buffer_create_internal(context, UPLOAD_POOL_BUFFER_SIZE, 0, 0, out,
++                                        error, error_capacity);
++    buffer_create_host_staging = 0;
++    pthread_mutex_unlock(&download_staging_lock);
++    if (result == 0)
++        (*out)->upload_pooled = 1;
++    return result;
++}
++
++/* Copy-path switches are read once; getenv walks the whole environment and
++ * these checks run on every upload and download. */
++static int staged_small_uploads_flag = -1;
++static int direct_download_flag = -1;
++static int env_flag_cached(const char *name, int *flag)
++{
++    if (*flag < 0)
++        *flag = getenv(name) != NULL;
++    return *flag;
++}
++
+ int
+ cuda_vk_buffer_upload_async(CudaVkBuffer *destination,
+                             size_t destination_offset,
+@@ -2804,9 +3232,33 @@ cuda_vk_buffer_upload_async(CudaVkBuffer *destination,
+     if (context->poisoned || context->destroy_requested)
+         return context_unavailable_error(context, error, error_capacity);
+ 
++    /* llama.cpp sets each decode input (token ids, positions, mask) with
++     * cudaMemcpyAsync + cudaStreamSynchronize while the GPU is idle between
++     * tokens. A staged copy made each of those a submit-and-fence round trip:
++     * ~4 per token of pure GPU idle on an RTX 5060. When nothing is queued or
++     * in flight, nothing can read or write the destination out of order, so a
++     * small upload is written straight into the mapping and is complete at
++     * once (serial 0, as for an empty copy). */
++    if (size <= UPLOAD_POOL_BUFFER_SIZE && destination->mapped &&
++        !destination->sparse_memory_types && !destination->borrowed &&
++        context->pending_count == 0 && !env_flag_cached("NVK_CUDA_STAGED_SMALL_UPLOADS", &staged_small_uploads_flag)) {
++        context->retire_poll_only = 1;
++        int polled = wait_for_serial(context, context->submitted_serial, 0,
++                                     error, error_capacity);
++        context->retire_poll_only = 0;
++        if (polled != 0)
++            return -1;
++        if (context->pending_submission_count == 0) {
++            memcpy((uint8_t *)destination->mapped + destination_offset, source, size);
++            if (buffer_cache_operation(destination, 1, destination_offset, size,
++                                       error, error_capacity) != 0)
++                return -1;
++            *submission_serial = 0;
++            return 0;
++        }
++    }
+     CudaVkBuffer *staging = NULL;
+-    if (buffer_create_internal(context, size, 0, 0, &staging,
+-                               error, error_capacity) != 0)
++    if (acquire_upload_staging(context, size, &staging, error, error_capacity) != 0)
+         return -1;
+     memcpy(staging->mapped, source, size);
+     if (buffer_cache_operation(staging, 1, 0, size,
+@@ -3094,7 +3546,7 @@ validate_launch_limits(const CudaVkContext *context,
+                          (unsigned long long)block_threads,
+                          limits->maxComputeWorkGroupInvocations);
+ 
+-    if (shared_memory_bytes > limits->maxComputeSharedMemorySize)
++    if (shared_memory_bytes > nvk_cuda_shared_launch_limit(limits->maxComputeSharedMemorySize))
+         return set_error(error, error_capacity,
+                          "dynamic shared memory request %u exceeds NVK limit %u bytes",
+                          shared_memory_bytes, limits->maxComputeSharedMemorySize);
+@@ -3144,6 +3596,58 @@ cuda_vk_buffer_upload(CudaVkBuffer *buffer,
+     return 0;
+ }
+ 
++/* A CPU read of BAR1-mapped VRAM is write-combined and uncached: 50-80 MB/s
++ * on the RTX 5060, so every llama.cpp token spent 7-13 ms copying 600 KB of
++ * logits. Above this size the GPU copies into cached system RAM first and the
++ * CPU reads that at memory speed; below it the submit and fence cost more
++ * than the slow read they replace. */
++#define DOWNLOAD_STAGING_MIN ((size_t)16 * 1024)
++#define DOWNLOAD_STAGING_CHUNK ((size_t)8 * 1024 * 1024)
++
++static int
++download_through_staging(CudaVkBuffer *buffer, size_t offset, void *destination,
++                         size_t size, char *error, size_t error_capacity)
++{
++    CudaVkContext *context = buffer->context;
++    const size_t want = size < DOWNLOAD_STAGING_CHUNK ? size : DOWNLOAD_STAGING_CHUNK;
++    int result = 0;
++    pthread_mutex_lock(&download_staging_lock);
++    if (!context->download_staging || context->download_staging->size < want) {
++        if (context->download_staging)
++            buffer_finalize(context->download_staging);
++        context->download_staging = NULL;
++        size_t allocation = (size_t)1024 * 1024;
++        while (allocation < want)
++            allocation *= 2;
++        buffer_create_host_staging = 1;
++        result = buffer_create_internal(context, allocation, 0, 0,
++                                        &context->download_staging,
++                                        error, error_capacity);
++        buffer_create_host_staging = 0;
++    }
++    CudaVkBuffer *staging = context->download_staging;
++    for (size_t done = 0; result == 0 && done < size;) {
++        const size_t count = size - done < staging->size ? size - done : staging->size;
++        uint64_t serial = 0;
++        result = async_copy_buffers(staging, 0, buffer, offset + done, count, NULL,
++                                    &serial, error, error_capacity);
++        if (result == 0)
++            result = wait_for_serial(context, serial, 1, error, error_capacity);
++        if (result == 0)
++            result = buffer_cache_operation(staging, 0, 0, count, error, error_capacity);
++        if (result != 0) {
++            /* A failed fence leaves the still-referenced Vulkan storage quarantined. */
++            if (serial > context->completed_serial)
++                context->poisoned = 1;
++            break;
++        }
++        memcpy((uint8_t *)destination + done, staging->mapped, count);
++        done += count;
++    }
++    pthread_mutex_unlock(&download_staging_lock);
++    return result;
++}
++
+ int
+ cuda_vk_buffer_download(CudaVkBuffer *buffer,
+                         size_t offset,
+@@ -3167,6 +3671,11 @@ cuda_vk_buffer_download(CudaVkBuffer *buffer,
+     if (size != 0 &&
+         cuda_vk_synchronize(buffer->context, error, error_capacity) != 0)
+         return -1;
++    if (size >= DOWNLOAD_STAGING_MIN && !buffer->host_pinned &&
++        (buffer->memory_flags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) &&
++        !env_flag_cached("NVK_CUDA_DIRECT_DOWNLOAD", &direct_download_flag))
++        return download_through_staging(buffer, offset, destination, size,
++                                        error, error_capacity);
+     if ((buffer->memory_flags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) == 0) {
+         VkMappedMemoryRange range = {
+             .sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE,
+@@ -3225,6 +3734,19 @@ cuda_vk_buffer_copy(CudaVkBuffer *destination,
+                            : result;
+     }
+ 
++    /* A CPU memmove between BAR1 mappings reads write-combined VRAM at ~50 MB/s:
++     * a 256 MiB cuMemcpyDtoD took 5.2 s on an RTX 5060. The GPU copies it in
++     * stream order instead; small copies keep the direct path. */
++    if (size >= DOWNLOAD_STAGING_MIN &&
++        ((source->memory_flags | destination->memory_flags) & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) &&
++        !env_flag_cached("NVK_CUDA_DIRECT_DOWNLOAD", &direct_download_flag)) {
++        uint64_t gpu_copy_serial;
++        int gpu_copy = cuda_vk_buffer_copy_async(destination, destination_offset, source,
++                                                source_offset, size, &gpu_copy_serial,
++                                                error, error_capacity);
++        return gpu_copy == 0 ? cuda_vk_wait_serial(context, gpu_copy_serial, error, error_capacity)
++                             : gpu_copy;
++    }
+     if (cuda_vk_synchronize(context, error, error_capacity) != 0)
+         return -1;
+ 
+@@ -3520,26 +4042,42 @@ cuda_vk_launch_async(CudaVkFunction *function,
+             nvk_kernel_trace_queue_note_drop();
+         }
+     }
+-    VkCommandBuffer command_buffer = VK_NULL_HANDLE;
+-    if (begin_command_buffer(context, &command_buffer,
++    if (context->open_command_buffer == VK_NULL_HANDLE &&
++        begin_command_buffer(context, &context->open_command_buffer,
+                              error, error_capacity) != 0) {
++        context->open_command_buffer = VK_NULL_HANDLE;
+         kernel_trace_discard(context, kernel_trace);
+         return -1;
+     }
++    VkCommandBuffer command_buffer = context->open_command_buffer;
+ 
++    const int host_barriers = kernel_host_barriers();
+     VkMemoryBarrier host_to_device = {
+         .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+-        .srcAccessMask = VK_ACCESS_HOST_WRITE_BIT |
++        .srcAccessMask = (host_barriers ? VK_ACCESS_HOST_WRITE_BIT : 0) |
+                          VK_ACCESS_SHADER_WRITE_BIT |
+                          VK_ACCESS_TRANSFER_WRITE_BIT,
+         .dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
+     };
+-    context->vk.CmdPipelineBarrier(command_buffer,
+-                                   VK_PIPELINE_STAGE_HOST_BIT |
+-                                       VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT |
+-                                       VK_PIPELINE_STAGE_TRANSFER_BIT,
+-                                   VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+-                                   0, 1, &host_to_device, 0, NULL, 0, NULL);
++    /* Every recorded command already ends with a barrier that orders later
++     * compute and transfer work (a kernel's own post barrier below, copies and
++     * fills through transfer_barrier), and host writes made before
++     * vkQueueSubmit are ordered by the submission. A second wait-for-idle in
++     * front of every kernel only widened the gap between them.
++     * NVK_CUDA_KERNEL_PRE_BARRIER=1 restores it. */
++    static int pre_barrier = -1;
++    if (pre_barrier < 0) {
++        const char *text = getenv("NVK_CUDA_KERNEL_PRE_BARRIER");
++        pre_barrier = text && text[0] && strcmp(text, "0") != 0;
++    }
++    if (pre_barrier || host_barriers)
++        context->vk.CmdPipelineBarrier(command_buffer,
++                                       (host_barriers ? VK_PIPELINE_STAGE_HOST_BIT : 0) |
++                                           VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT |
++                                           VK_PIPELINE_STAGE_TRANSFER_BIT,
++                                       VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
++                                       0, 1, &host_to_device, 0, NULL, 0, NULL);
++
+ 
+     if (kernel_trace) {
+         context->vk.CmdResetQueryPool(command_buffer, kernel_trace->pool, 0, 2);
+@@ -3567,20 +4105,28 @@ cuda_vk_launch_async(CudaVkFunction *function,
+                                       VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                                       kernel_trace->pool, 1);
+ 
+-    VkMemoryBarrier device_to_host = {
+-        .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+-        .srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT,
+-        .dstAccessMask = VK_ACCESS_HOST_READ_BIT,
+-    };
+-    context->vk.CmdPipelineBarrier(command_buffer,
+-                                   VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+-                                   VK_PIPELINE_STAGE_HOST_BIT,
+-                                   0, 1, &device_to_host, 0, NULL, 0, NULL);
+-    VkResult result = context->vk.EndCommandBuffer(command_buffer);
+-    if (result != VK_SUCCESS) {
+-        context->vk.FreeCommandBuffers(context->device, context->command_pool, 1, &command_buffer);
+-        kernel_trace_discard(context, kernel_trace);
+-        return vk_error(error, error_capacity, "vkEndCommandBuffer", result);
++    /* NVK_CUDA_DEBUG_NO_KERNEL_BARRIER=1 is a measurement switch only: it drops
++     * the ordering barrier after each kernel, which is WRONG for dependent
++     * kernels. It exists to time what the barrier costs on the GPU. */
++    static int no_kernel_barrier = -1;
++    if (no_kernel_barrier < 0) {
++        const char *text = getenv("NVK_CUDA_DEBUG_NO_KERNEL_BARRIER");
++        no_kernel_barrier = text && text[0] && strcmp(text, "0") != 0;
++    }
++    if (!no_kernel_barrier || host_barriers) {
++        VkMemoryBarrier device_to_host = {
++            .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
++            .srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT,
++            .dstAccessMask = host_barriers ? VK_ACCESS_HOST_READ_BIT
++                                           : VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT |
++                                                 VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
++        };
++        context->vk.CmdPipelineBarrier(command_buffer,
++                                       VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
++                                       host_barriers ? VK_PIPELINE_STAGE_HOST_BIT
++                                                     : VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT |
++                                                           VK_PIPELINE_STAGE_TRANSFER_BIT,
++                                       0, 1, &device_to_host, 0, NULL, 0, NULL);
+     }
+     if (kernel_trace) {
+         kernel_trace->before_submit_valid =
+@@ -3588,12 +4134,135 @@ cuda_vk_launch_async(CudaVkFunction *function,
+                 &context->calibrated_clock, context->device,
+                 &kernel_trace->before_submit) == NVK_CALIBRATED_CLOCK_READY;
+     }
+-    return submit_recorded_command(context, command_buffer, function,
++    return submit_recorded_command(context, VK_NULL_HANDLE, function,
+                                    NULL, NULL,
+                                    kernel_trace,
+                                    submission_serial, error, error_capacity);
+ }
+ 
++/* CUDA graph replay through one recorded command buffer.
++ *
++ * A graph launch used to re-enter cuLaunchKernel for every node, which costs
++ * several microseconds of CPU per kernel (validation, parameter packing and
++ * NVK's QMD setup). ggml replays graphs of several hundred kernels per token,
++ * so that CPU time sat on the critical path. The graph's kernels are recorded
++ * once into a secondary command buffer with the same per-kernel barrier the
++ * direct path uses, and each launch adds that buffer to the open batch. NVK
++ * copies kernel parameters into the command buffer at record time, so the
++ * recording stays valid until a node's function, dimensions or parameter
++ * values change; the caller compares those before reusing it.
++ * Returns 1 when a debug switch needs the per-kernel path. */
++int
++cuda_vk_graph_record(CudaVkContext *context, const CudaVkGraphKernel *kernels,
++                     size_t count, void **recording, char *error, size_t error_capacity)
++{
++    *recording = NULL;
++    if (context->poisoned || context->destroy_requested)
++        return context_unavailable_error(context, error, error_capacity);
++    static int debug_barriers = -1;
++    if (debug_barriers < 0)
++        debug_barriers = getenv("NVK_CUDA_KERNEL_PRE_BARRIER") != NULL ||
++                         getenv("NVK_CUDA_DEBUG_NO_KERNEL_BARRIER") != NULL;
++    if (debug_barriers || kernel_host_barriers() || context->kernel_trace_enabled)
++        return 1;
++    VkCommandBufferAllocateInfo allocate_info = {
++        .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
++        .commandPool = context->command_pool,
++        .level = VK_COMMAND_BUFFER_LEVEL_SECONDARY,
++        .commandBufferCount = 1,
++    };
++    VkCommandBuffer command_buffer = VK_NULL_HANDLE;
++    VkResult result = context->vk.AllocateCommandBuffers(context->device, &allocate_info,
++                                                         &command_buffer);
++    if (result != VK_SUCCESS)
++        return vk_error(error, error_capacity, "vkAllocateCommandBuffers (graph)", result);
++    VkCommandBufferInheritanceInfo inheritance = {
++        .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_INFO,
++    };
++    VkCommandBufferBeginInfo begin_info = {
++        .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
++        .flags = VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT,
++        .pInheritanceInfo = &inheritance,
++    };
++    result = context->vk.BeginCommandBuffer(command_buffer, &begin_info);
++    if (result != VK_SUCCESS) {
++        context->vk.FreeCommandBuffers(context->device, context->command_pool, 1, &command_buffer);
++        return vk_error(error, error_capacity, "vkBeginCommandBuffer (graph)", result);
++    }
++    const VkMemoryBarrier after_kernel = {
++        .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
++        .srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT,
++        .dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT |
++                         VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
++    };
++    for (size_t i = 0; i < count; ++i) {
++        const CudaVkGraphKernel *k = &kernels[i];
++        if (!k->function || k->parameter_count > CUDA_VK_MAX_KERNEL_PARAMETERS ||
++            validate_launch_limits(context, k->grid[0], k->grid[1], k->grid[2],
++                                   k->block[0], k->block[1], k->block[2], k->shared,
++                                   error, error_capacity) != 0) {
++            context->vk.EndCommandBuffer(command_buffer);
++            context->vk.FreeCommandBuffers(context->device, context->command_pool, 1, &command_buffer);
++            return 1;
++        }
++        VkCuLaunchInfoNVX launch_info = {
++            .sType = VK_STRUCTURE_TYPE_CU_LAUNCH_INFO_NVX,
++            .function = k->function->handle,
++            .gridDimX = k->grid[0], .gridDimY = k->grid[1], .gridDimZ = k->grid[2],
++            .blockDimX = k->block[0], .blockDimY = k->block[1], .blockDimZ = k->block[2],
++            .sharedMemBytes = k->shared,
++            .paramCount = k->parameter_count,
++            .pParams = k->params,
++        };
++        context->vk.CmdCuLaunchKernelNVX(command_buffer, &launch_info);
++        context->vk.CmdPipelineBarrier(command_buffer,
++                                       VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
++                                       VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT |
++                                           VK_PIPELINE_STAGE_TRANSFER_BIT,
++                                       0, 1, &after_kernel, 0, NULL, 0, NULL);
++    }
++    result = context->vk.EndCommandBuffer(command_buffer);
++    if (result != VK_SUCCESS) {
++        context->vk.FreeCommandBuffers(context->device, context->command_pool, 1, &command_buffer);
++        return vk_error(error, error_capacity, "vkEndCommandBuffer (graph)", result);
++    }
++    *recording = (void *)command_buffer;
++    return 0;
++}
++
++int
++cuda_vk_graph_execute(CudaVkContext *context, void *recording,
++                      uint64_t *submission_serial, char *error, size_t error_capacity)
++{
++    *submission_serial = 0;
++    if (context->poisoned || context->destroy_requested)
++        return context_unavailable_error(context, error, error_capacity);
++    if (prepare_submission_slot(context, error, error_capacity) != 0)
++        return -1;
++    if (context->open_command_buffer == VK_NULL_HANDLE &&
++        begin_command_buffer(context, &context->open_command_buffer,
++                             error, error_capacity) != 0) {
++        context->open_command_buffer = VK_NULL_HANDLE;
++        return -1;
++    }
++    VkCommandBuffer secondary = (VkCommandBuffer)recording;
++    context->vk.CmdExecuteCommands(context->open_command_buffer, 1, &secondary);
++    return submit_recorded_command(context, VK_NULL_HANDLE, NULL, NULL, NULL, NULL,
++                                   submission_serial, error, error_capacity);
++}
++
++void
++cuda_vk_graph_free(CudaVkContext *context, void *recording, uint64_t last_serial)
++{
++    if (!recording)
++        return;
++    char error[256];
++    if (last_serial)
++        (void)cuda_vk_wait_serial(context, last_serial, error, sizeof(error));
++    VkCommandBuffer command_buffer = (VkCommandBuffer)recording;
++    context->vk.FreeCommandBuffers(context->device, context->command_pool, 1, &command_buffer);
++}
++
+ int
+ cuda_vk_launch(CudaVkFunction *function,
+                uint32_t grid_x,
+diff --git a/cuda/backend.h b/cuda/backend.h
+index 5c47b9bc..0cc784da 100644
+--- a/cuda/backend.h
++++ b/cuda/backend.h
+@@ -13,6 +13,23 @@
+ /* Status-returning operations return zero on success and -1 on error. */
+ typedef struct CudaVkContext CudaVkContext;
+ typedef struct CudaVkBuffer CudaVkBuffer;
++
++/* Vulkan reports NVK's graphics shared-memory limit (48 KiB); NVK's compute
++ * QMD path programs the SM shared-memory configuration from the card's own
++ * size list, so a CUDA launch can use the hardware opt-in limit (99 KiB on
++ * compute capability 8.6/8.9/12.0). NVK_CUDA_SHARED_OPTIN=<bytes> raises the
++ * per-block launch limit to that value; unset keeps the Vulkan limit. */
++#include <stdlib.h>
++static inline uint32_t nvk_cuda_shared_launch_limit(uint32_t vulkan_limit)
++{
++    const char *text = getenv("NVK_CUDA_SHARED_OPTIN");
++    if (!text || !text[0])
++        return vulkan_limit;
++    unsigned long value = strtoul(text, NULL, 0);
++    if (value > 99ul * 1024ul)
++        value = 99ul * 1024ul;
++    return value > vulkan_limit ? (uint32_t)value : vulkan_limit;
++}
+ typedef struct CudaVkSparseMemory CudaVkSparseMemory;
+ typedef struct CudaVkModule CudaVkModule;
+ typedef struct CudaVkFunction CudaVkFunction;
+@@ -102,6 +119,17 @@ int cuda_vk_synchronize_with_mode(CudaVkContext *context,
+  * increasing, context-wide queue position. Waiting or querying a later serial
+  * covers all earlier submissions. Calls from a single host thread are
+  * serialized by CUDA's current runtime layer. */
++typedef struct CudaVkGraphKernel {
++    CudaVkFunction *function;
++    uint32_t grid[3], block[3], shared;
++    size_t parameter_count;
++    const void *const *params;
++} CudaVkGraphKernel;
++int cuda_vk_graph_record(CudaVkContext *context, const CudaVkGraphKernel *kernels,
++                         size_t count, void **recording, char *error, size_t error_capacity);
++int cuda_vk_graph_execute(CudaVkContext *context, void *recording,
++                          uint64_t *submission_serial, char *error, size_t error_capacity);
++void cuda_vk_graph_free(CudaVkContext *context, void *recording, uint64_t last_serial);
+ int cuda_vk_launch_async(CudaVkFunction *function,
+                          uint32_t grid_x,
+                          uint32_t grid_y,
+diff --git a/cuda/cubin_entries.c b/cuda/cubin_entries.c
+index 79e5258b..cffb793b 100644
+--- a/cuda/cubin_entries.c
++++ b/cuda/cubin_entries.c
+@@ -227,6 +227,79 @@ static size_t nvk_import_section_count(const struct nvk_cubin_section_table *tab
+     return has_sass ? count : table->count;
+ }
+ 
++/* Device printf and assert resolve to the CUDA driver's vprintf and
++ * __assertfail, which NVK's cubin linker cannot supply on every target (it
++ * has a trap stand-in for __assertfail on sm_75..sm_90 only, and none for
++ * vprintf). ggml's no_device_code calls vprintf, so every sm_120 llama.cpp
++ * module that contains it was refused with "refers to unplaced section 0".
++ * Dropping the relocation leaves the CALL's absolute target at 0: if the
++ * path ever ran it would fault cleanly, as NVK's own stand-in does, but it
++ * only runs for a kernel built without code for this GPU. */
++static bool undefined_runtime_symbol(const struct nvk_cubin_section_table *table,
++                                     const uint8_t *view, size_t symtab_index,
++                                     uint64_t symbol_index)
++{
++    if (symtab_index >= table->count)
++        return false;
++    const uint8_t *symtab = section_header(table, symtab_index);
++    const uint64_t symtab_offset = read_u64_le(symtab + 0x18);
++    const uint64_t symtab_size = read_u64_le(symtab + 0x20);
++    const uint32_t strtab_index = read_u32_le(symtab + 0x28);
++    if (read_u32_le(symtab + 4) != SHT_SYMTAB || strtab_index >= table->count ||
++        symbol_index >= symtab_size / 24)
++        return false;
++    const uint8_t *symbol = view + (size_t)symtab_offset + (size_t)symbol_index * 24;
++    if (read_u16_le(symbol + 6) != 0 /* SHN_UNDEF */)
++        return false;
++    const uint8_t *strtab = section_header(table, strtab_index);
++    const char *name;
++    if (read_u32_le(strtab + 4) != SHT_STRTAB ||
++        !bounded_string((const char *)table->image + (size_t)read_u64_le(strtab + 0x18),
++                        (size_t)read_u64_le(strtab + 0x20), read_u32_le(symbol),
++                        &name, NULL))
++        return false;
++    return strcmp(name, "vprintf") == 0 || strcmp(name, "__assertfail") == 0;
++}
++
++static CUresult drop_runtime_call_relocations(const struct nvk_cubin_section_table *table,
++                                              const uint8_t *image, size_t size,
++                                              uint8_t **view)
++{
++    for (size_t index = 0; index < table->count; ++index) {
++        const uint8_t *header = section_header(table, index);
++        const uint32_t type = read_u32_le(header + 4);
++        const uint32_t target_index = read_u32_le(header + 0x2c);
++        const uint64_t entry_size = type == SHT_RELA ? 24 : 16;
++        if ((type != SHT_REL && type != SHT_RELA) || target_index >= table->count ||
++            !(read_u64_le(section_header(table, target_index) + 8) & SHF_EXECINSTR))
++            continue;
++        const uint64_t offset = read_u64_le(header + 0x18);
++        uint64_t used = read_u64_le(header + 0x20) / entry_size * entry_size;
++        for (uint64_t entry = 0; entry < used;) {
++            const uint8_t *source = *view ? *view : image;
++            const uint64_t info = read_u64_le(source + offset + entry + 8);
++            if (!undefined_runtime_symbol(table, source, read_u32_le(header + 0x28),
++                                          info >> 32)) {
++                entry += entry_size;
++                continue;
++            }
++            if (!*view) {
++                *view = malloc(size);
++                if (!*view)
++                    return CUDA_ERROR_OUT_OF_MEMORY;
++                memcpy(*view, image, size);
++            }
++            /* Swap the last record into this slot and shorten the section. */
++            used -= entry_size;
++            memmove(*view + offset + entry, *view + offset + used, (size_t)entry_size);
++            memset(*view + offset + used, 0, (size_t)entry_size);
++            const uint64_t new_size = used;
++            memcpy(*view + (size_t)(header - image) + 0x20, &new_size, 8);
++        }
++    }
++    return CUDA_SUCCESS;
++}
++
+ CUresult nvk_cuda_cubin_nvk_import_view(const uint8_t *image, size_t size,
+                                         uint8_t **view)
+ {
+@@ -271,7 +344,7 @@ CUresult nvk_cuda_cubin_nvk_import_view(const uint8_t *image, size_t size,
+          * image available to the Driver and later debugging consumers. */
+         memset(*view + (size_t)(header - image) + 0x20, 0, 8);
+     }
+-    return CUDA_SUCCESS;
++    return drop_runtime_call_relocations(&table, image, size, view);
+ }
+ 
+ static uint64_t hash_name(const char *name, size_t length)
+diff --git a/cuda/cublas_api.c b/cuda/cublas_api.c
+index e2ed0233..4609828d 100644
+--- a/cuda/cublas_api.c
++++ b/cuda/cublas_api.c
+@@ -95,6 +95,7 @@ struct cublasContext {
+     CUfunction gemm_c64;
+     CUmodule batched_module;
+     CUfunction batched_gemm;
++    CUfunction batched_gemm_tiled;   /* optional: absent from older kernel images */
+     CUmodule strsm_module;
+     CUfunction strsm_batched;
+     CUmodule lu_batched_module;
+@@ -357,6 +358,33 @@ known_gemm_algorithm(cublasGemmAlgo_t algorithm)
+             value <= CUBLAS_GEMM_ALGO15_TENSOR_OP);
+ }
+ 
++/* IEEE binary16 bits to float, for COMPUTE_16F alpha and beta. */
++static float
++half_bits_to_float(uint16_t bits)
++{
++    const uint32_t sign = (uint32_t)(bits & 0x8000u) << 16;
++    uint32_t exponent = (bits >> 10) & 0x1fu;
++    uint32_t mantissa = bits & 0x3ffu;
++    uint32_t value;
++    if (exponent == 0x1fu) {
++        value = sign | 0x7f800000u | (mantissa << 13);
++    } else if (exponent != 0) {
++        value = sign | ((exponent + 112u) << 23) | (mantissa << 13);
++    } else if (mantissa == 0) {
++        value = sign;
++    } else {
++        exponent = 113u;
++        while ((mantissa & 0x400u) == 0) {
++            mantissa <<= 1;
++            --exponent;
++        }
++        value = sign | (exponent << 23) | ((mantissa & 0x3ffu) << 13);
++    }
++    float result;
++    memcpy(&result, &value, sizeof(result));
++    return result;
++}
++
+ static bool
+ supported_real_type(cudaDataType type)
+ {
+@@ -994,6 +1022,12 @@ ensure_batched_gemm_kernel(cublasHandle_t handle)
+ 
+     handle->batched_module = module;
+     handle->batched_gemm = function;
++    /* The tiled entry is ~10x faster on attention-sized products; an older
++     * kernel image without it keeps the per-element kernel. */
++    CUfunction tiled = NULL;
++    if (!getenv("NVK_CUBLAS_BATCHED_UNTILED") &&
++        cuModuleGetFunction(&tiled, module, CUBLAS_BATCHED_GEMM_KERNEL_NAME "_tiled") == CUDA_SUCCESS)
++        handle->batched_gemm_tiled = tiled;
+     return CUBLAS_STATUS_SUCCESS;
+ }
+ 
+@@ -1669,6 +1703,7 @@ cublasDestroy_v2(cublasHandle_t candidate)
+         }
+         handle->batched_module = NULL;
+         handle->batched_gemm = NULL;
++        handle->batched_gemm_tiled = NULL;
+     }
+ 
+     if (handle->strsm_module) {
+@@ -2010,13 +2045,6 @@ struct gemm_plan {
+     bool no_op;
+ };
+ 
+-static float
+-read_half_gemm_scale(const void *scale)
+-{
+-    _Float16 value;
+-    memcpy(&value, scale, sizeof(value));
+-    return (float)value;
+-}
+ 
+ static cublasStatus_t
+ prepare_gemm(cublasHandle_t candidate,
+@@ -2055,11 +2083,18 @@ prepare_gemm(cublasHandle_t candidate,
+         return CUBLAS_STATUS_NOT_SUPPORTED;
+     if (!known_compute_type(compute_type) || !known_gemm_algorithm(algorithm))
+         return CUBLAS_STATUS_INVALID_VALUE;
+-    const bool half_compute = compute_type == CUBLAS_COMPUTE_16F &&
+-                              a_type == CUDA_R_16F && c_type == CUDA_R_16F;
+-    if ((compute_type != CUBLAS_COMPUTE_32F && !half_compute) ||
+-        (algorithm != CUBLAS_GEMM_DEFAULT &&
+-         algorithm != CUBLAS_GEMM_DEFAULT_TENSOR_OP))
++    /* llama.cpp's batched F16 path (every prompt over one token) asks for
++     * COMPUTE_16F with __half alpha/beta and CUBLAS_GEMM_DEFAULT_TENSOR_OP.
++     * The kernel accumulates in FP32, which is at least as accurate as the
++     * reduced-precision modes it stands in for; algorithm values are hints
++     * that cuBLAS itself has treated as DEFAULT since CUDA 11. */
++    const bool half_scalars = compute_type == CUBLAS_COMPUTE_16F ||
++                              compute_type == CUBLAS_COMPUTE_16F_PEDANTIC;
++    if (compute_type != CUBLAS_COMPUTE_32F &&
++        compute_type != CUBLAS_COMPUTE_32F_FAST_16F &&
++        compute_type != CUBLAS_COMPUTE_32F_FAST_16BF &&
++        compute_type != CUBLAS_COMPUTE_32F_FAST_TF32 &&
++        !(half_scalars && a_type == CUDA_R_16F && c_type == CUDA_R_16F))
+         return CUBLAS_STATUS_NOT_SUPPORTED;
+     if (handle->pointer_mode != CUBLAS_POINTER_MODE_HOST)
+         return CUBLAS_STATUS_NOT_SUPPORTED;
+@@ -2076,12 +2111,16 @@ prepare_gemm(cublasHandle_t candidate,
+     plan->lda = lda;
+     plan->ldb = ldb;
+     plan->ldc = ldc;
+-    /* Non-pedantic FP16 GEMM takes binary16 scales. The kernel can
+-     * accumulate in FP32 and convert the result to FP16 on store. */
+-    plan->alpha = half_compute ? read_half_gemm_scale(alpha)
+-                               : *(const float *)alpha;
+-    plan->beta = half_compute ? read_half_gemm_scale(beta)
+-                              : *(const float *)beta;
++    if (half_scalars) {
++        uint16_t alpha_bits, beta_bits;
++        memcpy(&alpha_bits, alpha, sizeof(alpha_bits));
++        memcpy(&beta_bits, beta, sizeof(beta_bits));
++        plan->alpha = half_bits_to_float(alpha_bits);
++        plan->beta = half_bits_to_float(beta_bits);
++    } else {
++        plan->alpha = *(const float *)alpha;
++        plan->beta = *(const float *)beta;
++    }
+     plan->no_op = m == 0 || n == 0;
+     plan->use_inputs = !plan->no_op && plan->alpha != 0.0f && k != 0;
+     plan->op_a = transa == CUBLAS_OP_N ? 0 : 1;
+@@ -2177,12 +2216,40 @@ submit_gemm(const struct gemm_plan *plan,
+         &kernel_alpha, &kernel_beta,
+         &op_a, &op_b, &input_dtype, &output_dtype
+     };
+-    CUresult result;
+-
+-    result = cuLaunchKernel(plan->handle->gemm,
+-                            plan->grid_x, plan->grid_y, 1,
+-                            16, 16, 1,
+-                            0, (CUstream)plan->handle->stream, parameters, NULL);
++    /* One 16x16 tile per block puts N/16 blocks on grid Y, which Vulkan
++     * caps at 65535: llama.cpp's large batched products (N = 2,105,344)
++     * failed to launch. Wide products run as column slices instead, each
++     * with B and C advanced to its first column. */
++    const int max_columns = 65535 * 16;
++    CUresult result = CUDA_SUCCESS;
++    if (plan->n <= max_columns) {
++        result = cuLaunchKernel(plan->handle->gemm,
++                                plan->grid_x, plan->grid_y, 1,
++                                16, 16, 1,
++                                0, (CUstream)plan->handle->stream, parameters, NULL);
++        return map_driver_error(result);
++    }
++    for (int column = 0; column < plan->n; column += max_columns) {
++        int slice_n = plan->n - column < max_columns ? plan->n - column : max_columns;
++        CUdeviceptr slice_b = device_b +
++            (CUdeviceptr)((uint64_t)column * (op_b == 0 ? (uint64_t)kernel_ldb : 1u) *
++                          plan->b_element_size);
++        CUdeviceptr slice_c = device_c +
++            (CUdeviceptr)((uint64_t)column * (uint64_t)kernel_ldc * plan->c_element_size);
++        void *slice_parameters[] = {
++            &device_a, &slice_b, &slice_c,
++            &kernel_m, &slice_n, &kernel_k,
++            &kernel_lda, &kernel_ldb, &kernel_ldc,
++            &kernel_alpha, &kernel_beta,
++            &op_a, &op_b, &input_dtype, &output_dtype
++        };
++        result = cuLaunchKernel(plan->handle->gemm,
++                                plan->grid_x, ((unsigned int)slice_n + 15u) / 16u, 1,
++                                16, 16, 1,
++                                0, (CUstream)plan->handle->stream, slice_parameters, NULL);
++        if (result != CUDA_SUCCESS)
++            break;
++    }
+     return map_driver_error(result);
+ }
+ 
+@@ -5196,6 +5263,16 @@ cublasGemmBatchedEx(cublasHandle_t candidate,
+     parameters.beta = plan.beta;
+     kernel_parameters[0] = &parameters;
+ 
++    if (handle->batched_gemm_tiled && batch_count <= 65535) {
++        driver_result = cuLaunchKernel(handle->batched_gemm_tiled,
++                                       ((unsigned int)m + 63u) / 64u,
++                                       ((unsigned int)n + 63u) / 64u,
++                                       (unsigned int)batch_count,
++                                       256, 1, 1, 0,
++                                       (CUstream)handle->stream,
++                                       kernel_parameters, NULL);
++        return map_driver_error(driver_result);
++    }
+     driver_result = cuLaunchKernel(handle->batched_gemm,
+                                    (unsigned int)grid_blocks, 1, 1,
+                                    128, 1, 1, 0,
+diff --git a/cuda/cublaslt_desc.c b/cuda/cublaslt_desc.c
+index 290e07ed..42abbbb5 100644
+--- a/cuda/cublaslt_desc.c
++++ b/cuda/cublaslt_desc.c
+@@ -36,6 +36,10 @@ struct LtMatmulDescState {
+   const void *bias_pointer;
+   int64_t bias_batch_stride;
+   int32_t bias_data_type;
++  /* Per-tensor scale pointers (FP8 GEMM). Stored so callers that set them
++   * succeed; a plan that carries one is refused until a kernel applies them. */
++  const void *a_scale_pointer;
++  const void *b_scale_pointer;
+   struct LtMatmulDescState *next;
+ };
+ 
+@@ -743,6 +747,8 @@ cublasLtMatmulDescCreate(cublasLtMatmulDesc_t *desc_out,
+   desc->fill_mode = CUBLAS_FILL_MODE_FULL;
+   desc->epilogue = CUBLASLT_EPILOGUE_DEFAULT;
+   desc->bias_pointer = NULL;
++  desc->a_scale_pointer = NULL;
++  desc->b_scale_pointer = NULL;
+   desc->bias_batch_stride = 0;
+   desc->bias_data_type = -1;
+   desc->next = g_matmul_descs;
+@@ -869,6 +875,19 @@ cublasLtMatmulDescSetAttribute(cublasLtMatmulDesc_t candidate,
+     desc->bias_pointer = value;
+     return CUBLAS_STATUS_SUCCESS;
+   }
++  case CUBLASLT_MATMUL_DESC_A_SCALE_POINTER:
++  case CUBLASLT_MATMUL_DESC_B_SCALE_POINTER: {
++    /* llama.cpp sets these for FP8 weights and asks the heuristic for an
++     * algorithm; with none it falls back to its own path. Refusing the
++     * setter instead aborted the whole process (CUBLAS_CHECK). */
++    const void *value = NULL;
++    memcpy(&value, buf, sizeof(value));
++    if (attr == CUBLASLT_MATMUL_DESC_A_SCALE_POINTER)
++      desc->a_scale_pointer = value;
++    else
++      desc->b_scale_pointer = value;
++    return CUBLAS_STATUS_SUCCESS;
++  }
+   case CUBLASLT_MATMUL_DESC_BIAS_BATCH_STRIDE: {
+     int64_t value = 0;
+     memcpy(&value, buf, sizeof(value));
+@@ -1206,6 +1225,7 @@ cublasStatus_t nvk_cublaslt_snapshot_matmul(
+   local.transb = desc->transb;
+   local.epilogue = desc->epilogue;
+   local.bias_pointer = desc->bias_pointer;
++  local.has_scale_pointers = desc->a_scale_pointer != NULL || desc->b_scale_pointer != NULL;
+   local.bias_batch_stride = desc->bias_batch_stride;
+   local.bias_data_type = desc->bias_data_type;
+   snapshot_layout(a, &local.a);
+diff --git a/cuda/cublaslt_internal.h b/cuda/cublaslt_internal.h
+index 6bfc102d..351ae0f2 100644
+--- a/cuda/cublaslt_internal.h
++++ b/cuda/cublaslt_internal.h
+@@ -46,6 +46,7 @@ typedef struct nvk_cublaslt_matmul_snapshot {
+   const void *bias_pointer;
+   int64_t bias_batch_stride;
+   int32_t bias_data_type;
++  int has_scale_pointers;
+   nvk_cublaslt_matrix_snapshot a;
+   nvk_cublaslt_matrix_snapshot b;
+   nvk_cublaslt_matrix_snapshot c;
+diff --git a/cuda/cublaslt_matmul.c b/cuda/cublaslt_matmul.c
+index d7c60375..cf8fc152 100644
+--- a/cuda/cublaslt_matmul.c
++++ b/cuda/cublaslt_matmul.c
+@@ -307,6 +307,9 @@ build_plan(const nvk_cublaslt_matmul_snapshot *snapshot,
+   memset(plan, 0, sizeof(*plan));
+   plan->snapshot = *snapshot;
+ 
++  /* No kernel applies A/B scale pointers yet: never compute without them. */
++  if (snapshot->has_scale_pointers)
++    return CUBLAS_STATUS_NOT_SUPPORTED;
+   if (snapshot->compute_type != CUBLAS_COMPUTE_32F ||
+       snapshot->scale_type != CUDA_R_32F ||
+       snapshot->pointer_mode != CUBLASLT_POINTER_MODE_HOST)
+diff --git a/cuda/cuda_graph.c b/cuda/cuda_graph.c
+index 7904b925..0e6d13cc 100644
+--- a/cuda/cuda_graph.c
++++ b/cuda/cuda_graph.c
+@@ -113,6 +113,7 @@ struct CUgraphExec_st {
+     bool memory_nodes;
+     bool auto_free;
+     bool registered;
++    void *recording; /* nvk_cuda_graph_launch_recorded cache */
+     CUgraphExec next;
+ };
+ 
+@@ -510,6 +511,7 @@ static void delete_exec_object(CUgraphExec exec)
+     for (size_t i = 0; i < exec->count; ++i)
+         free_node(exec->nodes[i]);
+     nvk_user_object_set_destroy(exec->user_objects, exec->user_object_count);
++    nvk_cuda_graph_recording_free(exec->recording);
+     free(exec->children);
+     free(exec->retired_children);
+     free(exec->nodes);
+@@ -3674,8 +3676,16 @@ static CUresult replay_node(const GraphNode *node, CUstream stream, bool auto_fr
+         return nvk_graph_free_on_launch(node->allocation, stream);
+     if (node->type == CU_GRAPH_NODE_TYPE_KERNEL) {
+         const CudaGraphKernel *k = &node->command.kernel;
+-        if (replay_phase == GRAPH_REPLAY_VALIDATE && !nvk_graph_kernel_live(k->function, k->identity))
+-            return CUDA_ERROR_INVALID_HANDLE;
++        if (replay_phase == GRAPH_REPLAY_VALIDATE) {
++            /* Grid, block, shared-memory and parameter checks ran when the node
++             * was captured or set, and the enqueue pass repeats them. Here the
++             * only thing that can have changed is the module, so the validate
++             * pass stops at liveness instead of running every check twice per
++             * graph launch (ggml replays graphs of several hundred kernels per
++             * token). */
++            return nvk_graph_kernel_live(k->function, k->identity)
++                ? CUDA_SUCCESS : CUDA_ERROR_INVALID_HANDLE;
++        }
+         return cuLaunchKernel(k->function, k->grid[0], k->grid[1], k->grid[2],
+                               k->block[0], k->block[1], k->block[2], k->shared,
+                               stream, node->arguments, NULL);
+@@ -3705,6 +3715,52 @@ static CUresult replay_node(const GraphNode *node, CUstream stream, bool auto_fr
+     return CUDA_ERROR_INVALID_VALUE;
+ }
+ 
++/* Kernel-only executables (what ggml captures) launch through one recorded
++ * command buffer; anything else, or any refusal, replays node by node. */
++static CUresult launch_recorded(CUgraphExec exec, CUstream stream)
++{
++    if (exec->memory_nodes || exec->count == 0)
++        return CUDA_ERROR_NOT_SUPPORTED;
++    NvkGraphLaunchKernel *kernels = calloc(exec->count, sizeof(*kernels));
++    if (!kernels)
++        return CUDA_ERROR_NOT_SUPPORTED;
++    size_t used = 0;
++    for (size_t i = 0; i < exec->count; ++i) {
++        const size_t index = exec->order[i];
++        if (exec->node_enabled && !exec->node_enabled[index])
++            continue;
++        const GraphNode *node = exec->nodes[index];
++        if (exec->children && exec->children[index]) {
++            free(kernels);
++            return CUDA_ERROR_NOT_SUPPORTED;
++        }
++        /* Captured kernel nodes always carry a per-parameter pointer array,
++         * also when the launch passed its parameters through extra. */
++        if (node->type != CU_GRAPH_NODE_TYPE_KERNEL || !node->arguments) {
++            free(kernels);
++            return CUDA_ERROR_NOT_SUPPORTED;
++        }
++        const CudaGraphKernel *k = &node->command.kernel;
++        kernels[used++] = (NvkGraphLaunchKernel){
++            .function = k->function,
++            .grid = {k->grid[0], k->grid[1], k->grid[2]},
++            .block = {k->block[0], k->block[1], k->block[2]},
++            .shared = k->shared,
++            .arguments = node->arguments,
++        };
++    }
++    CUresult result = used ? nvk_cuda_graph_launch_recorded(kernels, used, stream, &exec->recording)
++                           : CUDA_ERROR_NOT_SUPPORTED;
++    static int trace = -1;
++    if (trace < 0)
++        trace = getenv("NVK_CUDA_GRAPH_RECORD_TRACE") != NULL;
++    if (trace)
++        fprintf(stderr, "nvk-cuda graph: %zu kernels, recorded launch %s\n", used,
++                result == CUDA_SUCCESS ? "used" : "refused");
++    free(kernels);
++    return result;
++}
++
+ static CUresult replay_exec_snapshot(CUgraphExec exec, CUstream stream)
+ {
+     if (!exec)
+@@ -3847,7 +3903,8 @@ CUresult cuGraphLaunch(CUgraphExec handle, CUstream stream)
+         result = create_user_object_launch_lease(exec, context, &lease);
+     if (result == CUDA_SUCCESS) {
+         replay_phase = GRAPH_REPLAY_ENQUEUE;
+-        result = replay_exec_snapshot(exec, stream);
++        if (launch_recorded(exec, stream) != CUDA_SUCCESS)
++            result = replay_exec_snapshot(exec, stream);
+     }
+     replay_phase = GRAPH_REPLAY_NONE;
+     if (lease) {
+diff --git a/cuda/cuda_graph_internal.h b/cuda/cuda_graph_internal.h
+index f4c717fe..820e18c2 100644
+--- a/cuda/cuda_graph_internal.h
++++ b/cuda/cuda_graph_internal.h
+@@ -85,6 +85,15 @@ typedef enum {
+  * stream, and event values passed here are public tokens, not object pointers. */
+ void *nvk_cuda_handle_token(void);
+ bool nvk_graph_kernel_live(CUfunction function, const void *identity);
++typedef struct NvkGraphLaunchKernel {
++    CUfunction function;
++    unsigned grid[3], block[3], shared;
++    void **arguments;
++} NvkGraphLaunchKernel;
++/* CUDA_ERROR_NOT_SUPPORTED: replay node by node instead. */
++CUresult nvk_cuda_graph_launch_recorded(const NvkGraphLaunchKernel *kernels, size_t count,
++                                        CUstream stream, void **cache);
++void nvk_cuda_graph_recording_free(void *cache);
+ const char *nvk_graph_kernel_name(CUfunction function, const void *identity);
+ CUresult nvk_graph_kernel_get_identity(CUcontext context, CUfunction function,
+                                        const void **identity);
+diff --git a/cuda/cuda_subset.c b/cuda/cuda_subset.c
+index e6b3556a..26b258c0 100644
+--- a/cuda/cuda_subset.c
++++ b/cuda/cuda_subset.c
+@@ -319,7 +319,11 @@ static int context_wait_mode(CUcontext context)
+         if (g_explicit_context && g_explicit_context->live &&
+             context_stack_contains(g_explicit_context))
+             active_contexts++;
+-        long logical_processors = sysconf(_SC_NPROCESSORS_ONLN);
++        /* Read once: this runs on every launch and every wait, and sysconf
++         * is a sysctl system call on macOS. */
++        static long logical_processors = 0;
++        if (logical_processors == 0)
++            logical_processors = sysconf(_SC_NPROCESSORS_ONLN);
+         if (logical_processors < 1)
+             logical_processors = 1;
+         return active_contexts > (unsigned long)logical_processors
+@@ -1607,7 +1611,18 @@ static CUresult read_kernel_resources(const uint8_t *image,
+         function->resource_values[CU_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES] = 0;
+         function->resource_status[CU_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES] = CUDA_SUCCESS;
+     } else if (section.type == 8 && section.size <= INT_MAX) {
+-        function->resource_values[CU_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES] = (int)section.size;
++        /* nvcc puts a 1 KiB system reservation at the start of every sm_90+
++         * kernel's .nv.shared section (sm_120 softmax: no __shared__ in the
++         * source, 1024 bytes here). CUDA's sharedSizeBytes leaves it out;
++         * counting it made llama.cpp's full 48 KiB opt-in request fail. The
++         * launch still sizes shared memory from the whole section. */
++        uint64_t static_bytes = section.size;
++        const unsigned image_sm = image_size >= 0x34
++            ? (unsigned)((image[0x30] | (image[0x31] << 8) | (image[0x32] << 16)) >> 8) & 0xffu
++            : 0;
++        if (image_sm >= 90 && static_bytes >= 1024)
++            static_bytes -= 1024;
++        function->resource_values[CU_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES] = (int)static_bytes;
+         function->resource_status[CU_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES] = CUDA_SUCCESS;
+     } else if (section.type == 8) {
+         return CUDA_ERROR_INVALID_IMAGE;
+@@ -1688,8 +1703,10 @@ static CUresult read_kernel_resources(const uint8_t *image,
+         int register_limited_threads = 0;
+         int compute_major = 0;
+         int compute_minor = 0;
+-        if (g_device.properties.vendorID != 0x10de ||
+-            g_device.properties.deviceID != 0x2206)
++        const unsigned target_sm = nvk_cuda_device_sm_named(
++            g_device.properties.vendorID, g_device.properties.deviceID,
++            g_device.properties.deviceName);
++        if (target_sm != 86 && target_sm != 89 && target_sm != 120)
+             result = CUDA_ERROR_NOT_SUPPORTED;
+         if (result == CUDA_SUCCESS)
+             result = cuDeviceGetAttribute(&compute_major,
+@@ -1699,7 +1716,10 @@ static CUresult read_kernel_resources(const uint8_t *image,
+             result = cuDeviceGetAttribute(&compute_minor,
+                                           CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR,
+                                           0);
+-        if (result == CUDA_SUCCESS && (compute_major != 8 || compute_minor != 6))
++        /* 8.6, 8.9 and 12.0 share 64K registers per SM, 255 per thread and
++         * the 256-register warp allocation unit modelled below. */
++        if (result == CUDA_SUCCESS &&
++            compute_major * 10 + compute_minor != (int)target_sm)
+             result = CUDA_ERROR_NOT_SUPPORTED;
+         if (result == CUDA_SUCCESS)
+             result = sm86_register_limited_max_threads(register_count,
+@@ -5913,7 +5933,8 @@ unsigned nvk_cuda_module_sm(void)
+     if (!atomic_load_explicit(&g_initialized, memory_order_acquire))
+         return NVK_CUDA_BUNDLED_SM;
+     const unsigned sm =
+-        nvk_cuda_device_sm(g_device.properties.vendorID, g_device.properties.deviceID);
++        nvk_cuda_device_sm_named(g_device.properties.vendorID, g_device.properties.deviceID,
++                                 g_device.properties.deviceName);
+     return sm ? sm : 86;
+ }
+ 
+@@ -6056,6 +6077,25 @@ static CUresult load_cubin_in_context(CUmodule *module, CUcontext context,
+                                error, sizeof(error)) != 0) {
+         fprintf(stderr, "cuda_subset: cubin load failed: %s\n",
+                 error[0] ? error : "unknown NVK backend error");
++        /* NVK_CUDA_DUMP_REJECTED=<dir> keeps every image the renderer
++         * refused, so a report can carry the exact cubin instead of only
++         * the Vulkan error code. */
++        const char *dump_dir = getenv("NVK_CUDA_DUMP_REJECTED");
++        if (dump_dir && dump_dir[0]) {
++            static _Atomic unsigned dump_index;
++            char dump_path[PATH_MAX];
++            const unsigned index = atomic_fetch_add(&dump_index, 1);
++            if (snprintf(dump_path, sizeof(dump_path), "%s/rejected-%d-%u.cubin",
++                         dump_dir, (int)getpid(), index) < (int)sizeof(dump_path)) {
++                FILE *dump = fopen(dump_path, "wb");
++                if (dump) {
++                    fwrite(import_image, 1, image_size, dump);
++                    fclose(dump);
++                    fprintf(stderr, "cuda_subset: rejected image saved to %s\n",
++                            dump_path);
++                }
++            }
++        }
+         free(created->import_image);
+         free(image_copy);
+         free(created);
+@@ -6497,8 +6537,14 @@ CUresult cuFuncSetAttribute(CUfunction function, CUfunction_attribute attribute,
+                                   0);
+     if (result != CUDA_SUCCESS)
+         return result;
+-    if (static_bytes > device_limit || value > device_limit - static_bytes)
++    if (static_bytes > device_limit || value > device_limit - static_bytes) {
++        /* NVK_CUDA_TRACE=1 names the numbers behind a refused opt-in, which
++         * otherwise surfaces only as cudaErrorInvalidValue in the caller. */
++        if (getenv("NVK_CUDA_TRACE"))
++            fprintf(stderr, "nvk-cuda: dynamic shared %d + static %d exceeds the %d-byte "
++                    "per-block opt-in limit\n", value, static_bytes, device_limit);
+         return CUDA_ERROR_INVALID_VALUE;
++    }
+     CUfunction live_function = find_live_function(function);
+     live_function->resource_values[attribute] = value;
+     live_function->resource_status[attribute] = CUDA_SUCCESS;
+@@ -6821,6 +6867,59 @@ static CUresult cu_launch_kernel_impl(
+         };
+         trace_info_pointer = &trace_info;
+     }
++    {
++        /* An SM on compute capability 8.6, 8.9 and 12.0 configures at most
++         * 100 KiB of shared memory, and NVK's QMD setup aborts the whole
++         * process (a Rust assert) when a launch asks for more. The request is
++         * the kernel's static .nv.shared (plus the sm_90+ system reservation,
++         * kept out of SHARED_SIZE_BYTES) and the dynamic bytes; refuse it here
++         * the way CUDA does instead. */
++        const unsigned launch_sm = nvk_cuda_device_sm_named(
++            g_device.properties.vendorID, g_device.properties.deviceID,
++            g_device.properties.deviceName);
++        const int static_known = live_function->resource_status[CU_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES] ==
++                                 CUDA_SUCCESS;
++        const uint64_t static_bytes = static_known
++            ? (uint64_t)live_function->resource_values[CU_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES] : 0;
++        const uint64_t reserved = launch_sm >= 90 ? 1024u : 0u;
++        if (!static_known && getenv("NVK_CUDA_TRACE"))
++            fprintf(stderr, "nvk-cuda: launch of %s with %u dynamic shared bytes, static size unknown\n",
++                    live_function->name, shared_memory_bytes);
++        if ((launch_sm == 86 || launch_sm == 89 || launch_sm == 120) &&
++            static_bytes + reserved + shared_memory_bytes > 100u * 1024u) {
++            if (getenv("NVK_CUDA_TRACE"))
++                fprintf(stderr, "nvk-cuda: launch needs %llu bytes of shared memory "
++                        "(static %llu + reserved %llu + dynamic %u), above the 102400 an SM holds\n",
++                        (unsigned long long)(static_bytes + reserved + shared_memory_bytes),
++                        (unsigned long long)static_bytes, (unsigned long long)reserved,
++                        shared_memory_bytes);
++            return CUDA_ERROR_INVALID_VALUE;
++        }
++    }
++    static int trace_launch = -1;
++    if (trace_launch < 0)
++        trace_launch = getenv("NVK_CUDA_TRACE_LAUNCH") != NULL;
++    if (trace_launch)
++        fprintf(stderr, "nvk-cuda launch: %.90s grid %ux%ux%u block %ux%ux%u static %d dynamic %u\n",
++                live_function->name, grid_x, grid_y, grid_z, block_x, block_y, block_z,
++                live_function->resource_status[CU_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES] == CUDA_SUCCESS
++                    ? live_function->resource_values[CU_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES] : -1,
++                shared_memory_bytes);
++    if (live_function->resource_status[CU_FUNC_ATTRIBUTE_MAX_THREADS_PER_BLOCK] == CUDA_SUCCESS &&
++        (uint64_t)block_x * block_y * block_z >
++            (uint64_t)live_function->resource_values[CU_FUNC_ATTRIBUTE_MAX_THREADS_PER_BLOCK]) {
++        /* A block that cannot fit on one SM (its register count times the
++         * thread count exceeds the register file) makes NVK's QMD setup
++         * compute zero resident blocks and abort the process. CUDA reports
++         * CUDA_ERROR_LAUNCH_OUT_OF_RESOURCES for it. */
++        if (getenv("NVK_CUDA_TRACE"))
++            fprintf(stderr, "nvk-cuda: %s: %u threads per block, the kernel fits %d "
++                    "(%d registers per thread)\n", live_function->name,
++                    block_x * block_y * block_z,
++                    live_function->resource_values[CU_FUNC_ATTRIBUTE_MAX_THREADS_PER_BLOCK],
++                    live_function->resource_values[CU_FUNC_ATTRIBUTE_NUM_REGS]);
++        return CUDA_ERROR_LAUNCH_OUT_OF_RESOURCES;
++    }
+     if (cuda_vk_launch_async(live_function->vk,
+                              grid_x, grid_y, grid_z,
+                              block_x, block_y, block_z,
+@@ -6842,6 +6941,134 @@ static CUresult cu_launch_kernel_impl(
+     return CUDA_SUCCESS;
+ }
+ 
++typedef struct NvkGraphRecording {
++    CUcontext context;
++    void *recording;
++    uint64_t last_serial;
++    unsigned char *signature;
++    size_t signature_size;
++} NvkGraphRecording;
++
++void nvk_cuda_graph_recording_free(void *cache)
++{
++    NvkGraphRecording *entry = cache;
++    if (!entry)
++        return;
++    if (entry->recording && entry->context && entry->context->live)
++        cuda_vk_graph_free(entry->context->vk, entry->recording, entry->last_serial);
++    free(entry->signature);
++    free(entry);
++}
++
++CUresult nvk_cuda_graph_launch_recorded(const NvkGraphLaunchKernel *kernels, size_t count,
++                                        CUstream stream, void **cache)
++{
++    static int enabled = -1;
++    if (enabled < 0) {
++        const char *text = getenv("NVK_CUDA_GRAPH_RECORD");
++        enabled = !(text && strcmp(text, "0") == 0);
++    }
++    if (!enabled || count == 0 || count > 65536)
++        return CUDA_ERROR_NOT_SUPPORTED;
++    CUcontext context;
++    CUresult result = require_initialized();
++    if (result == CUDA_SUCCESS)
++        result = current_context(&context);
++    if (result == CUDA_SUCCESS)
++        result = validate_stream_for_context(stream, context);
++    if (result != CUDA_SUCCESS)
++        return CUDA_ERROR_NOT_SUPPORTED;
++    CudaCaptureStream *capture = NULL;
++    if (nvk_graph_capture_target(context->handle, stream, &capture) != CUDA_SUCCESS || capture ||
++        cuda_vk_kernel_trace_enabled(context->vk))
++        return CUDA_ERROR_NOT_SUPPORTED;
++
++    /* The signature holds everything the recording baked in: each node's
++     * function, dimensions, shared memory and parameter values. */
++    size_t size = 0;
++    for (size_t i = 0; i < count; ++i) {
++        CUfunction live = find_live_function(kernels[i].function);
++        if (!live || !live->module->live || live->module->context != context ||
++            (live->parameter_count && !kernels[i].arguments))
++            return CUDA_ERROR_NOT_SUPPORTED;
++        size += sizeof(void *) + 7 * sizeof(unsigned);
++        for (uint32_t p = 0; p < live->parameter_count; ++p)
++            size += live->parameters[p].size;
++    }
++    unsigned char *signature = malloc(size ? size : 1);
++    if (!signature)
++        return CUDA_ERROR_NOT_SUPPORTED;
++    unsigned char *cursor = signature;
++    for (size_t i = 0; i < count; ++i) {
++        const NvkGraphLaunchKernel *k = &kernels[i];
++        CUfunction live = find_live_function(k->function);
++        const unsigned dims[7] = {k->grid[0], k->grid[1], k->grid[2],
++                                  k->block[0], k->block[1], k->block[2], k->shared};
++        memcpy(cursor, &live, sizeof(void *)); cursor += sizeof(void *);
++        memcpy(cursor, dims, sizeof(dims)); cursor += sizeof(dims);
++        for (uint32_t p = 0; p < live->parameter_count; ++p) {
++            memcpy(cursor, k->arguments[p], live->parameters[p].size);
++            cursor += live->parameters[p].size;
++        }
++    }
++
++    NvkGraphRecording *entry = *cache;
++    char error[512] = {0};
++    if (!entry || entry->context != context || entry->signature_size != size ||
++        memcmp(entry->signature, signature, size) != 0) {
++        if (entry) {
++            nvk_cuda_graph_recording_free(entry);
++            *cache = NULL;
++        }
++        CudaVkGraphKernel *vk_kernels = calloc(count, sizeof(*vk_kernels));
++        if (!vk_kernels) {
++            free(signature);
++            return CUDA_ERROR_NOT_SUPPORTED;
++        }
++        for (size_t i = 0; i < count; ++i) {
++            CUfunction live = find_live_function(kernels[i].function);
++            vk_kernels[i] = (CudaVkGraphKernel){
++                .function = live->vk,
++                .grid = {kernels[i].grid[0], kernels[i].grid[1], kernels[i].grid[2]},
++                .block = {kernels[i].block[0], kernels[i].block[1], kernels[i].block[2]},
++                .shared = kernels[i].shared,
++                .parameter_count = live->parameter_count,
++                .params = (const void *const *)kernels[i].arguments,
++            };
++        }
++        void *recording = NULL;
++        int recorded = cuda_vk_graph_record(context->vk, vk_kernels, count, &recording,
++                                            error, sizeof(error));
++        free(vk_kernels);
++        if (recorded != 0) {
++            free(signature);
++            return CUDA_ERROR_NOT_SUPPORTED;
++        }
++        entry = calloc(1, sizeof(*entry));
++        if (!entry) {
++            cuda_vk_graph_free(context->vk, recording, 0);
++            free(signature);
++            return CUDA_ERROR_NOT_SUPPORTED;
++        }
++        entry->context = context;
++        entry->recording = recording;
++        entry->signature = signature;
++        entry->signature_size = size;
++        *cache = entry;
++    } else {
++        free(signature);
++    }
++    uint64_t serial = 0;
++    if (cuda_vk_graph_execute(context->vk, entry->recording, &serial, error, sizeof(error)) != 0) {
++        fprintf(stderr, "cuda_subset: graph launch failed: %s\n",
++                error[0] ? error : "unknown NVK backend error");
++        return CUDA_ERROR_UNKNOWN;
++    }
++    entry->last_serial = serial;
++    record_stream_operation(context, stream, serial);
++    return CUDA_SUCCESS;
++}
++
+ CUresult nvk_cuda_launch_kernel_with_cbid(
+     uint32_t cbid, CUfunction function,
+     unsigned int grid_x, unsigned int grid_y, unsigned int grid_z,
+@@ -7239,6 +7466,7 @@ static const char *error_name(CUresult error)
+     case CUDA_ERROR_HOST_MEMORY_NOT_REGISTERED: return "CUDA_ERROR_HOST_MEMORY_NOT_REGISTERED";
+     case CUDA_ERROR_NOT_PERMITTED: return "CUDA_ERROR_NOT_PERMITTED";
+     case CUDA_ERROR_NOT_SUPPORTED: return "CUDA_ERROR_NOT_SUPPORTED";
++    case CUDA_ERROR_LAUNCH_OUT_OF_RESOURCES: return "CUDA_ERROR_LAUNCH_OUT_OF_RESOURCES";
+     case CUDA_ERROR_ILLEGAL_STATE: return "CUDA_ERROR_ILLEGAL_STATE";
+     case CUDA_ERROR_STREAM_CAPTURE_UNSUPPORTED: return "CUDA_ERROR_STREAM_CAPTURE_UNSUPPORTED";
+     case CUDA_ERROR_STREAM_CAPTURE_INVALIDATED: return "CUDA_ERROR_STREAM_CAPTURE_INVALIDATED";
+@@ -7279,6 +7507,7 @@ static const char *error_description(CUresult error)
+     case CUDA_ERROR_HOST_MEMORY_NOT_REGISTERED: return "the host pointer is not the base of a registered host range";
+     case CUDA_ERROR_NOT_PERMITTED: return "the requested CUDA Driver API operation is not permitted";
+     case CUDA_ERROR_NOT_SUPPORTED: return "the requested CUDA Driver API operation is outside the implemented subset";
++    case CUDA_ERROR_LAUNCH_OUT_OF_RESOURCES: return "too many resources requested for launch";
+     case CUDA_ERROR_ILLEGAL_STATE: return "the operation is not valid in the current state";
+     case CUDA_ERROR_STREAM_CAPTURE_UNSUPPORTED: return "the operation is unsupported during stream capture";
+     case CUDA_ERROR_STREAM_CAPTURE_INVALIDATED: return "an error invalidated the active stream capture";
+diff --git a/cuda/cuda_subset.h b/cuda/cuda_subset.h
+index 252cfbf7..1eeb233d 100644
+--- a/cuda/cuda_subset.h
++++ b/cuda/cuda_subset.h
+@@ -629,6 +629,7 @@ enum {
+     CUDA_ERROR_LOSSY_QUERY = 402,
+     CUDA_ERROR_NOT_FOUND = 500,
+     CUDA_ERROR_NOT_READY = 600,
++    CUDA_ERROR_LAUNCH_OUT_OF_RESOURCES = 701,
+     CUDA_ERROR_HOST_MEMORY_ALREADY_REGISTERED = 712,
+     CUDA_ERROR_HOST_MEMORY_NOT_REGISTERED = 713,
+     CUDA_ERROR_PRIMARY_CONTEXT_ACTIVE = 708,
+diff --git a/cuda/device_info.c b/cuda/device_info.c
+index 276e92b1..466cc4b9 100644
+--- a/cuda/device_info.c
++++ b/cuda/device_info.c
+@@ -66,12 +66,24 @@ CUresult cuDeviceGetUuid_v2(CUuuid *uuid, CUdevice device)
+     return cuDeviceGetUuid(uuid, device);
+ }
+ 
++/* Consumer compute capability (8.6, 8.9 or 12.0) for the limits below,
++ * or 0 for any device these tables do not describe. */
++static unsigned
++geforce_sm(const VkPhysicalDeviceProperties *properties)
++{
++    const unsigned sm = nvk_cuda_device_sm_named(properties->vendorID,
++                                                 properties->deviceID,
++                                                 properties->deviceName);
++    return sm == 86 || sm == 89 || sm == 120 ? sm : 0;
++}
++
+ static CUresult
+ compute_capability(const VkPhysicalDeviceProperties *properties,
+                    int *major,
+                    int *minor)
+ {
+-    const unsigned sm = nvk_cuda_device_sm(properties->vendorID, properties->deviceID);
++    const unsigned sm = nvk_cuda_device_sm_named(properties->vendorID, properties->deviceID,
++                                 properties->deviceName);
+     if (!sm)
+         return CUDA_ERROR_NOT_SUPPORTED;
+ 
+@@ -207,9 +219,10 @@ cuDeviceGetAttribute(int *value, CUdevice_attribute attribute, CUdevice device)
+         *value = 0;
+         return CUDA_SUCCESS;
+     case CU_DEVICE_ATTRIBUTE_SINGLE_TO_DOUBLE_PRECISION_PERF_RATIO:
+-        if (properties.vendorID != 0x10de || properties.deviceID != 0x2206)
++        if (!geforce_sm(&properties))
+             return CUDA_ERROR_NOT_SUPPORTED;
+-        /* GA102's official whitepaper specifies FP64 at 1/64 of FP32. */
++        /* The GA10x, AD10x and GB20x whitepapers all specify GeForce FP64 at
++         * 1/64 of FP32. */
+         *value = 64;
+         return CUDA_SUCCESS;
+     case CU_DEVICE_ATTRIBUTE_MAX_THREADS_PER_BLOCK:
+@@ -239,7 +252,8 @@ cuDeviceGetAttribute(int *value, CUdevice_attribute attribute, CUdevice device)
+     case CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN: {
+         const unsigned sm = nvk_cuda_device_sm(properties.vendorID, properties.deviceID);
+         const uint32_t optin_limit =
+-            nvk_cuda_device_optin_shared_limit(sm, limits->maxComputeSharedMemorySize);
++            nvk_cuda_device_optin_shared_limit(sm,
++                nvk_cuda_shared_launch_limit(limits->maxComputeSharedMemorySize));
+         if (!optin_limit)
+             return CUDA_ERROR_NOT_SUPPORTED;
+         *value = (int)optin_limit;
+@@ -460,12 +474,17 @@ nvkCuDeviceGetRuntimeProperties(struct cudaDeviceProp *output, int device)
+      * shared with cudaDevAttrCooperativeLaunch. */
+     properties.cooperativeLaunch = 0;
+     properties.memoryPoolsSupported = 1;
+-    if (vk_properties.deviceID == 0x2206) {
++    const unsigned geforce = geforce_sm(&vk_properties);
++    if (geforce) {
++        /* CUDA Programming Guide, compute capability table: 8.6, 8.9 and
++         * 12.0 share the register file, thread and shared-memory limits per
++         * SM and differ only in resident blocks per SM (16, 24, 32). */
+         properties.regsPerBlock = 65536;
+         properties.regsPerMultiprocessor = 65536;
+         properties.maxThreadsPerMultiProcessor = 1536;
+         properties.sharedMemPerMultiprocessor = 100u * 1024u;
+-        properties.maxBlocksPerMultiProcessor = 16;
++        properties.maxBlocksPerMultiProcessor =
++            geforce == 86 ? 16 : geforce == 89 ? 24 : 32;
+         /* NVK exposes no extra per-block shared-memory reservation to the
+          * Runtime. Per-block opt-in remains capped by this backend's current
+          * launch limit, reported in sharedMemPerBlock. */
+diff --git a/cuda/device_target.h b/cuda/device_target.h
+index deaba5de..7dff5407 100644
+--- a/cuda/device_target.h
++++ b/cuda/device_target.h
+@@ -2,6 +2,7 @@
+ #define NVK_CUDA_DEVICE_TARGET_H
+ 
+ #include <stdint.h>
++#include <string.h>
+ 
+ /* NVIDIA publishes distinct PCI IDs for the supported board variants. */
+ static inline unsigned nvk_cuda_device_sm(uint32_t vendor, uint32_t device)
+@@ -30,4 +31,33 @@ static inline uint32_t nvk_cuda_device_optin_shared_limit(
+     return backend_limit < architectural_limit ? backend_limit : architectural_limit;
+ }
+ 
++/* NVK names every device "<marketing name> (NVK <chip>)", for example
++ * "NVIDIA GeForce RTX 5060 (NVK GB206)". The chip family fixes the compute
++ * capability, so boards missing from the PCI table above (other RTX 5060
++ * variants such as 10de:2d05, RTX 5070/5090, other GA10x/AD10x boards)
++ * still resolve without a new release. */
++static inline unsigned nvk_cuda_chip_sm(const char *name)
++{
++    const char *chip = name ? strstr(name, "(NVK ") : NULL;
++    if (!chip)
++        return 0;
++    chip += 5;
++    if (!strncmp(chip, "GA10", 4))
++        return chip[4] == '0' ? 80 : 86;
++    if (!strncmp(chip, "AD10", 4))
++        return 89;
++    if (!strncmp(chip, "GB20", 4))
++        return 120;
++    return 0;
++}
++
++static inline unsigned nvk_cuda_device_sm_named(uint32_t vendor, uint32_t device,
++                                                const char *name)
++{
++    if (vendor != 0x10de)
++        return 0;
++    const unsigned sm = nvk_cuda_device_sm(vendor, device);
++    return sm ? sm : nvk_cuda_chip_sm(name);
++}
++
+ #endif
+diff --git a/cuda/inference/install.sh b/cuda/inference/install.sh
+old mode 100755
+new mode 100644
+diff --git a/cuda/kernels/compile-cu-object.sh b/cuda/kernels/compile-cu-object.sh
+index 66c09459..e05e97bd 100755
+--- a/cuda/kernels/compile-cu-object.sh
++++ b/cuda/kernels/compile-cu-object.sh
+@@ -440,6 +440,84 @@ if ((HAS_DEVICE_ENTRY)); then
+     [[ -x "$PTXJIT" ]] || fail "device entries require executable PTXJIT: $PTXJIT"
+     [[ -x "$MAKE_NVFATBIN" ]] || fail "device entries require executable MAKE_NVFATBIN: $MAKE_NVFATBIN"
+ 
++    # A kernel without __launch_bounds__ must still launch with 1024 threads, as
++    # CUDA code assumes. NVIDIA's compiler stays within 64 registers for those;
++    # this LLVM path did not (rms_norm_mul_rope_f32<1024> used 70, so only 896
++    # threads fit and NVK aborted the launch). Each entry without its own
++    # .maxntid/.reqntid/.maxnreg gets ".maxntid 1024, 1, 1", which bounds only
++    # that kernel; tuned kernels keep their declared bounds.
++    # NVK_CUDA_DEFAULT_MAXNTID=0 leaves the PTX unchanged.
++    if [[ "${NVK_CUDA_DEFAULT_MAXNTID:-1024}" != 0 ]]; then
++        python3 - "$WORK_DIR/device.ptx" "${NVK_CUDA_DEFAULT_MAXNTID:-1024}" <<'PY'
++import os
++import sys
++
++path, threads = sys.argv[1], int(sys.argv[2])
++lines = open(path, encoding="utf-8").read().split("\n")
++out = []
++in_entry_header = False
++after_params = False
++has_bounds = False
++added = 0
++for line in lines:
++    stripped = line.strip()
++    if not in_entry_header and (stripped.startswith(".entry ") or " .entry " in f" {stripped}"):
++        in_entry_header, after_params, has_bounds = True, False, False
++    elif in_entry_header:
++        if stripped.startswith(")"):
++            after_params = True
++        elif after_params and stripped.startswith((".maxntid", ".reqntid", ".maxnreg")):
++            has_bounds = True
++        elif after_params and stripped == "{":
++            if not has_bounds:
++                out.append(f".maxntid {threads}, 1, 1")
++                added += 1
++            in_entry_header = False
++    out.append(line)
++temporary = path + ".maxntid"
++with open(temporary, "w", encoding="utf-8") as handle:
++    handle.write("\n".join(out))
++os.replace(temporary, path)
++print(f"Bounded {added} kernel entries without launch bounds to {threads} threads")
++PY
++    fi
++    # Read-only weight loads. NVIDIA's compiler sends loads through a
++    # const __restrict__ pointer down the non-coherent read-only path
++    # (ld.global.nc); this LLVM path emitted plain ld.global for the
++    # quantized matrix-vector kernels. Entries whose mangled name matches
++    # NVK_CUDA_NC_ENTRIES (a Python regex) get every global load marked .nc.
++    # Only name kernels that never write memory they read in the same launch.
++    if [[ -n "${NVK_CUDA_NC_ENTRIES:-}" ]]; then
++        python3 - "$WORK_DIR/device.ptx" "$NVK_CUDA_NC_ENTRIES" <<'PY'
++import os
++import re
++import sys
++
++path, pattern = sys.argv[1], re.compile(sys.argv[2])
++lines = open(path, encoding="utf-8").read().split("\n")
++load = re.compile(r"\bld\.global\.(?!nc\.)")
++inside = False
++entries = changed = 0
++for index, line in enumerate(lines):
++    stripped = line.strip()
++    if stripped.startswith(".entry ") or " .entry " in f" {stripped}":
++        name = stripped.split(".entry ", 1)[1].split("(")[0].strip()
++        inside = bool(pattern.search(name))
++        entries += inside
++    elif inside and stripped == "}" and not line.startswith((" ", "\t")):
++        inside = False
++    elif inside:
++        new, count = load.subn("ld.global.nc.", line)
++        if count:
++            lines[index] = new
++            changed += count
++temporary = path + ".nc"
++with open(temporary, "w", encoding="utf-8") as handle:
++    handle.write("\n".join(lines))
++os.replace(temporary, path)
++print(f"Read-only loads: {changed} in {entries} entries matching {pattern.pattern}")
++PY
++    fi
+     "$PTXJIT" "${PTXJIT_ARCH_FLAGS[@]}" \
+         "$NVJITLINK" "$WORK_DIR/device.ptx" "$WORK_DIR/$DEVICE_CUBIN_NAME"
+     MODULE_NAME="$(basename -- "${SOURCE_PATH%.cu}")"
+diff --git a/cuda/kernels/cublaslt/gemm_batched_ptrarray.cu b/cuda/kernels/cublaslt/gemm_batched_ptrarray.cu
+index 69da8440..d546d9f7 100644
+--- a/cuda/kernels/cublaslt/gemm_batched_ptrarray.cu
++++ b/cuda/kernels/cublaslt/gemm_batched_ptrarray.cu
+@@ -47,3 +47,105 @@ nvk_cublas_gemm_batched_ptrarray(
+     }
+     nvk_gemm_store(c, c_index, params.output_type, result);
+ }
++
++/*
++ * Tiled form of the same GEMM, chosen by the host when the module has it.
++ * The per-element kernel above re-read A and B from global memory for every
++ * output and ran llama.cpp's attention products (cublasGemmBatchedEx, no
++ * flash attention) at ~0.14 TFLOP/s on an RTX 5060: 83% of a 604-token
++ * prompt. Each 256-thread block here computes a 64x64 tile of one batch
++ * entry from 16-deep shared-memory slices, 4x4 outputs per thread. Loads
++ * walk the contiguous axis of each operand (it differs by op_a/op_b), and
++ * arithmetic, types and the alpha/beta epilogue are those of the kernel above.
++ * Grid: (ceil(m/64), ceil(n/64), batch_count), block: 256.
++ */
++/* Built without the CUDA headers (-nocudainc): spell the attributes directly. */
++#define NVK_SHARED __attribute__((shared))
++#define NVK_LAUNCH_BOUNDS_256 __attribute__((launch_bounds(256)))
++#define nvk_block_sync() __nvvm_barrier_sync(0)
++#define NVK_TILE_M 64
++#define NVK_TILE_N 64
++#define NVK_TILE_K 16
++
++extern "C" __global__ void NVK_LAUNCH_BOUNDS_256
++nvk_cublas_gemm_batched_ptrarray_tiled(
++    nvk_cublas_gemm_batched_ptrarray_params params)
++{
++    NVK_SHARED float a_tile[NVK_TILE_K][NVK_TILE_M + 4];
++    NVK_SHARED float b_tile[NVK_TILE_K][NVK_TILE_N + 4];
++    const uint32_t batch = blockIdx.z;
++    const uint32_t row0 = blockIdx.x * NVK_TILE_M;
++    const uint32_t col0 = blockIdx.y * NVK_TILE_N;
++    const uint32_t tid = threadIdx.x;
++    const uint32_t thread_row = (tid / 16u) * 4u;
++    const uint32_t thread_col = (tid % 16u) * 4u;
++    if (batch >= params.batch_count)
++        return;
++    const uint64_t a = ((const uint64_t *)(uintptr_t)params.a_array)[batch];
++    const uint64_t b = ((const uint64_t *)(uintptr_t)params.b_array)[batch];
++    const uint64_t c = ((const uint64_t *)(uintptr_t)params.c_array)[batch];
++
++    float acc[4][4];
++    for (int i = 0; i < 4; ++i)
++        for (int j = 0; j < 4; ++j)
++            acc[i][j] = 0.0f;
++
++    if (params.alpha != 0.0f && params.k != 0) {
++        for (uint32_t k0 = 0; k0 < params.k; k0 += NVK_TILE_K) {
++            for (uint32_t i = tid; i < NVK_TILE_M * NVK_TILE_K; i += 256u) {
++                /* op_a == 0: rows are contiguous; op_a != 0: k is contiguous. */
++                const uint32_t r = params.op_a == 0 ? i % NVK_TILE_M : i / NVK_TILE_K;
++                const uint32_t kk = params.op_a == 0 ? i / NVK_TILE_M : i % NVK_TILE_K;
++                const uint64_t row = row0 + r, inner = k0 + kk;
++                float value = 0.0f;
++                if (row < params.m && inner < params.k)
++                    value = nvk_gemm_load(a, params.op_a == 0 ? row + inner * params.lda
++                                                              : inner + row * params.lda,
++                                          params.input_type);
++                a_tile[kk][r] = value;
++            }
++            for (uint32_t i = tid; i < NVK_TILE_K * NVK_TILE_N; i += 256u) {
++                /* op_b == 0: k is contiguous; op_b != 0: columns are contiguous. */
++                const uint32_t kk = params.op_b == 0 ? i % NVK_TILE_K : i / NVK_TILE_N;
++                const uint32_t cc = params.op_b == 0 ? i / NVK_TILE_K : i % NVK_TILE_N;
++                const uint64_t col = col0 + cc, inner = k0 + kk;
++                float value = 0.0f;
++                if (col < params.n && inner < params.k)
++                    value = nvk_gemm_load(b, params.op_b == 0 ? inner + col * params.ldb
++                                                              : col + inner * params.ldb,
++                                          params.input_type);
++                b_tile[kk][cc] = value;
++            }
++            nvk_block_sync();
++            for (uint32_t kk = 0; kk < NVK_TILE_K; ++kk) {
++                float av[4], bv[4];
++                for (int i = 0; i < 4; ++i)
++                    av[i] = a_tile[kk][thread_row + i];
++                for (int j = 0; j < 4; ++j)
++                    bv[j] = b_tile[kk][thread_col + j];
++                for (int i = 0; i < 4; ++i)
++                    for (int j = 0; j < 4; ++j)
++                        acc[i][j] = nvk_gemm_fma(av[i], bv[j], acc[i][j]);
++            }
++            nvk_block_sync();
++        }
++    }
++
++    for (int i = 0; i < 4; ++i) {
++        const uint64_t row = row0 + thread_row + i;
++        if (row >= params.m)
++            continue;
++        for (int j = 0; j < 4; ++j) {
++            const uint64_t col = col0 + thread_col + j;
++            if (col >= params.n)
++                continue;
++            const uint64_t c_index = row + col * params.ldc;
++            float result = params.alpha * acc[i][j];
++            if (params.beta != 0.0f) {
++                const float old_c = nvk_gemm_load(c, c_index, params.output_type);
++                result = nvk_gemm_fma(params.beta, old_c, result);
++            }
++            nvk_gemm_store(c, c_index, params.output_type, result);
++        }
++    }
++}
+diff --git a/cuda/runtime_api.c b/cuda/runtime_api.c
+index e78af3a5..836448cc 100644
+--- a/cuda/runtime_api.c
++++ b/cuda/runtime_api.c
+@@ -1,4 +1,6 @@
+ #include "include/cuda_runtime_api.h"
++#include <stdio.h>
++#include <stdlib.h>
+ #include "include/cuda_profiler_api.h"
+ 
+ #include "cuda_subset.h"
+@@ -134,8 +136,39 @@ static cudaError_t query_function_attributes(CUfunction function, void *destinat
+          * default; the individual Driver query reports NOT_SUPPORTED. */
+         if (attr == CU_FUNC_ATTRIBUTE_CACHE_MODE_CA && result == CUDA_ERROR_NOT_SUPPORTED)
+             continue;
+-        if (result != CUDA_SUCCESS)
++        /* Kernels built by LLVM can lack the version records the Driver
++         * query reads. CUB asks cudaFuncGetAttributes for ptxVersion to pick
++         * its tuning, and the whole call failed (llama.cpp's large ARGSORT).
++         * The device's compute capability is the version such a kernel was
++         * built for here. */
++        /* The constant-bank and local-memory sizes are informational in
++         * cudaFuncAttributes; when the image does not record them, report
++         * none rather than fail the query. CUB depends on this call, and so
++         * does ggml's softmax shared-memory setup (the RTX 5060 package
++         * stopped at warmup on LOCAL_SIZE_BYTES). Launches size local memory
++         * from the kernel image, not from this value. */
++        if ((attr == CU_FUNC_ATTRIBUTE_CONST_SIZE_BYTES ||
++             attr == CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES) && result == CUDA_ERROR_NOT_SUPPORTED) {
++            values[attr] = 0;
++            continue;
++        }
++        if ((attr == CU_FUNC_ATTRIBUTE_PTX_VERSION || attr == CU_FUNC_ATTRIBUTE_BINARY_VERSION) &&
++            result == CUDA_ERROR_NOT_SUPPORTED) {
++            int major = 0, minor = 0;
++            if (cuDeviceGetAttribute(&major, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR, 0) ==
++                    CUDA_SUCCESS &&
++                cuDeviceGetAttribute(&minor, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR, 0) ==
++                    CUDA_SUCCESS) {
++                values[attr] = major * 10 + minor;
++                continue;
++            }
++        }
++        if (result != CUDA_SUCCESS) {
++            if (getenv("NVK_CUDA_TRACE"))
++                fprintf(stderr, "nvk-cuda: cudaFuncGetAttributes: attribute %d failed (%d)\n",
++                        attr, (int)result);
+             return from_driver(result);
++        }
+     }
+ 
+     /* GA102 has no thread-block cluster configuration. The unconfigured
+diff --git a/cuda/runtime_occupancy.c b/cuda/runtime_occupancy.c
+index 0b294633..18eaa25d 100644
+--- a/cuda/runtime_occupancy.c
++++ b/cuda/runtime_occupancy.c
+@@ -164,7 +164,13 @@ static cudaError_t compute_occupancy(CUfunction function, void *opaque)
+     result = nvkCuDeviceGetRuntimeProperties(&device, 0);
+     if (result != CUDA_SUCCESS)
+         return nvkCudaRuntimeFromDriver(result);
+-    if (device.major != 8 || device.minor != 6 ||
++    /* The register, warp and shared-memory carve-out rules modelled here are
++     * the same for compute capability 8.6, 8.9 and 12.0 (CUDA Programming
++     * Guide, compute capability table); only the resident block limit differs
++     * and comes from the device (16, 24, 32). llama.cpp's flash-attention
++     * launch asks for occupancy and failed on every RTX 5060 without this. */
++    const int compute = device.major * 10 + device.minor;
++    if ((compute != 86 && compute != 89 && compute != 120) ||
+         device.maxThreadsPerBlock <= 0 ||
+         device.maxThreadsPerMultiProcessor != NVK_SM86_MAX_WARPS * NVK_SM86_WARP_SIZE ||
+         device.regsPerBlock <= 0 || device.regsPerMultiprocessor != 65536 ||
+@@ -220,8 +226,10 @@ static cudaError_t compute_occupancy(CUfunction function, void *opaque)
+         active_blocks = shared_limit;
+     if (warp_limit < active_blocks)
+         active_blocks = warp_limit;
+-    if (NVK_SM86_MAX_BLOCKS < active_blocks)
+-        active_blocks = NVK_SM86_MAX_BLOCKS;
++    const int max_blocks = device.maxBlocksPerMultiProcessor > 0
++        ? device.maxBlocksPerMultiProcessor : NVK_SM86_MAX_BLOCKS;
++    if (max_blocks < active_blocks)
++        active_blocks = max_blocks;
+     request->active_blocks = active_blocks;
+     return cudaSuccess;
+ }
+diff --git a/cuda/tests/ggml-graph/build-backend.cmake b/cuda/tests/ggml-graph/build-backend.cmake
+index d45cf167..6d34906f 100644
+--- a/cuda/tests/ggml-graph/build-backend.cmake
++++ b/cuda/tests/ggml-graph/build-backend.cmake
+@@ -74,9 +74,18 @@ endif()
+ 
+ get_directory_property(defs COMPILE_DEFINITIONS)
+ list(TRANSFORM defs PREPEND "-D")
+-set(compile_flags -O2 -DNDEBUG -DGGML_BACKEND_DL -DGGML_CUDA_NO_VMM -DGGML_CUDA_NO_FA
++# Keep build-machine paths out of the binary (assert and __FILE__ strings).
++set(compile_flags -O2 -DNDEBUG -DGGML_BACKEND_DL -DGGML_CUDA_NO_VMM
++    "-ffile-prefix-map=${GGML_SOURCE_DIR}=ggml" "-ffile-prefix-map=${CMAKE_BINARY_DIR}=build"
+     -DGGML_CUDA_NO_PEER_COPY ${defs} -I "${GGML_SOURCE_DIR}/include" -I "${GGML_SOURCE_DIR}/src"
+     -I "${cuda_src}" -I "${NVML_INCLUDE}" -I "${CUBLAS_INCLUDE}")
++# The flash-attention instances above are always compiled; this only decides
++# whether ggml may select them. They are what speculative block drafters such
++# as DFlash require (-fa on).
++option(GGML_CUDA_FA "Let ggml select the compiled flash-attention kernels" OFF)
++if(NOT GGML_CUDA_FA)
++    list(APPEND compile_flags -DGGML_CUDA_NO_FA)
++endif()
+ option(GGML_CUDA_GRAPHS "Enable the upstream CUDA Graph execution path" OFF)
+ if(GGML_CUDA_GRAPHS)
+     list(APPEND compile_flags -DGGML_CUDA_USE_GRAPHS)
+diff --git a/cuda/tests/ggml-graph/build-cuda-max-allocation-adapter.sh b/cuda/tests/ggml-graph/build-cuda-max-allocation-adapter.sh
+index 734bf205..21c2395e 100755
+--- a/cuda/tests/ggml-graph/build-cuda-max-allocation-adapter.sh
++++ b/cuda/tests/ggml-graph/build-cuda-max-allocation-adapter.sh
+@@ -142,6 +142,14 @@ try:
+ except FileNotFoundError:
+     pass
+ os.symlink(target, temporary)
++# Ninja creates an output's parent directory before running the rule, so the
++# first build finds `current` as an empty real directory, which a symlink
++# cannot replace. An empty directory carries nothing to lose.
++if destination.is_dir() and not destination.is_symlink():
++    try:
++        destination.rmdir()
++    except OSError:
++        pass
+ os.replace(temporary, destination)
+ PY
+ 

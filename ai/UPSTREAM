@@ -1,0 +1,10 @@
+# Upstream for the bundled Local AI package. Hackintosh-cuda is written and owned by GeekAudio;
+# NullMoth maintains this bundled copy for the driver with his permission.
+name=Hackintosh-cuda
+author=GeekAudio
+repository=https://github.com/GeekAudio/Hackintosh-cuda
+license=PolyForm Noncommercial License 1.0.0
+commit=27414da83bb67974f0cf68a9b2d11ed122fa5f27
+release=v0.2.4
+release_zip=Hackintosh-cuda-v0.2.4.zip (GitHub release v0.2.4)
+bundle_version=v3.3.0

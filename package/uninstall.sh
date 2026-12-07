@@ -7,7 +7,7 @@ PATH=/usr/bin:/bin:/usr/sbin:/sbin; export PATH
 # the NVIDIA driver and the audio driver it carries (install.sh puts NMXAudio in on macOS 26). The AMD/Intel GPU and
 # NPU drivers are separate products with their own uninstallers, and removing another product's kext from this one
 # would take out a driver the user still wants.
-KEXTS="NVRM NVAccel NVRMFB NVRMAGDC NVPrimarySelector NMXAudio NMIntelFB NMGopFB"; EXT=/Library/Extensions; GB=/Library/GPUBundles
+KEXTS="NVRM NVAccel NVRMFB NVRMAGDC NVPrimarySelector NMXAudio NMIntelFB NMGopFB NMTrustList"; EXT=/Library/Extensions; GB=/Library/GPUBundles
 KC=/Library/KernelCollections/AuxiliaryKernelExtensions.kc
 K=/System/Library/Kernels/kernel
 KARG=(--allow-missing-kdk); [ -f "$K" ] && KARG+=(--kernel "$K")   # without a matching Kernel Debug Kit, kmutil needs --allow-missing-kdk
@@ -25,6 +25,41 @@ rollback_removal() {
   if [ -e "$RB/AuxiliaryKernelExtensions.kc" ]; then cp -p "$RB/AuxiliaryKernelExtensions.kc" "$KC" || failed=1
   else rm -f "$KC" || failed=1; fi
   return "$failed"
+}
+# ours_listed INSPECT-TEXT: the first kext this removal takes out that a collection still lists. Other NullMoth kexts
+# (the Ryzen power kext, the AMD/Intel driver, an older-card kit's bridge) are separate products that stay; a check for
+# any com.nullmoth name stopped every removal on a Mac that had one of them.
+ours_listed() {
+  local k id
+  for k in $KEXTS; do
+    id=com.nullmoth.$k; [ "$k" != NVPrimarySelector ] || id=org.hackintosh.experimental.NVPrimarySelector
+    if printf '%s\n' "$1" | grep -Fwq -- "$id"; then echo "$id"; return 0; fi
+  done
+  return 1
+}
+# kexts_lost OLD-COLLECTION NEW-INSPECT-TEXT: the path of every kext in $EXT whose bundle id the old collection held and
+# the new one lacks. From a repository alone kmutil leaves out kexts with Apple identifiers (measured on macOS 26.7.1),
+# which is what the older-card kits install: without this, an install or removal here took that card's driver away.
+kexts_lost() {
+  local old x id
+  [ -f "$1" ] || return 0
+  old=$(kmutil inspect -a x86_64 -A "$1" 2>/dev/null) || return 0
+  for x in "$EXT"/*.kext; do
+    [ -f "$x/Contents/Info.plist" ] || continue
+    id=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$x/Contents/Info.plist" 2>/dev/null) || continue
+    [ -n "$id" ] || continue
+    printf '%s\n' "$old" | grep -Fwq -- "$id" || continue
+    printf '%s\n' "$2" | grep -Fwq -- "$id" || printf '%s\n' "$x"
+  done
+}
+# others_lost OLD-KC INSPECT-TEXT: kexts_lost without the kexts this removal takes out (those are meant to go).
+others_lost() {
+  local x n
+  kexts_lost "$1" "$2" | while IFS= read -r x; do
+    [ -n "$x" ] || continue
+    n=$(basename "$x" .kext); if [[ " $KEXTS " == *" $n "* ]]; then continue; fi
+    printf '%s\n' "$x"
+  done
 }
 die() {
   echo "STOP: $*" >&2
@@ -71,7 +106,35 @@ else
   kmutil create -n aux --volume-root / ${KARG[@]+"${KARG[@]}"} -B $KB -S $KS --repository "$RB/repo" -A "$NEWKC" -z >/dev/null 2>&1 || die "kmutil could not rebuild the collection"
   [ -s "$NEWKC" ] || die "kmutil produced no removal collection"
   INS=$(kmutil inspect -a x86_64 -A "$NEWKC" 2>/dev/null) || die "cannot inspect the removal collection"
-  printf '%s\n' "$INS" | grep -Eq 'com\.nullmoth|org\.hackintosh\.experimental\.NVPrimarySelector' && die "the removal collection still lists the NVIDIA driver or selector"
+  l=$(ours_listed "$INS") && die "the removal collection still lists $l"
+  # A build from the folder alone can leave out kexts with Apple identifiers (an older-card kit's drivers). When it left
+  # out a kext that is not part of this removal, a second build names every remaining kext; it is used only when it
+  # holds more of what the collection in place loads, and none of what this removal takes out.
+  # SECOND-BUILD-BEGIN
+  LOST=$(others_lost "$KC" "$INS")
+  if [ -n "$LOST" ]; then
+    PARGS=(); for x in "$RB/repo"/*.kext; do [ -d "$x" ] && PARGS+=(-p "$x"); done
+    rm -f "$NEWKC.all"
+    if kmutil create -n aux --volume-root / ${KARG[@]+"${KARG[@]}"} -B $KB -S $KS --repository "$RB/repo" ${PARGS[@]+"${PARGS[@]}"} -A "$NEWKC.all" -z >/dev/null 2>&1 \
+       && [ -s "$NEWKC.all" ] && INS2=$(kmutil inspect -a x86_64 -A "$NEWKC.all" 2>/dev/null) && ! ours_listed "$INS2" >/dev/null \
+       && [ "$(others_lost "$KC" "$INS2" | wc -l | tr -d ' ')" -lt "$(printf '%s\n' "$LOST" | wc -l | tr -d ' ')" ]; then
+      mv -f "$NEWKC.all" "$NEWKC" || die "cannot keep the complete removal collection"; INS=$INS2
+    fi
+    rm -f "$NEWKC.all"
+  fi
+  # SECOND-BUILD-END
+  # Another driver's kexts that the collection in place loads must still be in the new one (see kexts_lost).
+  while IFS= read -r x; do
+    [ -n "$x" ] || continue
+    n=$(basename "$x" .kext); if [[ " $KEXTS " == *" $n "* ]]; then continue; fi
+    id=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$x/Contents/Info.plist" 2>/dev/null)
+    case "$id" in
+      com.apple.*) die "the removal collection would leave out $n ($id), another graphics driver this Mac loads now; nothing was changed";;
+      *) echo "note: macOS left $n ($id) out of the kernel collection; it was in the previous one";;
+    esac
+  done <<LOSTEOF
+$(kexts_lost "$KC" "$INS")
+LOSTEOF
   # Other processes can move or delete files in /Library/KernelCollections between this check and the publish below.
   # A private copy of the verified collection lets the publish go ahead when the candidate there is gone.
   cp -p "$NEWKC" "$RB/removal-candidate.kc" || die "cannot keep a copy of the removal collection"
@@ -89,7 +152,7 @@ for k in $KEXTS; do rm -rf "$EXT/$k.kext" || die "cannot remove $k"; done
 for b in NVMTLDriver.bundle NVIDIAShared.bundle nvmtl nvmtl-allow.txt; do rm -rf "$GB/$b" || die "cannot remove $b"; done
 # the optional Safari copy (package/safari_gpu_copy.sh), if one was made
 [ ! -f "$(dirname "$0")/safari_gpu_copy.sh" ] || /bin/bash "$(dirname "$0")/safari_gpu_copy.sh" remove || true
-rm -rf /Library/NullMoth/kexts /Library/NullMoth/nvfw /Library/NullMoth/licenses /Library/NullMoth/dlss /Library/NullMoth/driver-version /Library/NullMoth/update-pending /Library/LaunchDaemons/com.nullmoth.osupdate.plist || die "cannot remove the cached driver or update switcher"
+rm -rf /Library/NullMoth/kexts /Library/NullMoth/nvfw /Library/NullMoth/licenses /Library/NullMoth/dlss /Library/NullMoth/ai /Library/NullMoth/driver-version /Library/NullMoth/update-pending /Library/LaunchDaemons/com.nullmoth.osupdate.plist || die "cannot remove the cached driver or update switcher"
 # the firmware used to live here; an install no longer writes it, so take the leftover with us
 rm -rf /Users/Shared/nvfw 2>/dev/null || true
 # the install's fallback job and the boot guard's counters (a removed driver has nothing to fall back to)
@@ -123,7 +186,7 @@ else
 fi
 if [ -f "$KC" ]; then
   FINAL_INS=$(kmutil inspect -a x86_64 -A "$KC" 2>/dev/null) || die "cannot verify the published removal collection"
-  printf '%s\n' "$FINAL_INS" | grep -Eq 'com\.nullmoth|org\.hackintosh\.experimental\.NVPrimarySelector' && die "the kernel collection still lists the NVIDIA driver or selector"
+  l=$(ours_listed "$FINAL_INS") && die "the kernel collection still lists $l"
 fi
 REMOVING=0
 # State the installer and its start-up jobs write that no rollback needs: the recorded macOS major, the "previous driver

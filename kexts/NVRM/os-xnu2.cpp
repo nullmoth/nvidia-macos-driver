@@ -1834,16 +1834,17 @@ static const NvU64 kNvUpinMaxPages = 1ULL << 20;
 // The most pages all clients may hold pinned together (a quarter of RAM, at least 1 GiB; see nvrm_caller_policy.h).
 // Unprivileged callers may use three quarters of it. A pin over the cap is logged and allowed; boot-arg nvrmpincap=1 refuses it.
 extern "C" int sysctlbyname(const char *, void *, size_t *, void *, size_t);
-static NvU64 nv_upin_cap_pages(void)
+static UInt64 nv_upin_ram_bytes(void)
 {
-    static NvU64 cap = 0;
-    if (!cap) {
+    static UInt64 ram = 0;
+    if (!ram) {
         UInt64 mem = 0; size_t l = sizeof mem;
         if (sysctlbyname("hw.memsize", &mem, &l, NULL, 0) != 0 || !mem) mem = 4ULL << 30;   // unreadable: the 1 GiB floor applies
-        cap = nvrm_pin_cap_pages(mem);
+        ram = mem;
     }
-    return cap;
+    return ram;
 }
+static NvU64 nv_upin_cap_pages(void) { return nvrm_pin_cap_pages(nv_upin_ram_bytes()); }
 static bool nv_upin_enforce(void)
 {
     static int on = -1;
@@ -1868,22 +1869,35 @@ NV_STATUS NV_API_CALL os_lock_user_pages(void *address, NvU64 page_count, void *
             if (OSIncrementAtomic(&halfLogged) < 8) nv_pm_note(12, 0, page_count * PAGE_SIZE, live * PAGE_SIZE);
         }
     }
+    // The hard ceiling (nvrm_pin_hard_admit) is checked against a reservation taken first, so concurrent pins cannot
+    // all pass on the same old total. The reservation is the live count itself: given back on every failure below,
+    // and by os_unlock_user_pages after a success.
+    {
+        const SInt64 after = OSAddAtomic64((SInt64)page_count, &nv_upin_pages) + (SInt64)page_count;
+        if (!nvrm_pin_hard_admit((NvU64)after, nv_upin_ram_bytes(), nvrm_uid_privileged((uint32_t)kauth_getuid()))) {
+            OSAddAtomic64(-(SInt64)page_count, &nv_upin_pages);
+            OSIncrementAtomic64((volatile SInt64 *)&nv_upin_refused_n);
+            nv_pm_note(11, 0, page_count * PAGE_SIZE, ((NvU64)(uint32_t)kauth_getuid() << 32) | (NvU32)proc_selfpid());
+            return NV_ERR_INVALID_LIMIT;
+        }
+    }
     const bool write = (flags & 1u) != 0;
     IOMemoryDescriptor *md = IOMemoryDescriptor::withAddressRange((mach_vm_address_t)(uintptr_t)address,
                                                                   (mach_vm_size_t)(page_count * PAGE_SIZE),
                                                                   write ? kIODirectionInOut : kIODirectionOut, current_task());
-    if (!md) return NV_ERR_NO_MEMORY;
+    if (!md) { OSAddAtomic64(-(SInt64)page_count, &nv_upin_pages); return NV_ERR_NO_MEMORY; }
     const IOReturn pr = md->prepare();
     if (pr != kIOReturnSuccess) {
         md->release();
+        OSAddAtomic64(-(SInt64)page_count, &nv_upin_pages);
         kprintf("NVRM-xnu: os_lock_user_pages(%p, %llu pages) prepare -> 0x%x\n", address, page_count, pr);
         return NV_ERR_INVALID_ADDRESS;
     }
     nv_xnu_upin *p = (nv_xnu_upin *)kern_os_malloc(sizeof *p);
-    if (!p) { md->complete(); md->release(); return NV_ERR_NO_MEMORY; }
+    if (!p) { md->complete(); md->release(); OSAddAtomic64(-(SInt64)page_count, &nv_upin_pages); return NV_ERR_NO_MEMORY; }
     p->magic = kNvUpinMagic; p->md = md; p->page_count = page_count;
     *page_array = p;
-    OSIncrementAtomic64(&nv_upin_live); OSAddAtomic64((SInt64)page_count, &nv_upin_pages);
+    OSIncrementAtomic64(&nv_upin_live);   // nv_upin_pages was counted by the reservation above
     const SInt64 k = OSIncrementAtomic64(&nv_upin_total);
     if (k < 4 || ((k + 1) & 0x3FF) == 0)
         kprintf("NVRM-xnu: user pages PINNED #%lld: %llu pages at %p (%s) | live pins %lld, %lld pages\n",

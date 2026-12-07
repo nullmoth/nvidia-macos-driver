@@ -41,7 +41,9 @@ for rel in 10.7 10.8 10.9 10.10 10.11 10.12 10.13 10.14 10.15 11 12 13 14; do
   ( cd "$D" && find . -type f ! -name SHA256SUMS -print0 | sort -z | xargs -0 shasum -a 256 > SHA256SUMS ) || die "sums $rel"
   ( cd "$D" && shasum -a 256 -c SHA256SUMS >/dev/null ) || die "sums do not verify $rel"
   # a plain ustar archive without extended attributes or resource forks: 10.7's tar must read it
-  ( cd "$P" && COPYFILE_DISABLE=1 tar --format ustar --no-xattrs --no-mac-metadata -czf "$N.tar.gz" "$N" ) || die "archive $rel"
+  # owned by root:wheel in the archive: the build account's name must never ride along in a published file
+  ( cd "$P" && COPYFILE_DISABLE=1 tar --format ustar --no-xattrs --no-mac-metadata --uid 0 --gid 0 --uname root --gname wheel \
+      -czf "$N.tar.gz" "$N" ) || die "archive $rel"
   s=$(shasum -a 256 "$P/$N.tar.gz" | cut -d' ' -f1)
   [ $first = 1 ] || printf ',' >> "$P/legacy_kits.json"; first=0
   printf '\n    "%s": {"name": "%s.tar.gz", "sha256": "%s"}' "$rel" "$N" "$s" >> "$P/legacy_kits.json"

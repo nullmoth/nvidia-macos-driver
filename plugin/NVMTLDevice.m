@@ -69,12 +69,18 @@ static inline int nvmtl_rel_devpath(const char *p) {
 static inline int nvmtl_rel_access(const char *p, int m) { return nvmtl_rel_devpath(p) ? -1 : access(p, m); }
 // Files a release plugin writes (a log a process opted into, a report) are created without following a link: the default
 // log is a fixed name in a folder every user can write, where a link planted by someone else would send this process's
-// writes into any file its user can write. Reads are unchanged.
+// writes into any file its user can write. O_NOFOLLOW does not see a hard link, and a file another account made there
+// first is appended to as it is (that account then reads this process's log), so what was opened must be a plain file
+// with one name that this process's user owns; anything else is closed before a byte is written. Reads are unchanged.
 static inline FILE *nvmtl_rel_fopen(const char *p, const char *m) {
     if (nvmtl_rel_devpath(p)) return NULL;
     if (m[0] != 'a' && m[0] != 'w') return fopen(p, m);
-    const int fd = open(p, O_WRONLY | O_CREAT | O_NOFOLLOW | O_CLOEXEC | (m[0] == 'a' ? O_APPEND : O_TRUNC), 0644);
+    // no O_TRUNC here: a file that fails the check below must keep its bytes; it is truncated only once it passed
+    const int fd = open(p, O_WRONLY | O_CREAT | O_NOFOLLOW | O_CLOEXEC | (m[0] == 'a' ? O_APPEND : 0), 0644);
     if (fd < 0) return NULL;
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_nlink != 1 || st.st_uid != geteuid()
+        || (m[0] == 'w' && ftruncate(fd, 0) != 0)) { close(fd); return NULL; }
     FILE *f = fdopen(fd, m[0] == 'a' ? "a" : "w");
     if (!f) close(fd);
     return f;
@@ -1614,8 +1620,10 @@ static int nvmtl_ic_get(IOSurfaceRef surf, size_t need, nvk_buffer *out)
     os_unfair_lock_unlock(&g_ic_lock);
     if (hit) return 0;
     if (nvmtl_vk_surface_vram(sid, 0, need, out)) return -1;
-    static _Atomic uint64_t next = 1;
-    const uint64_t cookie = ((uint64_t)getpid() << 32) | (atomic_fetch_add(&next, 1) & 0xffffffffu);
+    // Random, not a counter: every process holding the surface can set this value, so a guessable cookie (it was pid<<32 |
+    // a counter) let one put it on a new surface that reused a freed surface's id and be handed the old surface's import.
+    uint64_t cookie = 0;
+    while (!cookie) arc4random_buf(&cookie, sizeof cookie);
     CFNumberRef cn = CFNumberCreate(NULL, kCFNumberSInt64Type, &cookie); IOSurfaceSetValue(surf, nvmtl_ic_key(), cn); CFRelease(cn);
     unsigned char evicted[NVMTL_IC_PAYLOAD]; uintptr_t evicted_id = 0;
     os_unfair_lock_lock(&g_ic_lock);

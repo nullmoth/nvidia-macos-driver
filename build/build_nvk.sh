@@ -25,6 +25,11 @@
 #   NVK_FLOOR       macOS deployment floor (default 15.0, the release)
 #   NVK_EXTRA_PATCHES  space-separated names of extra patches in nvk/ applied last (e.g. nvk-upstream-nak)
 #   NVK_REF_EXPORTS optional file with the exported symbols to compare against (one name per line, sorted)
+#   NVK_NOUVEAU     1 builds the nouveau backend as well (nvk/nvk-nouveau-macos.patch, -Dnvk-macos-nouveau=true; docs/NVK-NOUVEAU.md) and puts the
+#                   macOS libdrm.2.dylib beside libvulkan_nouveau.dylib in <out dir>. Default 0: the build, the patch chain and the output are
+#                   exactly what they were. With 1 these two are required:
+#   NVK_LIBDRM_SRC    the macOS libdrm source tree (xf86drm.h and its include/drm)
+#   NVK_LIBDRM_BUILD  that libdrm's x86_64 build directory (libdrm.2.dylib, install name @rpath/libdrm.2.dylib)
 #
 # The Mesa git must contain the commit in nvk/MESA_BASE (2.9: 90a959eb, mesa-26.3.0-rc3) and, for 2.8, 17ca6174. The tree is exported with git archive, so no .git is
 # present and the binary carries no git sha. Rebuilding is deterministic: the same inputs give the same LC_UUID.
@@ -55,6 +60,19 @@ esac
 # NVK_EXTRA_PATCHES="nvk-upstream-nak" appends patch files from nvk/ to the chain (upstream NAK/NVK fixes newer than
 # MESA_BASE; off by default until measured on the target card).
 CHAIN="$CHAIN ${NVK_EXTRA_PATCHES:-}"
+NOUV=${NVK_NOUVEAU:-0}; NOUV_ARGS=(); NOUV_PC=
+case $NOUV in
+  0) ;;
+  1) [ "$REL" != 2.8 ] || { echo "STOP: NVK_NOUVEAU=1 is not available for the 2.8 patch set"; exit 2; }
+     : "${NVK_LIBDRM_SRC:?NVK_NOUVEAU=1 needs NVK_LIBDRM_SRC}" "${NVK_LIBDRM_BUILD:?NVK_NOUVEAU=1 needs NVK_LIBDRM_BUILD}"
+     [ -f "$NVK_LIBDRM_SRC/xf86drm.h" ] || { echo "STOP: no xf86drm.h in NVK_LIBDRM_SRC=$NVK_LIBDRM_SRC"; exit 2; }
+     [ -f "$NVK_LIBDRM_BUILD/libdrm.2.dylib" ] || { echo "STOP: no libdrm.2.dylib in NVK_LIBDRM_BUILD=$NVK_LIBDRM_BUILD"; exit 2; }
+     lipo -archs "$NVK_LIBDRM_BUILD/libdrm.2.dylib" | grep -qx x86_64 || { echo "STOP: libdrm.2.dylib is not x86_64"; exit 2; }
+     otool -D "$NVK_LIBDRM_BUILD/libdrm.2.dylib" | grep -qx '@rpath/libdrm.2.dylib' || { echo "STOP: libdrm.2.dylib install name is not @rpath/libdrm.2.dylib"; exit 2; }
+     nm -gU "$NVK_LIBDRM_BUILD/libdrm.2.dylib" | grep -q ' _drmNmxMmap$' || { echo "STOP: this libdrm has no drmNmxMmap"; exit 2; }
+     CHAIN="$CHAIN nvk-nouveau-macos"; NOUV_ARGS=(-Dnvk-macos-nouveau=true) ;;
+  *) echo "STOP: NVK_NOUVEAU must be 0 or 1"; exit 2 ;;
+esac
 
 git -C "$MESA_GIT" cat-file -e "$BASE^{commit}" || { echo "STOP: $MESA_GIT has no commit $BASE"; exit 2; }
 mkdir -p "$OUT"; OUT=$(cd "$OUT" && pwd)
@@ -95,6 +113,23 @@ export PATH="$H/bin:$PATH"
 
 SYS=${NVK_SYSROOT:-}
 X=$OUT/x86_64-nvk.ini
+PCDIRS="'$SYS/lib/pkgconfig'"
+if [ "$NOUV" = 1 ]; then
+  # a pkg-config file for the macOS libdrm: headers from its source tree, the library from a private copy with the name the linker wants
+  NOUV_PC=$OUT/libdrm-pc; rm -rf "$NOUV_PC" "$OUT/libdrm-lib"; mkdir -p "$NOUV_PC" "$OUT/libdrm-lib"
+  cp "$NVK_LIBDRM_BUILD/libdrm.2.dylib" "$OUT/libdrm-lib/" && ln -s libdrm.2.dylib "$OUT/libdrm-lib/libdrm.dylib"
+  cat > "$NOUV_PC/libdrm.pc" <<EOT
+libdir=$OUT/libdrm-lib
+includedir=$NVK_LIBDRM_SRC
+
+Name: libdrm
+Description: macOS libdrm
+Version: 2.4.134
+Libs: -L\${libdir} -ldrm
+Cflags: -I\${includedir} -I\${includedir}/include/drm
+EOT
+  PCDIRS="'$NOUV_PC', $PCDIRS"   # first: a sysroot may hold another libdrm.pc, and pkg-config takes the first one it finds
+fi
 cat > "$X" <<EOT
 [binaries]
 c = ['clang', '-arch', 'x86_64', '-mmacosx-version-min=$FLOOR']
@@ -110,7 +145,7 @@ cpu_family = 'x86_64'
 cpu = 'x86_64'
 endian = 'little'
 [properties]
-pkg_config_libdir = '$SYS/lib/pkgconfig'
+pkg_config_libdir = [$PCDIRS]
 bindgen_clang_arguments = ['--target=x86_64-apple-darwin', '-mmacosx-version-min=$FLOOR']
 EOT
 
@@ -121,7 +156,7 @@ EOT
 B=$S/build
 meson setup "$B" "$S" --cross-file="$X" -Dbuildtype=release -Db_ndebug=true -Dvulkan-drivers=nouveau -Dgallium-drivers= -Dplatforms=macos \
   -Degl=disabled -Dglx=disabled -Dglvnd=disabled -Dllvm=disabled -Dmesa-clc=system -Dshared-glapi=disabled \
-  -Dvulkan-layers= -Dtools= -Dbuild-tests=false -Dexpat=disabled -Dzstd=disabled -Dlibunwind=disabled \
+  ${NOUV_ARGS[@]+"${NOUV_ARGS[@]}"} -Dvulkan-layers= -Dtools= -Dbuild-tests=false -Dexpat=disabled -Dzstd=disabled -Dlibunwind=disabled \
   -Dlmsensors=disabled -Dvalgrind=disabled -Dxlib-lease=disabled -Dgallium-rusticl=false -Dspirv-tools=disabled \
   "-Dc_args=-ffile-prefix-map=$S=/src -ffile-prefix-map=$HOME=/build" "-Dcpp_args=-ffile-prefix-map=$S=/src -ffile-prefix-map=$HOME=/build" \
   "-Drust_args=--remap-path-prefix=$S=/src --remap-path-prefix=$HOME=/build" \
@@ -143,9 +178,16 @@ printf '%s\n' "$NMOUT" | python3 -I "$HERE/build/check_nvk_imports.py" --ceiling
 IMPORT_RC=("${PIPESTATUS[@]}")
 [ "${IMPORT_RC[1]}" = 0 ] || exit "${IMPORT_RC[1]}"
 cp "$D" "$OUT/libvulkan_nouveau.dylib"; strip -S "$OUT/libvulkan_nouveau.dylib"
+if [ "$NOUV" = 1 ]; then
+  # libdrm is a weak dependency found beside NVK (@loader_path): the file goes next to the library, and the library must say so
+  cp "$NVK_LIBDRM_BUILD/libdrm.2.dylib" "$OUT/libdrm.2.dylib"
+  otool -l "$OUT/libvulkan_nouveau.dylib" | grep -A2 LC_LOAD_WEAK_DYLIB | grep -q '@rpath/libdrm.2.dylib' || { echo "STOP: libvulkan_nouveau.dylib does not weakly load @rpath/libdrm.2.dylib"; exit 7; }
+  otool -l "$OUT/libvulkan_nouveau.dylib" | grep -A2 LC_RPATH | grep -q '@loader_path' || { echo "STOP: libvulkan_nouveau.dylib has no @loader_path rpath"; exit 7; }
+fi
 nm -gU "$OUT/libvulkan_nouveau.dylib" | awk '{print $3}' | sort > "$OUT/exports.txt"
 UUID=$(otool -l "$OUT/libvulkan_nouveau.dylib" | awk '/uuid/{print $2; exit}')
 echo "release $REL  sha256 $(shasum -a 256 "$OUT/libvulkan_nouveau.dylib" | cut -c1-8)  LC_UUID $UUID  exports $(wc -l < "$OUT/exports.txt")" | tee "$OUT/BUILD.txt"
+[ "$NOUV" != 1 ] || echo "nouveau backend: libdrm.2.dylib sha256 $(shasum -a 256 "$OUT/libdrm.2.dylib" | cut -c1-8) beside libvulkan_nouveau.dylib" | tee -a "$OUT/BUILD.txt"
 if [ -n "${NVK_REF_EXPORTS:-}" ]; then
   diff "$NVK_REF_EXPORTS" "$OUT/exports.txt" > "$OUT/exports.diff" && echo "exports: identical to reference" || { echo "exports differ from reference:"; cat "$OUT/exports.diff"; }
 fi

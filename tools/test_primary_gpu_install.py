@@ -57,6 +57,14 @@ class PrimaryInstall(m.Install):
         p.parent.mkdir(parents=True);p.write_bytes(b'packaged-selector');self.refresh_manifest()
         r=self.run_install(NM_PRIMARY_GPU='1',EXPECT_PRIMARY='1');self.assertEqual(r.returncode,0,r.stdout+r.stderr)
         self.assertEqual((self.root/'Library/Extensions/NVPrimarySelector.kext/Contents/MacOS/NVPrimarySelector').read_bytes(),b'packaged-selector')
+    def test_sip_protecting_the_driver_folders_stops_before_anything_is_changed(self):
+        # /Library/GPUBundles and /Library/KernelCollections are SIP-protected: every copy would fail half-way through
+        for sip in ('System Integrity Protection status: enabled.',
+                    'System Integrity Protection status: unknown (Custom Configuration).\n\tFilesystem Protections: enabled'):
+            r=self.run_install(FAKE_SIP=sip);self.assertEqual(r.returncode,1,r.stdout+r.stderr)
+            self.assertIn('System Integrity Protection is protecting',r.stdout+r.stderr);self.assert_restored(r)
+    def test_negative_control_sip_filesystem_protection_off_installs(self):
+        r=self.run_install();self.assertEqual(r.returncode,0,r.stdout+r.stderr)
     def test_existing_conflicting_package_match_is_not_overwritten(self):
         self.opt_in()
         path=self.payload/'Library/Extensions/NVRM.kext/Contents/Info.plist'

@@ -1639,12 +1639,13 @@ static BOOL nvmtl_plane_seed_on(void)
 // A value kept in the surface itself, so a surface id that is reused after the surface is freed never matches a record.
 static uint64_t nvmtl_plane_cookie(IOSurfaceRef s, BOOL create)
 {
-    static CFStringRef key; static dispatch_once_t once; static _Atomic uint64_t next = 1;
+    static CFStringRef key; static dispatch_once_t once;
     dispatch_once(&once, ^{ key = CFStringCreateWithFormat(NULL, NULL, CFSTR("NVMTLPlaneSeed.%d"), (int)getpid()); });
     uint64_t v = 0; CFTypeRef c = IOSurfaceCopyValue(s, key);
     if (c && CFGetTypeID(c) == CFNumberGetTypeID()) CFNumberGetValue((CFNumberRef)c, kCFNumberSInt64Type, &v);
     if (c) CFRelease(c);
-    if (!v && create) { v = ((uint64_t)getpid() << 32) | (atomic_fetch_add(&next, 1) & 0xffffffffu);
+    // random, not pid<<32 | a counter: any process holding the surface can set this value (see nvmtl_ic_get)
+    if (!v && create) { while (!v) arc4random_buf(&v, sizeof v);
         CFNumberRef n = CFNumberCreate(NULL, kCFNumberSInt64Type, &v); IOSurfaceSetValue(s, key, n); CFRelease(n); }
     return v;
 }

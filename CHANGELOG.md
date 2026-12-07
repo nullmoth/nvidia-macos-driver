@@ -1,5 +1,54 @@
 # Changelog
 
+## 3.3
+
+### New
+- Local AI: the driver bundles Hackintosh-cuda by GeekAudio (https://github.com/GeekAudio/Hackintosh-cuda, https://github.com/GeekAudio), llama.cpp on the GPU through CUDA over NVK, with his permission and credit. RTX 5060, Qwen3-8B Q4_K_M: about 75 tokens/s, about 140 with a speculative drafter, over 400 when editing code.
+- AMD RDNA 2 integrated graphics (Ryzen 6000 / 7000 / 9000 APUs), EXPERIMENTAL bring-up: package/rdna2igpu builds RDNA2iGPU, a Lilu plug-in for Apple's own RDNA 2 driver; off unless started with -nmrdna2igpu, with its own SMU 13 power layer (ported from AMD's MIT-licensed amdgpu) since Apple's driver has none (docs/RDNA2-IGPU.md).
+- AMD Vega integrated graphics (Ryzen 2000-5000 APUs), EXPERIMENTAL: package/vegaapu builds NMVegaAPU, a Lilu plug-in that lets Apple's own Vega driver run the APU for Metal (display stays on the firmware framebuffer for now); off unless started with -nmvegaapu (docs/VEGA-APU.md). Testers wanted.
+- AMD RDNA 3 cards (RX 7000 / Pro W7000), EXPERIMENTAL bring-up: package/rdna3 builds the RX4Darwin driver (BSD-3) with an RDNA 3 port applied (per-IP firmware, GC 11 register map, DCN 3.2 boot display); it stays read-only unless started with rdna3-bringup (docs/RDNA3.md). Testers with an RX 7000 card wanted.
+- AMD Navi 22 / 24 cards on macOS 26 (RX 6700 / 6750, RX 6400 / 6500), EXPERIMENTAL: package/navi2x builds Navi2xEnabler, a Lilu plug-in that lets Apple's own RDNA 2 driver run these chips with their own Linux firmware (docs/NAVI22-24.md). Not yet run on a card; testers wanted.
+- AMD GCN 1-3 cards on macOS 26 (Radeon HD 7000, R7 / R9 200 and 300, FirePro of those chips), EXPERIMENTAL: package/amdgcn rebuilds Apple's own macOS 12 GCN drivers from Apple's installer on your Mac and installs them under /Library beside macOS 26's own AMD drivers (docs/AMD-GCN.md). Testers with a GCN card wanted.
+- Kepler cards on macOS 26 (GTX 600 / 700, GT 710 / 730), EXPERIMENTAL: package/kepler rebuilds Apple's own macOS 11 Kepler drivers and the Metal 3802 compiler from Apple's installers on your Mac and installs them under /Library (docs/KEPLER.md). Testers with a Kepler card wanted.
+
+- macOS 26 can keep code signing switched on. NMTrust, a small Lilu plug-in, lets only the driver's own files, in the
+  driver's own folders, through macOS's library check; every other file is checked as on any Mac. The installer lists
+  the driver's files by their code-directory hash in NMTrustList, built into the auxiliary kernel collection. The 1401
+  app switches code signing on only after NMTrust has shown it works on that Mac (SECURITY.md).
+- Maxwell and Pascal cards (GTX 900 / 1000), EXPERIMENTAL: NVIDIA's resource manager from its web driver with the
+  NVRMLegacy bridge, an NVK path for Kepler, Maxwell and Pascal, and an optional accelerator and Metal plugin
+  (docs/MAXWELL-PASCAL.md). Testers wanted.
+- Intel HD 4000, Haswell and Broadwell graphics on macOS 26, EXPERIMENTAL: package/inteligpu rebuilds Apple's macOS 12
+  drivers from Apple's installer on your Mac. Sandy Bridge (HD 2000 / 3000): package/snb, from Apple's 10.13.6 drivers.
+- Rocket Lake (UHD 730 / 750), EXPERIMENTAL: a WhateverXe 0.8.7 port, opt-in with -wex-rkl.
+- The older-card kits take only the files they need from Apple's installers and need no developer tools on the Mac.
+- NVK: a nouveau back end for cards NVIDIA's resource manager does not drive (Volta and others), off by default.
+- Each NVIDIA card records what the driver decided about it (accepted, started, refused, off), for the first-login report.
+
+### Fixes
+- CUDA modules with more than 4,096 ELF sections (llama.cpp's sm_120 backend has 5,193) load.
+- A CUDA launch using 64 KiB or more of shared memory no longer wraps to a tiny size; a request above the largest SM configuration is refused instead of stopping the application.
+- Static CUDA kernels in nvcc-built modules are found.
+- Back-to-back CUDA kernels chain on the GPU instead of waiting for idle between them (small kernels 3.1 µs to about 1.7 µs). NVK_CUBIN_GDQ=0 restores the old path.
+- The installer stops with a plain message when System Integrity Protection protects the driver's folders, instead of
+  failing part-way.
+- A driver install or removal no longer drops another driver's kexts from the auxiliary kernel collection (an older-card
+  kit's drivers carry Apple identifiers, which a folder-only build left out); removal no longer stops on other NullMoth
+  kexts.
+- The package's helper scripts come from this release: 3.2 shipped an earlier fw_fetch.sh without the download progress,
+  resume and offline lookup of #598.
+- Local AI is staged during the install and set up for your account after the restart, so a slow GPU test can no longer
+  hold the install.
+- Older-card kits undo a placement that fails part-way, report a removal macOS refused, and keep what they replaced
+  outside /Library/Extensions.
+- HDMI / DisplayPort audio with one external display and no ELD takes the codec pin that reports a display.
+- NVRM takes its own match category, so another display driver can no longer win the card and leave NVRM unprobed.
+- Security: an ordinary process can pin only a bounded number of pages; the escape buffer is capped at NVIDIA's 16 KiB;
+  a surface share may name only an RM client the caller allocated; the whole-BAR VRAM range, the AGDC object pointers and
+  accelerator completion marks are only for root and the window server; NVRMLegacy opens GPU channels only for root and
+  the window server; surface import cookies are random; release logs refuse hard links and files another account owns;
+  vulkan-for-apps.sh stages in a root-only folder.
+
 ## 3.2
 
 ### Fixes

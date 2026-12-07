@@ -27,9 +27,13 @@ bash "$HERE/build/warn_ceiling.sh" plugin "$(grep -c ': warning:' "$OUT/build.er
 minos=$(vtool -show-build "$OUT/NVMTLDriver" | awk '/minos/{print $2; exit}')
 [ "$minos" = 15.0 ] || { echo "STOP: minos $minos, not 15.0"; exit 1; }
 # A release plugin carries the release marker and none of the development request names (plugin/nvmtl_devtmp.h compiles them out).
-strings -a "$OUT/NVMTLDriver" | grep -q 'NVMTL_FLAVOR=release' && ! strings -a "$OUT/NVMTLDriver" | grep -q 'NVMTL_FLAVOR=dev' \
+# The strings are read once into a file: with pipefail, `strings | grep -q` fails when grep exits at its first match and
+# strings dies writing to the closed pipe, so the release check stopped on a correct plugin and, under `!`, a
+# development name that was present read as absent.
+strings -a "$OUT/NVMTLDriver" > "$TMP/strings" || { echo "STOP: cannot read the plugin's strings"; exit 1; }
+grep -q 'NVMTL_FLAVOR=release' "$TMP/strings" && ! grep -q 'NVMTL_FLAVOR=dev' "$TMP/strings" \
   || { echo "STOP: the plugin does not carry exactly the release flavour marker"; exit 1; }
 for pat in nvmtl-dump-request nvmtl-trace-request nvmtl-noseed nvmtl-passtime-request; do
-  ! strings -a "$OUT/NVMTLDriver" | grep -q -- "$pat" || { echo "STOP: the release plugin holds the development request name $pat"; exit 1; }
+  ! grep -q -- "$pat" "$TMP/strings" || { echo "STOP: the release plugin holds the development request name $pat"; exit 1; }
 done
 echo "NVMTLDriver $(git -C "$HERE" rev-parse --short "$REV") sha $(shasum -a 256 "$OUT/NVMTLDriver" | cut -c1-8) minos $minos warnings $(grep -c ': warning:' "$OUT/build.err" || true)"

@@ -17,6 +17,7 @@
 #include <sys/uio.h>
 #include <sys/fcntl.h>
 #include <sys/stat.h>
+#include <sys/kauth.h>
 #include <kern/thread_call.h>
 #include <mach/mach_time.h>
 #include <IOKit/IODeviceMemory.h>
@@ -5260,11 +5261,26 @@ IOReturn NVRMNVDAFramebuffer::newUserClient(task_t owningTask, void *securityID,
     return rc;
 }
 
+// IOFramebufferSharedUserClient hands getVRAMRange() to any process of the console user (kIOFBVRAMMemory, checked
+// only for kIOClientPrivilegeLocalUser), and it runs on that caller's thread. The whole BAR is every client's
+// CPU-mapped video memory, not just the screen, so only root and the window server get it; anyone else gets the
+// scanout aperture, which is what IOFramebuffer itself returns by default.
+static bool nvrmFbVramCallerPrivileged(void)
+{
+    const uid_t uid = kauth_getuid();
+    return uid == 0 || uid == 88;   // 88: _windowserver on stock macOS (kNvWindowServerUid in nvrm_caller_policy.h)
+}
 IODeviceMemory *NVRMNVDAFramebuffer::getVRAMRange()
 {
     if (fProxy) return IODeviceMemory::withRange((IOPhysicalAddress)fPxBase, (IOPhysicalLength)fPxBytes);
     NvU64 target = fPhys ? fPhys : fConsPhys;
     IOService *nub = pciNub();
+    if (!nvrmFbVramCallerPrivileged()) {
+        static unsigned refusedLogged;
+        if (refusedLogged < 4) { refusedLogged++;
+            FBLOG("getVRAMRange: uid %u is not root or the window server -- scanout aperture only", (unsigned)kauth_getuid()); }
+        return getApertureRange(kIOFBSystemAperture);
+    }
     if (nub && target) {
         IOItemCount n = nub->getDeviceMemoryCount();
         for (IOItemCount i = 0; i < n; i++) {

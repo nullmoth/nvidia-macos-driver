@@ -358,7 +358,7 @@ nvk_cubin_module_link(struct nvk_device *dev, struct nvk_cubin_module *module,
       return VK_SUCCESS;   /* nv_cubin_module_init accepted it; nothing here to link */
    memcpy(&shoff, b + 0x28, 8); memcpy(&shentsize, b + 0x3a, 2);
    memcpy(&shnum, b + 0x3c, 2); memcpy(&shstrndx, b + 0x3e, 2);
-   if (shentsize != 64 || shnum == 0 || shnum > 4096 || shstrndx >= shnum ||
+   if (shentsize != 64 || shnum == 0 || shnum >= 0xff00 /* SHN_LORESERVE */ || shstrndx >= shnum ||
        shoff > n || (uint64_t)shnum * 64 > n - shoff)
       return vk_errorf(dev, VK_ERROR_INITIALIZATION_FAILED, "cubin link: bad section table");
 
@@ -678,5 +678,154 @@ edit("src/nouveau/vulkan/nvk_cubin.c",
       ((uint32_t *)root)[0x28 / 4] = align(function_info->slm_size, 16);
    }
 """)
+
+# A CUDA launch whose static + dynamic shared memory exceeds the largest SM shared-memory configuration
+# reached NAK's QMD setup, which asserts ("Requested shared memory not supported by the hw") and, as a Rust
+# panic across the C boundary, aborted the whole application (llama.cpp's test-backend-ops on an RTX 5060).
+# The launch is refused and the command buffer is marked failed instead, as CUDA reports an invalid value.
+edit("src/nouveau/vulkan/nvk_cubin.c",
+     """   shader.info.cs.smem_size =
+      function_info->static_smem_size + pLaunchInfo->sharedMemBytes;
+""",
+     """   shader.info.cs.smem_size =
+      function_info->static_smem_size + pLaunchInfo->sharedMemBytes;
+   shader.cubin_smem_size = function_info->static_smem_size + pLaunchInfo->sharedMemBytes;
+   {
+      const struct nvk_physical_device *smem_pdev = nvk_device_physical(nvk_cmd_buffer_device(cmd));
+      const uint32_t smem_count = smem_pdev->info.sm_smem_size_count;
+      const uint32_t smem_max = smem_count ? (uint32_t)smem_pdev->info.sm_smem_sizes_kB[smem_count - 1] * 1024u : 0;
+      if (smem_count == 0 || shader.cubin_smem_size > smem_max) {
+         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_UNKNOWN);
+         if (root != &stack_root)
+            free(root);
+         return;
+      }
+   }
+""")
+
+# NAK's nak_shader_info.cs.smem_size is 16 bits (Vulkan compute never exceeds 48 KiB), but a CUDA launch can ask
+# for up to 99 KiB on sm_86/89/120. The sum was truncated mod 65536 before reaching the QMD, so a kernel using
+# 64 KiB or more ran with almost no shared memory and returned garbage with no fault: measured on an RTX 5060,
+# a probe kernel was exact up to 60 KiB of dynamic shared memory and wrong in every word from 63 KiB (63 + 1
+# reserved = 64 KiB), and llama.cpp's Q8_0 few-row matmul (68 KiB) and head-256+ flash attention failed. The
+# CUDA path now carries the full size in its own 32-bit field, which the QMD upload prefers.
+edit("src/nouveau/vulkan/nvk_shader.h",
+     """   uint32_t cubin_bank_size[8];
+""",
+     """   uint32_t cubin_bank_size[8];
+   uint32_t cubin_smem_size;   /* full static + dynamic shared bytes of a CUDA launch; 0 = use info.cs.smem_size */
+""")
+edit("src/nouveau/vulkan/nvk_cmd_dispatch.c",
+     """      uint32_t qmd[NAK_MAX_QMD_DWORDS];
+      assert(qmd_size_B <= sizeof(qmd));""",
+     """      if (shader->cubin_smem_size != 0)
+         qmd_info.smem_size = shader->cubin_smem_size;
+
+      uint32_t qmd[NAK_MAX_QMD_DWORDS];
+      assert(qmd_size_B <= sizeof(qmd));""")
+
+
+# 2 MB pages for large compute buffers (NVK_HUGEPAGE=1, opt-in). CUDA maps big cuMemAlloc ranges with 2 MB
+# pages; a 4.7 GB model streamed every token through 64 KB pages costs TLB reach. Only plain VRAM buffers
+# (pte_kind 0, not tiled) of at least 2 MB; both the physical allocation and its VA start on 2 MB.
+edit("src/nouveau/vulkan/nvkmd/nvrm/nvkmd_nvrm_mem.c",
+     "\t\tnvbig_va_align_B = MAX2(va_align_B, NVK_NV_BIG_PAGE_B);\n\t}\n",
+     "\t\tnvbig_va_align_B = MAX2(va_align_B, NVK_NV_BIG_PAGE_B);\n\t}\n"
+     "\tstatic int nvhuge_on = -1;\n"
+     "\tif (nvhuge_on < 0) { const char *e = getenv(\"NVK_HUGEPAGE\"); nvhuge_on = (e && *e == '1') ? 1 : 0; }\n"
+     "\tconst bool nvhuge = nvhuge_on && !isSystemMem && pte_kind == 0 && tile_mode == 0 &&\n"
+     "\t                    size_B >= (2ull << 20);\n"
+     "\tif (nvhuge) {\n"
+     "\t\tsize_B = align64(size_B, 2ull << 20);\n"
+     "\t\tnvbig_va_align_B = MAX2(nvbig_va_align_B, 2ull << 20);\n"
+     "\t}\n")
+edit("src/nouveau/vulkan/nvkmd/nvrm/nvkmd_nvrm_mem.c",
+     "\t\t\t\tparams.attr |= DRF_DEF(OS32, _ATTR, _PAGE_SIZE, _BIG);\n\t\t\t}\n",
+     "\t\t\t\tparams.attr |= DRF_DEF(OS32, _ATTR, _PAGE_SIZE, _BIG);\n\t\t\t}\n"
+     "\t\t\tif (nvhuge) {\n"
+     "\t\t\t\tparams.attr &= ~(0x3u << 23);\n"
+     "\t\t\t\tparams.attr |= DRF_DEF(OS32, _ATTR, _PAGE_SIZE, _HUGE);\n"
+     "\t\t\t\tparams.attr2 |= DRF_DEF(OS32, _ATTR2, _PAGE_SIZE_HUGE, _2MB);\n"
+     "\t\t\t}\n")
+
+# Kernels declared static (file-local __global__) are local ELF symbols in nvcc's output; the CUDA driver still
+# finds them by name. The entry marker is STO_CUDA_ENTRY (0x10) in st_other. Without this, every static kernel in
+# an nvcc-built module (llama.cpp's mul_mat_vec_q set: 317 of 317) failed vkCreateCuFunctionNVX.
+edit("src/nouveau/cubin/nv_cubin.c",
+     """         if (ELF64_ST_TYPE(symbol->st_info) != STT_FUNC ||
+             ELF64_ST_BIND(symbol->st_info) != STB_GLOBAL ||
+             ELF64_ST_VISIBILITY(symbol->st_other) != STV_DEFAULT)
+            continue;
+""",
+     """         if (ELF64_ST_TYPE(symbol->st_info) != STT_FUNC ||
+             !(ELF64_ST_BIND(symbol->st_info) == STB_GLOBAL ||
+               (ELF64_ST_BIND(symbol->st_info) == 0 /* STB_LOCAL */ && (symbol->st_other & 0x10 /* STO_CUDA_ENTRY */))) ||
+             ELF64_ST_VISIBILITY(symbol->st_other) != STV_DEFAULT)
+            continue;
+""")
+
+
+# CUDA launches join the dependent-QMD chain (NVMTL_GDQ). vkCmdCuLaunchKernelNVX went through
+# nvk_cmd_dispatch_with_root, which pushes its own SEND_PCAS wrapped in render-enable overrides, so every
+# barrier between two CUDA kernels was "not chainable: no direct dispatch before it" (2585 of 2585 in one run)
+# and each one cost a full compute-engine wait: 3.09 us per back-to-back kernel vs 1.32 us without the barrier
+# (NVIDIA 620: 1.40 us); 7B decode 82.7 -> 100.2 t/s with the barrier removed (measurement-only control).
+# The chain block of nvk_CmdDispatchBase becomes nvk_cmd_gdq_send_qmd(); CUDA launches use it through
+# nvk_cmd_dispatch_cubin(). NVK_CUBIN_GDQ=0 keeps the old launch.
+def gdq_refactor():
+    rel = "src/nouveau/vulkan/nvk_cmd_dispatch.c"
+    path = os.path.join(root, rel)
+    s = open(path).read()
+    if "nvk_cmd_gdq_send_qmd(" in s:
+        return
+    fn = "nvk_CmdDispatchBase(VkCommandBuffer commandBuffer,"
+    assert s.count(fn) == 1, "dispatch entry"
+    f0 = s.index(fn)
+    head = "   const struct nvk_gdq_cfg *gdq = nvk_gdq_cfg();\n   struct nvk_compute_state *cs = &cmd->state.cs;\n"
+    assert s.count(head) == 1, "gdq block head"
+    b0 = s.index(head)
+    assert b0 > f0, "gdq block inside nvk_CmdDispatchBase"
+    tail = "   cs->gdq_res_n = 0;\n}\n"
+    assert s.count(tail) == 1, "gdq block tail"
+    b1 = s.index(tail) + len(tail)
+    body = s[b0:b1 - 2]
+    s = s[:b0] + "   nvk_cmd_gdq_send_qmd(cmd, qmd_addr);\n}\n" + s[b1:]
+    proto = s.rfind("VKAPI_ATTR void VKAPI_CALL\n", 0, s.index(fn))
+    assert proto != -1, "dispatch attribute line"
+    helper = ("/* Launch a QMD: chained onto the previous dispatch's QMD when only a chainable barrier lies between them,\n"
+              " * otherwise a SEND_PCAS that may head a new chain (NVMTL_GDQ). Shared by vkCmdDispatch and CUDA launches. */\n"
+              "static void\nnvk_cmd_gdq_send_qmd(struct nvk_cmd_buffer *cmd, uint64_t qmd_addr)\n{\n" + body + "}\n\n")
+    s = s[:proto] + helper + s[proto:]
+    anchor = "void\nnvk_cmd_dispatch_with_root(struct nvk_cmd_buffer *cmd,"
+    assert s.count(anchor) == 1, "with_root definition"
+    cub = ("void\nnvk_cmd_dispatch_cubin(struct nvk_cmd_buffer *cmd, struct nvk_shader *shader,\n"
+           "                       const void *root, size_t root_size,\n"
+           "                       uint32_t groupCountX, uint32_t groupCountY, uint32_t groupCountZ)\n{\n"
+           "   static int on = -1;\n"
+           "   if (on < 0) { const char *e = getenv(\"NVK_CUBIN_GDQ\"); on = !(e && *e == '0'); }\n"
+           "   if (!on) {\n"
+           "      nvk_cmd_dispatch_with_root(cmd, shader, root, root_size, groupCountX, groupCountY, groupCountZ);\n"
+           "      return;\n   }\n"
+           "   struct nvk_device *dev = nvk_cmd_buffer_device(cmd);\n"
+           "   uint32_t group_count[3] = { groupCountX, groupCountY, groupCountZ };\n"
+           "   uint64_t qmd_addr;\n"
+           "   VkResult result = nvk_cmd_upload_qmd(cmd, shader, NULL, root, root_size, group_count, &qmd_addr, NULL);\n"
+           "   if (result != VK_SUCCESS) {\n      vk_command_buffer_set_error(&cmd->vk, result);\n      return;\n   }\n"
+           "   nvk_device_ensure_slm(dev, shader->info.slm_size, shader->info.crs_size);\n"
+           "   nvk_cmd_gdq_send_qmd(cmd, qmd_addr);\n}\n\n")
+    s = s.replace(anchor, cub + anchor)
+    open(path + ".tmp", "w").write(s)
+    os.replace(path + ".tmp", path)
+
+gdq_refactor()
+edit("src/nouveau/vulkan/nvk_cmd_buffer.h",
+     "void nvk_cmd_dispatch_with_root(struct nvk_cmd_buffer *cmd,",
+     "void nvk_cmd_dispatch_cubin(struct nvk_cmd_buffer *cmd, struct nvk_shader *shader,\n"
+     "                            const void *root, size_t root_size,\n"
+     "                            uint32_t groupCountX, uint32_t groupCountY, uint32_t groupCountZ);\n\n"
+     "void nvk_cmd_dispatch_with_root(struct nvk_cmd_buffer *cmd,")
+edit("src/nouveau/vulkan/nvk_cubin.c",
+     "   nvk_cmd_dispatch_with_root(cmd, &shader, root, root_size, pLaunchInfo->gridDimX,",
+     "   nvk_cmd_dispatch_cubin(cmd, &shader, root, root_size, pLaunchInfo->gridDimX,")
 
 print("patch_dlss_cache: applied")

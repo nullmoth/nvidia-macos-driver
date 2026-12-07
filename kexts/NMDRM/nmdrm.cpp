@@ -72,7 +72,12 @@ struct NMDRMSlot {
 static NMDRMSlot gSlots[kMaxDevices];
 static IOLock *gLock;
 static int gMajor = -1;
-static SInt32 gOpenCount;
+// Open state per minor (card 0..15, render 128..143). This cdevsw has no D_TRACKCLOSE in d_type, so specfs calls
+// d_close once per device, when the last reference to it goes, while d_open runs on every open: a counter climbed with
+// every second open of the same node and never came back down, and unload stayed refused for the rest of the boot. A
+// flag per minor, set on open and cleared on that last close, matches those semantics. Under gLock.
+static bool gOpen[2 * kMaxDevices];
+static int openIndex(int minor) { return minor >= kRenderMinorBase ? kMaxDevices + (minor - kRenderMinorBase) : minor; }
 
 static int slotForMinor(int minor)
 {
@@ -82,18 +87,23 @@ static int slotForMinor(int minor)
 
 static int nmdrm_open(dev_t dev, int flags, int devtype, struct proc *p)
 {
-    int s = slotForMinor(minor((__uint32_t)dev));
+    const int m = minor((__uint32_t)dev);
+    int s = slotForMinor(m);
     if (s < 0) return ENXIO;
     IOLockLock(gLock);
     int err = (gSlots[s].used && !gSlots[s].gone) ? 0 : ENXIO;
-    if (!err) OSIncrementAtomic(&gOpenCount);
+    if (!err) gOpen[openIndex(m)] = true;
     IOLockUnlock(gLock);
     return err;
 }
 
 static int nmdrm_close(dev_t dev, int flags, int devtype, struct proc *p)
 {
-    OSDecrementAtomic(&gOpenCount);
+    const int m = minor((__uint32_t)dev);
+    if (slotForMinor(m) < 0) return 0;
+    IOLockLock(gLock);
+    gOpen[openIndex(m)] = false;
+    IOLockUnlock(gLock);
     return 0;
 }
 
@@ -269,7 +279,8 @@ extern "C" kern_return_t nmdrm_kmod_start(kmod_info_t *, void *)
 extern "C" kern_return_t nmdrm_kmod_stop(kmod_info_t *, void *)
 {
     // A descriptor still open would call into unloaded code.
-    if (gOpenCount > 0) { NMDRM_LOG("unload refused: %d open descriptor(s)", (int)gOpenCount); return KERN_FAILURE; }
+    for (int i = 0; i < 2 * kMaxDevices; i++)
+        if (gOpen[i]) { NMDRM_LOG("unload refused: minor %d is open", i < kMaxDevices ? i : kRenderMinorBase + i - kMaxDevices); return KERN_FAILURE; }
     for (int i = 0; i < kMaxDevices; i++)
         if (gSlots[i].used && !gSlots[i].gone) { NMDRM_LOG("unload refused: device %d still attached", i); return KERN_FAILURE; }
     if (gMajor >= 0) cdevsw_remove(gMajor, &gCdevsw);

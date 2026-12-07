@@ -50,3 +50,13 @@ static inline int nvrm_pin_admit(uint64_t live, uint64_t add, uint64_t cap_pages
     if (add > limit || live > limit - add) return 0;
     return 1;
 }
+// The ceiling nvrmpincap does not switch off. nvrm_pin_admit's cap is only logged by default, and a pin is a kernel
+// wire (IOMemoryDescriptor::prepare), which no per-user wire limit covers: without this an ordinary process could wire
+// nearly all of RAM and stall the machine. An unprivileged pin may not take the total past three quarters of RAM, far
+// above anything a game pins and below the point the system stops making progress. `live` includes `add` already.
+static inline int nvrm_pin_hard_admit(uint64_t live_after, uint64_t ram_bytes, int privileged)
+{
+    if (privileged) return 1;
+    const uint64_t ram_pages = ram_bytes / kNvPinPage;
+    return live_after <= ram_pages - ram_pages / 4;
+}

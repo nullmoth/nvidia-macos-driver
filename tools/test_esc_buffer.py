@@ -30,6 +30,7 @@ struct IOExternalMethodArguments { uint64_t scalarInput[4]; Desc *structureInput
 struct NVRMUserClient { void *fOwner; IOReturn esc(uint32_t, void *d, uint32_t n) { (void)d; (void)n; return 0; }
   static IOReturn sEsc(OSObject *target, void *reference, IOExternalMethodArguments *args); };
 #define OSDynamicCast(T, p) ((T *)(p))
+#define NV_ABSOLUTE_MAX_IOCTL_SIZE 16384
 %s
 int main(void) {
   NVRMUserClient c; c.fOwner = (void *)1;
@@ -54,6 +55,12 @@ int main(void) {
   { /* inline structure whose declared size disagrees with the buffer: refused */
     IOExternalMethodArguments a = {{7}, 0, in, 0, 0, 0, 0}; a.structureInputSize = 0;
     printf("inline-zero %%d\n", NVRMUserClient::sEsc((OSObject *)&c, 0, &a)); }
+  { /* the size ceiling: 16384 bytes pass, one more is refused before anything is allocated */
+    static uint8_t big[16385], bo[16385];
+    IOExternalMethodArguments a = {{7}, 0, big, 16384, 0, bo, 16385};
+    printf("at-ceiling %%d\n", NVRMUserClient::sEsc((OSObject *)&c, 0, &a));
+    IOExternalMethodArguments b = {{7}, 0, big, 16385, 0, bo, 16385};
+    printf("over-ceiling %%d\n", NVRMUserClient::sEsc((OSObject *)&c, 0, &b)); }
   return bad; }
 '''
 
@@ -78,6 +85,14 @@ class EscBuffer(unittest.TestCase):
         self.assertRegex(out, r"short 5 canary 0")        # underrun reported, no heap byte in the reply
         self.assertIn("small-out tail 00", out)            # nothing written past the caller's output length
         self.assertIn("inline-zero 2", out)                # bad size refused
+        self.assertIn("at-ceiling 0", out)                 # NVIDIA's own 16 KiB ceiling still passes
+        self.assertIn("over-ceiling 2", out)               # one byte over is refused
+
+    def test_mutant_with_the_old_ceiling_fails(self):
+        fn = sesc(open(os.path.join(ROOT, "kexts/NVRM/NVRM.cpp")).read())
+        self.assertEqual(fn.count("size > NV_ABSOLUTE_MAX_IOCTL_SIZE"), 1)
+        out = run(fn.replace("size > NV_ABSOLUTE_MAX_IOCTL_SIZE", "size > (1u << 20)"))
+        self.assertIn("over-ceiling 0", out)                # 1 MiB ceiling lets it through: the arm detects it
 
     def test_negative_control_the_old_handler_leaks(self):
         old = """IOReturn NVRMUserClient::sEsc(OSObject *target, void *reference, IOExternalMethodArguments *args)

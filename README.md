@@ -144,6 +144,18 @@ The first shows 4 lines; the second shows your GeForce with Metal: supported.
 Nothing in the driver touches other disks. OpenCore's picker boots Windows (`ScanPolicy` 0 or including NTFS) and Linux
 (`OpenLinuxBoot.efi` in `UEFI → Drivers`, `LauncherOption = Full`) alongside macOS.
 
+## Local AI (llama.cpp on the GPU)
+
+The driver bundles **[Hackintosh-cuda](https://github.com/GeekAudio/Hackintosh-cuda) by [GeekAudio](https://github.com/GeekAudio)**, which runs
+llama.cpp's CUDA backend on NVIDIA GPUs under macOS through NVK. The installer stages it in `/Library/NullMoth/ai`
+(`NULLMOTH_AI=0` skips it). After the restart that loads the driver, run `/Library/NullMoth/ai/ai_install.sh` as
+yourself; it installs for your account and runs a short GPU test.
+
+On an RTX 5060 with Qwen3-8B (Q4_K_M), generation runs at about 75 tokens/s, about 140 tokens/s with a speculative
+drafter (`llama-infer-fast`), and over 400 tokens/s when editing code. `get-models.sh` downloads Qwen3-8B and its
+drafter with checksums, or any GGUF from Hugging Face with `--hf <repo> <file>`. Hackintosh-cuda is GeekAudio's work
+under the PolyForm Noncommercial License 1.0.0; NullMoth contributed the RTX 5060 speed work in this version.
+
 ## Uninstall
 
 ```bash

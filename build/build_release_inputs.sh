@@ -72,10 +72,13 @@ if [ -n "${NM_LILU_DEBUG_KEXT:-}" ] && [ -n "${NM_VIRTUALSMC_SRC:-}" ] && [ -n "
   # NVIDIA display audio through Apple's HD Audio driver (macOS 15), a Lilu plugin, and the package of both EFI drivers
   # that the 1401 builder pins (<out>/efi-drivers/NullMoth-EFI-drivers.zip)
   step nmhda bash "$HERE/kexts/NMHDA/build.sh" "$NM_LILU_DEBUG_KEXT" "$NM_MACKERNELSDK" "$OUT/kexts/nmhda"
+  # the code-signing exception (OpenCore, after Lilu): lets macOS keep code signing on while the driver's own files load.
+  # It rides in the driver package (package/finish_package.sh finds it here), not in the EFI drivers zip.
+  step nmtrust bash "$HERE/kexts/NMTrust/build.sh" "$NM_LILU_DEBUG_KEXT" "$NM_MACKERNELSDK" "$OUT/kexts/nmtrust"
   efizip() { mkdir -p "$OUT/efi-drivers" && python3 "$HERE/build/make_efi_drivers_zip.py" "$OUT/efi-drivers/NullMoth-EFI-drivers.zip" \
     "$OUT/kexts/nmkbl/NMKbdBacklight.kext" "$OUT/kexts/nmhda/NMHDA.kext" | head -1; }
   step efizip efizip
-else echo "nmkbl, nmhda, efizip: skipped (NM_LILU_DEBUG_KEXT, NM_VIRTUALSMC_SRC and NM_MACKERNELSDK are not all set)" | tee -a "$OUT/BUILD.txt"; fi
+else echo "nmkbl, nmhda, nmtrust, efizip: skipped (NM_LILU_DEBUG_KEXT, NM_VIRTUALSMC_SRC and NM_MACKERNELSDK are not all set)" | tee -a "$OUT/BUILD.txt"; fi
 step airdis bash "$HERE/build/build_air_dis.sh" "$OUT/userland"
 step dlss   bash "$HERE/build/build_dlss_cache.sh" "$OUT/dlss-pkg"
 step nvk    nvk

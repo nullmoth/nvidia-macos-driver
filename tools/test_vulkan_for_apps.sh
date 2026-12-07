@@ -25,5 +25,9 @@ runs --remove
 arm "remove deletes the manifest" bash -c "[ ! -e '$M' ]"
 arm "removing when absent is harmless" runs --remove
 arm "an unknown switch is refused" refuses --bogus
+ln -s "$T/victim" "$T/prefix/lib/.libvulkan.new"; ln -s "$T/victim" "$T/prefix/share/vulkan/icd.d/.nullmoth.planted"; printf 'keep\n' > "$T/victim"
+arm "a link left at the old staging names is never written through" bash -c "bash '$S' --install --with-loader '$T/libvulkan.1.dylib' >/dev/null 2>&1 && [ \"\$(cat '$T/victim')\" = keep ]"
+ln -sf "$T/victim" "$M"; ln -sf "$T/victim" "$T/prefix/lib/libvulkan.1.dylib"
+arm "a link at the manifest or loader name is replaced, not written through" bash -c "bash '$S' --install --with-loader '$T/libvulkan.1.dylib' >/dev/null 2>&1 && [ ! -L '$M' ] && [ ! -L '$T/prefix/lib/libvulkan.1.dylib' ] && [ \"\$(cat '$T/victim')\" = keep ]"
 if [ $fail = 0 ]; then echo "PASS all arms"; fi
 exit $fail
