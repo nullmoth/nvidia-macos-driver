@@ -530,6 +530,7 @@ static BOOL nvmtl_surface_schedule_after_publish(NVMTLCommandBuffer *cb) {
             [nvmtl_quarantined_parts addObject:p];
         }
     }
+    nvmtl_vk_image_upload_reap();
     if (!error && _presentations.count) {
         // Present on a serial queue of its own, in order, not on the execution queue: -[CAMetalDrawable present] takes the
         // layer's lock, which -[CAMetalLayer nextDrawable] holds on the app's thread, and a hook inside nextDrawable (the

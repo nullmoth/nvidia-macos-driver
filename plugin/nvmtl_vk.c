@@ -4156,7 +4156,7 @@ static void nvmtl_keep_pool_census(void)
 static nvmtl_address_page *g_keep_page[NVMTL_KEEP]; static unsigned g_keep_npage;
 // Set once a process has lost NVMTL_WIT_LOST_MAX witnesses: reuse stops and every pool is destroyed after its fence
 // signals, so a witness that keeps going missing costs speed, never memory. Each lost witness has already cost its
-// submit thread the verdict's wait (1 s), so the cap is small.
+// submit thread the verdict's wait (1 s), unless a later witness already holds its slot, so the cap is small.
 #define NVMTL_WIT_LOST_MAX 8
 static int g_keep_retired;
 static int nvmtl_keep_on(void)
@@ -4231,7 +4231,7 @@ static int nvmtl_keep_page_push(nvmtl_address_page *p)
 #define NVMTL_WSEQ_LOST 0xFFFFFFFEu
 static nvk_buffer g_wit; static int g_wit_state;
 static uint32_t g_wit_seq;
-static uint64_t g_wit_ok, g_wit_waited, g_wit_leak, g_wit_blind, g_wit_ctl_run, g_wit_ctl_fired, g_wit_lost;
+static uint64_t g_wit_ok, g_wit_waited, g_wit_leak, g_wit_lapped, g_wit_blind, g_wit_ctl_run, g_wit_ctl_fired, g_wit_lost;
 static int nvmtl_wit_ready(void)
 {
     int st = __atomic_load_n(&g_wit_state, __ATOMIC_ACQUIRE);
@@ -4366,6 +4366,11 @@ static int nvmtl_keep_verdict(uint32_t s)
     for (;;) {
         const uint32_t v = nvmtl_wit_read(s);
         const uint64_t us = (clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) - w0) / 1000;
+        if (v != s && v % NVMTL_WIT_SLOTS == s % NVMTL_WIT_SLOTS && (int32_t)(v - s) > 0) {
+            if (!__atomic_fetch_add(&g_wit_lapped, 1, __ATOMIC_RELAXED))
+                nvlog("vk: keep witness %u overwritten by %u before its verdict - pool and pages LEAKED, not reused", s, v);
+            return -1;
+        }
         if (v == s) {
             if (!__atomic_fetch_add(&g_wit_waited, 1, __ATOMIC_RELAXED))
                 nvlog("vk: keep witness %u landed only %llu us AFTER the flush returned - the flush is not synchronous any more", s, (unsigned long long)us);
@@ -10590,7 +10595,7 @@ static void nvmtl_asyncup_unlink_locked(nvmtl_asyncup *au)
     if (au->next) au->next->prev = au->prev; else g_asyncup_tail = au->prev;
     au->prev = au->next = NULL;
     au->listed = 0;
-    if (g_asyncup_n) g_asyncup_n--;
+    if (g_asyncup_n) __atomic_sub_fetch(&g_asyncup_n, 1, __ATOMIC_RELEASE);
 }
 static uint64_t nvmtl_asyncup_take(nvk_image *img)
 {
@@ -10621,7 +10626,7 @@ static void nvmtl_asyncup_store(nvk_image *img, uint64_t token)
         if (g_asyncup_tail) g_asyncup_tail->next = au; else g_asyncup_head = au;
         g_asyncup_tail = au;
         au->listed = 1;
-        g_asyncup_n++;
+        __atomic_add_fetch(&g_asyncup_n, 1, __ATOMIC_RELEASE);
     }
     pthread_mutex_unlock(&g_asyncup_mutex);
 }
@@ -10694,6 +10699,10 @@ static int nvmtl_asyncup_stage_take(size_t bytes, nvk_buffer *out)
     return nvmtl_vk_buffer_create(alloc_sz, 1, out);
 }
 void nvmtl_vk_image_upload_barrier(nvk_image *img) { nvmtl_asyncup_finish(nvmtl_asyncup_take(img)); }
+void nvmtl_vk_image_upload_reap(void)
+{
+    if (__atomic_load_n(&g_asyncup_n, __ATOMIC_ACQUIRE)) nvmtl_asyncup_reap_done();
+}
 
 int nvmtl_vk_image_write_region_level(nvk_queue *q, nvk_image *img, const void *src, size_t row_bytes,
                                       uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t level)

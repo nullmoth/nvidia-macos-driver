@@ -41,10 +41,15 @@ int main(void) {
     assert(nvmtl_keep_verdict(seq) == -1);
     slot = seq + 2 * NVMTL_WIT_SLOTS;
     assert(nvmtl_keep_verdict(seq) == -1);
+    assert(g_wit_lapped == 2 && g_wit_leak == 0);
     slot = seq;
     assert(nvmtl_keep_verdict(seq) == 1);
     slot = 0;
     assert(nvmtl_keep_verdict(seq) == -1);
+    assert(g_wit_lapped == 2 && g_wit_leak == 1);
+    slot = seq;
+    assert(nvmtl_keep_verdict(seq + NVMTL_WIT_SLOTS) == -1);
+    assert(g_wit_lapped == 2 && g_wit_leak == 2);
     assert(nvmtl_keep_verdict(0) == 1);
     assert(nvmtl_keep_verdict(NVMTL_WSEQ_BLIND) == 0);
     assert(nvmtl_keep_verdict(NVMTL_WSEQ_LOST) == -1);
@@ -54,7 +59,7 @@ int main(void) {
     assert(nvmtl_keep_verdict(seq) == -1);
     g_wit_state = 1; keep = 0;
     assert(nvmtl_keep_verdict(seq) == 0);
-    puts("PASS: 10 witness completion/order cases");
+    puts("PASS: 11 witness completion/order cases; a lapped slot answers without the wait");
 }
 '''
 with tempfile.TemporaryDirectory(prefix='nvmtl-witness-order-') as directory:
