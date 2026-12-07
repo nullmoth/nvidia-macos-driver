@@ -16,7 +16,45 @@ pub(super) fn lower_vector_scalar_pointer_merge(san_ll: &str) -> Cow<'_, str> {
     }
 }
 
+fn vsm_prefilter_enabled() -> bool {
+    std::env::var_os("NVMTL_NO_VSM_PREFILTER").is_none()
+}
+
+fn contains_bytes(hay: &[u8], needle: &[u8]) -> bool {
+    let mut i = 0;
+    while let Some(rel) = hay[i..].iter().position(|&b| b == needle[0]) {
+        let at = i + rel;
+        if hay[at..].starts_with(needle) {
+            return true;
+        }
+        i = at + 1;
+    }
+    false
+}
+
+fn module_has_any_vec_mem_op(san_ll: &str) -> bool {
+    for line in san_ll.lines() {
+        let lb = line.as_bytes();
+        if !lb.contains(&b'<') || !contains_bytes(lb, b" x ") {
+            continue;
+        }
+        if line.trim_start().starts_with("store ") {
+            return true;
+        }
+        if let Some(def) = parse_def(line) {
+            if matches!(def.opcode, "getelementptr" | "load") {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn lower_impl(san_ll: &str, widen: bool) -> Cow<'_, str> {
+    let prefilter = vsm_prefilter_enabled();
+    if prefilter && !module_has_any_vec_mem_op(san_ll) {
+        return Cow::Borrowed(san_ll);
+    }
     let lines: Vec<&str> = san_ll.lines().collect();
     let mut out: Option<Vec<String>> = None;
     let mut i = 0;
@@ -28,7 +66,12 @@ fn lower_impl(san_ll: &str, widen: bool) -> Cow<'_, str> {
             while j < lines.len() && lines[j] != "}" {
                 j += 1;
             }
-            if let Some(rewritten) = rewrite_function_body(&lines[start..j], widen) {
+            let rewritten = if prefilter {
+                rewrite_function_body_prefiltered(&lines[start..j], widen)
+            } else {
+                rewrite_function_body(&lines[start..j], widen)
+            };
+            if let Some(rewritten) = rewritten {
                 let output = out.get_or_insert_with(|| {
                     let mut prefix = Vec::with_capacity(lines.len());
                     prefix.extend(lines[..i].iter().map(|line| (*line).to_string()));
@@ -90,7 +133,7 @@ fn parse_def(line: &str) -> Option<Def<'_>> {
     Some(Def { name, opcode, rest })
 }
 
-fn vec_elem_lanes(ty: &str) -> Option<(String, usize)> {
+fn vec_elem_lanes_ref(ty: &str) -> Option<(&str, usize)> {
     let ty = ty.trim();
     let inner = ty.strip_prefix('<')?.strip_suffix('>')?.trim();
     let (n, elem) = inner.split_once(" x ")?;
@@ -99,6 +142,11 @@ fn vec_elem_lanes(ty: &str) -> Option<(String, usize)> {
     if !is_simple_scalar(elem) {
         return None;
     }
+    Some((elem, lanes))
+}
+
+fn vec_elem_lanes(ty: &str) -> Option<(String, usize)> {
+    let (elem, lanes) = vec_elem_lanes_ref(ty)?;
     Some((elem.to_string(), lanes))
 }
 
@@ -622,6 +670,163 @@ impl Rewriter {
     }
 }
 
+fn scan_body_candidates(body: &[&str], widen: bool) -> (bool, bool) {
+    let mut has_vec_gep = false;
+    let mut has_phi_or_select = false;
+    let mut has_widen_vec = false;
+    let mut has_widen_scalar = false;
+
+    for line in body {
+        let lb = line.as_bytes();
+        if let Some(def) = parse_def(line) {
+            match def.opcode {
+                "phi" => {
+                    has_phi_or_select = true;
+                }
+                "select" => {
+                    if !has_phi_or_select && contains_bytes(def.rest.as_bytes(), b"ptr") {
+                        has_phi_or_select = true;
+                    }
+                }
+                "getelementptr" => {
+                    if !has_vec_gep || (widen && (!has_widen_vec || !has_widen_scalar)) {
+                        if let Some(g) = parse_gep(def.rest) {
+                            if let Some((elem, _)) = vec_elem_lanes_ref(g.src_ty) {
+                                if g.indices.len() == 1 {
+                                    has_vec_gep = true;
+                                }
+                                if widen
+                                    && !has_widen_vec
+                                    && split_ptr_operand(g.base_chunk)
+                                        .is_some_and(|(p, _)| is_word_addressable_ptr(p))
+                                    && !scalar_byte_width(elem).is_some_and(|w| w < 4)
+                                {
+                                    has_widen_vec = true;
+                                }
+                            } else if widen
+                                && !has_widen_scalar
+                                && is_simple_scalar(g.src_ty)
+                                && split_ptr_operand(g.base_chunk)
+                                    .is_some_and(|(p, _)| is_word_addressable_ptr(p))
+                                && !scalar_byte_width(g.src_ty).is_some_and(|w| w < 4)
+                            {
+                                has_widen_scalar = true;
+                            }
+                        }
+                    }
+                }
+                "load" => {
+                    if widen && (!has_widen_vec || !has_widen_scalar) && contains_bytes(lb, b"addrspace(") {
+                        let chunks = split_top_level(def.rest, ',');
+                        if chunks.len() >= 2 {
+                            if let Some((prefix, _)) = split_ptr_operand(chunks[1]) {
+                                if is_word_addressable_ptr(prefix) {
+                                    let ty = chunks[0].trim();
+                                    if let Some((elem, _)) = vec_elem_lanes_ref(ty) {
+                                        if !scalar_byte_width(elem).is_some_and(|w| w < 4) {
+                                            has_widen_vec = true;
+                                        }
+                                    } else if is_simple_scalar(ty)
+                                        && !scalar_byte_width(ty).is_some_and(|w| w < 4)
+                                    {
+                                        has_widen_scalar = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        } else if widen
+            && (!has_widen_vec || !has_widen_scalar)
+            && contains_bytes(lb, b"addrspace(")
+        {
+            if let Some(rest) = line.trim().strip_prefix("store ") {
+                let chunks = split_top_level(rest, ',');
+                if chunks.len() >= 2 {
+                    if let (Some((ty, _)), Some((prefix, _))) =
+                        (split_ptr_operand(chunks[0]), split_ptr_operand(chunks[1]))
+                    {
+                        if is_word_addressable_ptr(prefix) {
+                            if let Some((elem, _)) = vec_elem_lanes_ref(ty) {
+                                if !scalar_byte_width(elem).is_some_and(|w| w < 4) {
+                                    has_widen_vec = true;
+                                }
+                            } else if is_simple_scalar(ty)
+                                && !scalar_byte_width(ty).is_some_and(|w| w < 4)
+                            {
+                                has_widen_scalar = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if has_vec_gep && has_phi_or_select && (!widen || (has_widen_vec && has_widen_scalar)) {
+            break;
+        }
+    }
+
+    (
+        has_vec_gep && has_phi_or_select,
+        widen && has_widen_vec && has_widen_scalar,
+    )
+}
+
+fn rewrite_function_body_prefiltered(body: &[&str], widen: bool) -> Option<Vec<String>> {
+    let (need_classify, need_widen) = scan_body_candidates(body, widen);
+    if !need_classify && !need_widen {
+        return None;
+    }
+    let defs: BTreeMap<String, Def> = body
+        .iter()
+        .filter_map(|line| parse_def(line))
+        .filter(|d| match d.opcode {
+            "getelementptr" | "phi" => true,
+            "bitcast" => bitcast_source(d.rest).is_some(),
+            "select" => contains_bytes(d.rest.as_bytes(), b"ptr"),
+            _ => false,
+        })
+        .map(|d| (d.name.to_string(), d))
+        .collect();
+
+    let mut comp_elem: HashMap<String, String> = HashMap::default();
+
+    if need_classify {
+        let (pointees, mismatches) = classify(&defs);
+        if let Some(elem) = unify_mismatch_elem(&mismatches, &pointees) {
+            for m in component(&defs, &mismatches) {
+                comp_elem.entry(m).or_insert_with(|| elem.clone());
+            }
+        }
+    }
+    if need_widen {
+        for (members, elem) in widen_targets(body, &defs) {
+            for m in members {
+                comp_elem.entry(m).or_insert_with(|| elem.clone());
+            }
+        }
+    }
+
+    if comp_elem.is_empty() {
+        return None;
+    }
+    if body.iter().any(|l| l.contains(VSM_NAME_PREFIX)) {
+        return None;
+    }
+    let mut rw = Rewriter { counter: 0 };
+    let mut out: Vec<String> = Vec::with_capacity(body.len());
+    for line in body {
+        if let Some(rewritten) = rewrite_line(line, &comp_elem, &mut rw) {
+            out.extend(rewritten);
+        } else {
+            out.push(line.to_string());
+        }
+    }
+    Some(out)
+}
+
 fn rewrite_function_body(body: &[&str], widen: bool) -> Option<Vec<String>> {
     let defs: BTreeMap<String, Def> = body
         .iter()
@@ -1000,5 +1205,48 @@ entry:
             lower_vector_scalar_pointer_merge(src),
             Cow::Borrowed(value) if std::ptr::eq(value, src)
         ));
+    }
+
+    #[test]
+    fn prefiltered_rewrite_matches_unfiltered_on_scalar_only_and_mixed_modules() {
+        let scalar_only = "\
+define void @k(ptr addrspace(1) %a, ptr addrspace(1) %b, i64 %n) {
+entry:
+  %pa = getelementptr inbounds float, ptr addrspace(1) %a, i64 %n
+  %pb = getelementptr inbounds float, ptr addrspace(1) %b, i64 %n
+  br label %loop
+loop:
+  %p = phi ptr addrspace(1) [ %pa, %entry ], [ %pb, %loop ]
+  %v = load float, ptr addrspace(1) %p, align 4
+  store float %v, ptr addrspace(1) %p, align 4
+  br label %loop
+}
+";
+        assert!(!module_has_any_vec_mem_op(scalar_only));
+        assert!(matches!(
+            lower_impl(scalar_only, true),
+            Cow::Borrowed(v) if std::ptr::eq(v, scalar_only)
+        ));
+
+        let mixed = "\
+define void @k(ptr addrspace(1) %buf, i64 %i) {
+entry:
+  %p = getelementptr inbounds float, ptr addrspace(1) %buf, i64 %i
+  %v = load <4 x float>, ptr addrspace(1) %p, align 16
+  %s = load float, ptr addrspace(1) %p, align 4
+  store <4 x float> %v, ptr addrspace(1) %p, align 16
+  ret void
+}
+";
+        let lines: Vec<&str> = mixed.lines().collect();
+        let body = &lines[1..lines.len() - 1];
+        assert_eq!(
+            rewrite_function_body_prefiltered(body, true),
+            rewrite_function_body(body, true)
+        );
+        assert_eq!(
+            rewrite_function_body_prefiltered(body, false),
+            rewrite_function_body(body, false)
+        );
     }
 }
