@@ -50,7 +50,8 @@ struct nvk_cgl_bridge {
    void *apple_back[(PREFIX_BYTES - 8) / sizeof(void *)];
    bool automatic;
    bool legacy;
-   bool resize_pending;
+   atomic_bool resize_pending;
+   atomic_bool backing_check_due;
    unsigned pending_width, pending_height;
    GLint native_x, native_y;
    struct native_cleanup *cleanup_reserve;
@@ -108,10 +109,9 @@ void nvk_cgl_lwjgl_drawable_size(CGLContextObj context, unsigned width, unsigned
    pthread_mutex_unlock(&bridges_lock);
 }
 
-static void *original_noncurrent(void *engine, size_t offset)
+static void *original_noncurrent(void *engine, CGLContextObj current, size_t offset)
 {
    void *proc = NULL;
-   CGLContextObj current = CGLGetCurrentContext();
    if (current && *(void **)current == engine) return NULL;
    pthread_mutex_lock(&bridges_lock);
    for (struct nvk_cgl_bridge *b = bridges; b; b = b->next)
@@ -125,13 +125,26 @@ static void *original_noncurrent(void *engine, size_t offset)
 /* CGL and NSOpenGLContext call the public viewport dispatch during native
  * surface updates, sometimes before the context becomes current. Restrict
  * drawable sizing to those observed callers, preserving application viewports. */
+#define VIEWPORT_CALLER_SLOTS 64
+static _Thread_local struct { void *caller; bool native; } viewport_callers[VIEWPORT_CALLER_SLOTS];
+
+static bool native_viewport_caller(void *caller)
+{
+   size_t slot = (size_t)(((uintptr_t)caller * 0x9e3779b97f4a7c15ull) >> 58);
+   if (viewport_callers[slot].caller == caller) return viewport_callers[slot].native;
+   Dl_info info;
+   bool native = dladdr(caller, &info) && info.dli_sname &&
+      (!strcmp(info.dli_sname, "CGLSetSurface") ||
+       !strcmp(info.dli_sname, "-[NSOpenGLContext(NSOpenGLContextInternal) _updateOpenGLViewport]"));
+   viewport_callers[slot].caller = caller;
+   viewport_callers[slot].native = native;
+   return native;
+}
+
 static int native_viewport(void *engine, void *caller, GLint x, GLint y,
                            GLsizei width, GLsizei height)
 {
-   Dl_info info;
-   if (!dladdr(caller, &info) || !info.dli_sname) return 0;
-   if (strcmp(info.dli_sname, "CGLSetSurface") &&
-       strcmp(info.dli_sname, "-[NSOpenGLContext(NSOpenGLContextInternal) _updateOpenGLViewport]")) return 0;
+   if (!native_viewport_caller(caller)) return 0;
    pthread_mutex_lock(&bridges_lock);
    struct nvk_cgl_bridge *b;
    for (b = bridges; b && b->engine != engine; b = b->next) {}
@@ -151,10 +164,9 @@ static int native_viewport(void *engine, void *caller, GLint x, GLint y,
    return 1;
 }
 
-static struct nvk_cgl_bridge *bridge_current(void *engine)
+static struct nvk_cgl_bridge *bridge_for_context(void *engine, CGLContextObj context)
 {
    unsigned current_generation = atomic_load(&generation);
-   CGLContextObj context = CGLGetCurrentContext();
    if (thread_generation != current_generation || !thread_bridge ||
        thread_bridge->context != context || thread_bridge->engine != engine) {
       pthread_mutex_lock(&bridges_lock);
@@ -170,19 +182,23 @@ static struct nvk_cgl_bridge *bridge_current(void *engine)
    if (!initialize_capabilities(thread_bridge)) return NULL;
    unsigned width = thread_bridge->width, height = thread_bridge->height;
    GLint native_x = 0, native_y = 0;
-   pthread_mutex_lock(&bridges_lock);
-   bool pending = thread_bridge->resize_pending;
+   bool pending = atomic_load_explicit(&thread_bridge->resize_pending, memory_order_acquire);
    if (pending) {
-      width = thread_bridge->pending_width; height = thread_bridge->pending_height;
-      native_x = thread_bridge->native_x; native_y = thread_bridge->native_y;
-      thread_bridge->resize_pending = false;
+      pthread_mutex_lock(&bridges_lock);
+      pending = atomic_load(&thread_bridge->resize_pending);
+      if (pending) {
+         width = thread_bridge->pending_width; height = thread_bridge->pending_height;
+         native_x = thread_bridge->native_x; native_y = thread_bridge->native_y;
+         atomic_store(&thread_bridge->resize_pending, false);
+      }
+      pthread_mutex_unlock(&bridges_lock);
    }
-   pthread_mutex_unlock(&bridges_lock);
    /* GLFW can resize a Cocoa window through a path that does not pass the
     * CGLSetSurface/NSOpenGLContext viewport callers above.  The native CGL
     * surface still exposes its backing dimensions through this public CGL
     * parameter, so check it at the frame boundary as a fallback. */
-   if (thread_bridge->automatic && !pending) {
+   if (thread_bridge->automatic && !pending &&
+       atomic_exchange_explicit(&thread_bridge->backing_check_due, false, memory_order_relaxed)) {
       GLint surface[2] = {0, 0};
       if (CGLGetParameter(thread_bridge->context, kCGLCPSurfaceBackingSize, surface) == kCGLNoError &&
           surface[0] > 0 && surface[1] > 0 &&
@@ -211,6 +227,11 @@ static struct nvk_cgl_bridge *bridge_current(void *engine)
       /* Resizing attachments must not overwrite the application viewport. */
    }
    return thread_bridge;
+}
+
+static struct nvk_cgl_bridge *bridge_current(void *engine)
+{
+   return bridge_for_context(engine, CGLGetCurrentContext());
 }
 
 static nvk_zink_proc mesa_entrypoint(const char *name)
@@ -525,6 +546,7 @@ EXPORT int nvk_cgl_prepare_gld(void *engine, void *driver)
    b->context = context; b->engine = engine; b->driver = driver;
    b->legacy = profile == 0;
    b->automatic = true; b->engine_back = back;
+   atomic_store(&b->backing_check_due, true);
    memcpy(b->original, context, PREFIX_BYTES);
    /* Every nonzero private slot directs gliInitDispatchTable to write here. */
    for (size_t i = 0; i < sizeof(b->apple_back) / sizeof(b->apple_back[0]); ++i)
@@ -919,6 +941,7 @@ static int present_drawable(CGLContextObj context)
    if (!context || context != CGLGetCurrentContext()) return fail("Present requires the context current");
    struct nvk_cgl_bridge *b = bridge_current(*(void **)context);
    if (!b) return 0;
+   atomic_store_explicit(&b->backing_check_due, true, memory_order_relaxed);
    if (!prepare_iosurface_flush(b)) return 0;
    drain_native_cleanups(b);
    if (b->apple_uncertain) return fail("Apple presentation completion uncertain; resources quarantined");
