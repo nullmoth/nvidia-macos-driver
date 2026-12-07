@@ -281,7 +281,9 @@ bias_check = r'''
 #include "nvmtl_vk.h"
 static int enabled; static float constant_value,slope_value,clamp_value;
 static void pvkCmdSetDepthBiasEnable(void *c,int value) { enabled=value; }
-static void pvkCmdSetDepthBias(void *c,float b,float cl,float s) { constant_value=b;clamp_value=cl;slope_value=s; }
+static int bias_calls,state_cache;
+static void pvkCmdSetDepthBias(void *c,float b,float cl,float s) { bias_calls++;constant_value=b;clamp_value=cl;slope_value=s; }
+int nvmtl_vk_state_cache_on(void) { return state_cache; }
 ''' + bias + r'''
 static int g_dyn3,g_provoking,g_clip,g_wide,g_sample_locations,g_depth_bounds;
 static unsigned states(int hasDepth,nvk_pipeline *out,unsigned samples) {
@@ -291,11 +293,18 @@ static unsigned states(int hasDepth,nvk_pipeline *out,unsigned samples) {
     return dsci.dynamicStateCount;
 }
 int main(void) {
-    nvk_cmdbuf c={0};
-    nvmtl_vk_cmd_set_depth_bias(&c,0,0,0); assert(!enabled);
-    nvmtl_vk_cmd_set_depth_bias(&c,1,2,3); assert(enabled && constant_value==1 && slope_value==2 && clamp_value==3);
-    nvmtl_vk_cmd_set_depth_bias(&c,0,2,0); assert(enabled);
-    nvmtl_vk_cmd_set_depth_bias(&c,0,0,0); assert(!enabled);
+    for(state_cache=0;state_cache<2;state_cache++) {
+        nvk_cmdbuf c={0};
+        nvmtl_vk_cmd_set_depth_bias(&c,0,0,0); assert(!enabled);
+        nvmtl_vk_cmd_set_depth_bias(&c,1,2,3); assert(enabled && constant_value==1 && slope_value==2 && clamp_value==3);
+        nvmtl_vk_cmd_set_depth_bias(&c,0,2,0); assert(enabled);
+        nvmtl_vk_cmd_set_depth_bias(&c,0,0,0); assert(!enabled);
+        bias_calls=0;
+        nvmtl_vk_cmd_set_depth_bias(&c,0,0,0); assert(bias_calls==!state_cache);
+        nvmtl_vk_cmd_set_depth_bias(&c,-0.0f,0,0); assert(bias_calls==1+!state_cache && !enabled);
+        c.dyn_valid=0;
+        nvmtl_vk_cmd_set_depth_bias(&c,-0.0f,0,0); assert(bias_calls==2+!state_cache);
+    }
     for(unsigned flags=0;flags<256;flags++) {
         g_dyn3=flags&1;g_provoking=flags&2;g_clip=flags&4;g_wide=flags&8;g_sample_locations=flags&16;g_depth_bounds=!!(flags&128);
         nvk_pipeline p={.has_stencil=!!(flags&32),.vin_dyn=!!(flags&64)};
@@ -304,7 +313,7 @@ int main(void) {
     g_dyn3=g_provoking=g_clip=g_wide=g_sample_locations=g_depth_bounds=1;
     /* 16 depth/stencil + depth-bias enable + 2 depth bounds + polygon, provoking, clip, stride, width, sample locations */
     nvk_pipeline p={.has_stencil=1,.vin_dyn=1}; assert(states(1,&p,4)==25);
-    puts("PASS: depth bias is disabled at zero; all 256 dynamic-state combinations fit without duplicates");
+    puts("PASS: depth bias is disabled at zero, redundant updates are cached only when enabled; all 256 dynamic-state combinations fit without duplicates");
 }
 '''
 
