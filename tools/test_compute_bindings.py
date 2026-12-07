@@ -53,6 +53,7 @@ fixture = r'''
 #define nvmtl_igw_note(...) ((void)0)
 static VkPhysicalDeviceLimits g_lim = {.maxComputeWorkGroupCount={65535,65535,65535}};
 static VkDescriptorSet g_heapSet=(VkDescriptorSet)30;
+static VkDescriptorSet g_emptySet=(VkDescriptorSet)29;
 static VkPipeline g_visibility_sum_pipeline=(VkPipeline)90;
 static VkPipelineLayout g_visibility_sum_layout=(VkPipelineLayout)91;
 static VkPipeline g_convinst_pipeline=(VkPipeline)92;
@@ -65,7 +66,9 @@ typedef struct { nvmtl_host_copy_bindings host_copies; } nvmtl_bindtable;
 static VkPipeline bound_pipeline;
 static VkDescriptorSet snapshots[2]={(VkDescriptorSet)10,(VkDescriptorSet)20};
 static uint32_t snapshot_offsets[2]={0,256};
+static unsigned snap_calls[2];
 static VkDescriptorSet nvmtl_snapshot_set_c(nvk_cmdbuf *c,unsigned i,nvk_pipeline *p) {
+    snap_calls[i]++;
     c->dyn_out[i]=snapshot_offsets[i]; return fail_snapshot ? VK_NULL_HANDLE : snapshots[i];
 }
 static VkDescriptorSet nvmtl_snapshot_set_t(nvk_cmdbuf *c,unsigned i,unsigned high,const uint64_t *mask) {
@@ -84,10 +87,11 @@ void nvmtl_vk_cmd_barrier(nvk_cmdbuf *c) { barrier_calls++; }
 static void pvkCmdBindPipeline(VkCommandBuffer cb,VkPipelineBindPoint point,VkPipeline p) {
     assert(point==VK_PIPELINE_BIND_POINT_COMPUTE); pipeline_calls++; bound_pipeline=p;
 }
+static unsigned last_count, last_ndyn;
 static void pvkCmdBindDescriptorSets(VkCommandBuffer cb,VkPipelineBindPoint point,VkPipelineLayout layout,
         unsigned first,unsigned count,const VkDescriptorSet *sets,unsigned ndyn,const unsigned *offsets) {
-    assert(point==VK_PIPELINE_BIND_POINT_COMPUTE && first==0 && count>=2 && count<=3 && ndyn<=2);
-    assert(sets[0] && sets[1]); set_calls++;
+    assert(point==VK_PIPELINE_BIND_POINT_COMPUTE && first==0 && count>=1 && count<=3 && ndyn<=2);
+    assert(sets[0] && (count<2 || sets[1])); last_count=count; last_ndyn=ndyn; set_calls++;
 }
 static void pvkCmdPushConstants(VkCommandBuffer cb,VkPipelineLayout layout,VkShaderStageFlags stage,
         unsigned offset,unsigned bytes,const void *data) { push_calls++; }
@@ -240,6 +244,23 @@ int main(void) {
     assert(bound_pipeline==(VkPipeline)p.pipe && pipeline_calls==before_pipelines+3);
     assert(set_calls==before_sets+1 && dispatch_calls==before_dispatches+6);
     puts("PASS: instance conversion restores app pipeline; repeated app/conversion binds stay elided; rejected conversions preserve cached state");
+    nvk_cmdbuf ns1={0};
+    nvk_pipeline pns1={.pipe=(void *)55,.layout=(void *)45,.compute_no_set1=1};
+    nvk_pipeline pns2={.pipe=(void *)56,.layout=(void *)45,.compute_no_set1=1};
+    g_heapSet=(VkDescriptorSet)30; ubo=1;
+    unsigned s1_before=snap_calls[1], sets_before=set_calls;
+    nvmtl_vk_cmd_dispatch_threads(&ns1,&pns1,threads,tg);
+    assert(snap_calls[1]==s1_before && set_calls==sets_before+1 && last_count==3 && last_ndyn==1);
+    nvmtl_vk_cmd_dispatch_threads(&ns1,&pns2,threads,tg);
+    assert(snap_calls[1]==s1_before && set_calls==sets_before+1);
+    nvmtl_vk_cmd_dispatch_indirect_tg(&ns1,&pns1,&buffer,0,tg);
+    assert(snap_calls[1]==s1_before && set_calls==sets_before+1);
+    nvmtl_vk_cmd_dispatch(&ns1,&pns1,1,1,1);
+    assert(snap_calls[1]==s1_before && set_calls==sets_before+1);
+    g_heapSet=VK_NULL_HANDLE;
+    nvmtl_vk_cmd_dispatch_threads(&ns1,&pns1,threads,tg);
+    assert(snap_calls[1]==s1_before && set_calls==sets_before+2 && last_count==1 && last_ndyn==1);
+    puts("PASS: compute_no_set1 skips set 1 snapshots, binds 1 dynamic offset, and elides binds across shared layouts");
 }
 '''
 with tempfile.TemporaryDirectory(prefix='nvmtl-compute-bindings-') as tmp:

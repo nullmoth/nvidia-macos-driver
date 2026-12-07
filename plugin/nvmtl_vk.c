@@ -5056,6 +5056,97 @@ static VkSampleLocationsInfoEXT nvmtl_sample_info(const nvmtl_sample_pattern *p,
 #define NVMTL_FETCH_BINDING 192
 #include "nvmtl_a8_fetch.h"
 static VkDescriptorSetLayout g_fetchLayout, g_emptyLayout;
+static VkDescriptorPool g_emptyPool;
+static VkDescriptorSet g_emptySet;
+static int nvmtl_compute_skip_set1_on(void)
+{
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("NVMTL_COMPUTE_SKIP_SET1"); on = !(e && e[0] == '0'); }
+    return on;
+}
+static int nvmtl_layout_intern_on(void)
+{
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("NVMTL_LAYOUT_INTERN"); on = !(e && e[0] == '0'); }
+    return on;
+}
+static int nvmtl_empty_set_ensure_locked(void)
+{
+    if (!g_emptyLayout) {
+        VkDescriptorSetLayoutCreateInfo eli = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, NULL, 0, 0, NULL };
+        if (pvkCreateDescriptorSetLayout(g_dev, &eli, NULL, &g_emptyLayout) != VK_SUCCESS) { g_emptyLayout = VK_NULL_HANDLE; return -1; }
+    }
+    if (!g_emptySet) {
+        if (!g_emptyPool) {
+            VkDescriptorPoolSize ps = { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1 };
+            VkDescriptorPoolCreateInfo pci = { VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, NULL, 0, 1, 1, &ps };
+            if (pvkCreateDescriptorPool(g_dev, &pci, NULL, &g_emptyPool) != VK_SUCCESS) { g_emptyPool = VK_NULL_HANDLE; return -1; }
+        }
+        VkDescriptorSetAllocateInfo ai = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, NULL, g_emptyPool, 1, &g_emptyLayout };
+        if (pvkAllocateDescriptorSets(g_dev, &ai, &g_emptySet) != VK_SUCCESS) { g_emptySet = VK_NULL_HANDLE; return -1; }
+    }
+    return 0;
+}
+#define NVMTL_PL_CACHE_CAP 64
+typedef struct {
+    uint32_t nsl, npc;
+    VkDescriptorSetLayout sl[4];
+    VkPushConstantRange pc[2];
+    void *layout;
+} nvmtl_pl_ent;
+static pthread_mutex_t g_playout_lock = PTHREAD_MUTEX_INITIALIZER;
+static nvmtl_pl_ent g_playout_cache[NVMTL_PL_CACHE_CAP];
+static unsigned g_playout_cache_n;
+static VkResult nvmtl_pipeline_layout_get(uint32_t nsl, const VkDescriptorSetLayout *sl,
+                                          uint32_t npc, const VkPushConstantRange *pc,
+                                          void **out, uint8_t *shared)
+{
+    VkPipelineLayoutCreateInfo plci = { VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, NULL, 0, nsl, sl, npc, npc ? pc : NULL };
+    if (!nvmtl_layout_intern_on() || nsl > 4 || npc > 2) {
+        *shared = 0;
+        return nvmtl_opaque_CreatePipelineLayout(g_dev, &plci, NULL, out);
+    }
+    nvmtl_pl_ent want; memset(&want, 0, sizeof want);
+    want.nsl = nsl; want.npc = npc;
+    if (nsl) memcpy(want.sl, sl, nsl * sizeof(VkDescriptorSetLayout));
+    if (npc) memcpy(want.pc, pc, npc * sizeof(VkPushConstantRange));
+    pthread_mutex_lock(&g_playout_lock);
+    for (unsigned i = 0; i < g_playout_cache_n; i++) {
+        const nvmtl_pl_ent *e = &g_playout_cache[i];
+        if (e->nsl == want.nsl && e->npc == want.npc
+            && !memcmp(e->sl, want.sl, sizeof want.sl)
+            && !memcmp(e->pc, want.pc, sizeof want.pc)) {
+            *out = e->layout; *shared = 1;
+            pthread_mutex_unlock(&g_playout_lock);
+            return VK_SUCCESS;
+        }
+    }
+    pthread_mutex_unlock(&g_playout_lock);
+    void *created = NULL;
+    VkResult r = nvmtl_opaque_CreatePipelineLayout(g_dev, &plci, NULL, &created);
+    if (r != VK_SUCCESS) return r;
+    pthread_mutex_lock(&g_playout_lock);
+    for (unsigned i = 0; i < g_playout_cache_n; i++) {
+        const nvmtl_pl_ent *e = &g_playout_cache[i];
+        if (e->nsl == want.nsl && e->npc == want.npc
+            && !memcmp(e->sl, want.sl, sizeof want.sl)
+            && !memcmp(e->pc, want.pc, sizeof want.pc)) {
+            *out = e->layout; *shared = 1;
+            pthread_mutex_unlock(&g_playout_lock);
+            pvkDestroyPipelineLayout(g_dev, (VkPipelineLayout)created, NULL);
+            return VK_SUCCESS;
+        }
+    }
+    if (g_playout_cache_n < NVMTL_PL_CACHE_CAP) {
+        want.layout = created;
+        g_playout_cache[g_playout_cache_n++] = want;
+        *out = created; *shared = 1;
+    } else {
+        *out = created; *shared = 0;
+    }
+    pthread_mutex_unlock(&g_playout_lock);
+    return VK_SUCCESS;
+}
 static VkDescriptorPool g_fetchPools[64]; static unsigned g_nfetchPools;
 static int nvmtl_fbfetch_on(void)
 {
@@ -5135,7 +5226,7 @@ static int nvmtl_fetch_layouts_locked(void)
     VkDescriptorSetLayoutCreateInfo fli = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, NULL, 0, NVMTL_NCOL, fb };
     VkDescriptorSetLayoutCreateInfo eli = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, NULL, 0, 0, NULL };
     if (pvkCreateDescriptorSetLayout(g_dev, &fli, NULL, &g_fetchLayout) != VK_SUCCESS) { g_fetchLayout = VK_NULL_HANDLE; return -1; }
-    if (pvkCreateDescriptorSetLayout(g_dev, &eli, NULL, &g_emptyLayout) != VK_SUCCESS) { g_emptyLayout = VK_NULL_HANDLE; return -1; }
+    if (!g_emptyLayout && pvkCreateDescriptorSetLayout(g_dev, &eli, NULL, &g_emptyLayout) != VK_SUCCESS) { g_emptyLayout = VK_NULL_HANDLE; return -1; }
     return 0;
 }
 static void nvmtl_fetch_barrier(nvk_cmdbuf *c)
@@ -6248,7 +6339,7 @@ static void nvmtl_failed_pipeline(nvk_pipeline *pipeline)
 {
     if (pipeline->pipe) pvkDestroyPipeline(g_dev, (VkPipeline)pipeline->pipe, NULL);
     if (pipeline->mod) pvkDestroyShaderModule(g_dev, (VkShaderModule)pipeline->mod, NULL);
-    if (pipeline->layout) pvkDestroyPipelineLayout(g_dev, (VkPipelineLayout)pipeline->layout, NULL);
+    if (pipeline->layout && !pipeline->layout_shared) pvkDestroyPipelineLayout(g_dev, (VkPipelineLayout)pipeline->layout, NULL);
     if (pipeline->rp) { nvmtl_fb_cache_drop_rp((VkRenderPass)pipeline->rp); pvkDestroyRenderPass(g_dev, (VkRenderPass)pipeline->rp, NULL); }
     free(pipeline->ag_src);
     memset(pipeline, 0, sizeof *pipeline);
@@ -6471,8 +6562,7 @@ static int nvmtl_vk_pipeline_create_impl_lifetime_body(const void *vs, size_t vn
     if (g_sample_locations) pc[npc++] = (VkPushConstantRange){ VK_SHADER_STAGE_FRAGMENT_BIT, NVMTL_SAMPLE_POSITION_OFFSET,
         out->stencil_emu ? NVMTL_STENCIL_EMU_OFFSET + 4u - NVMTL_SAMPLE_POSITION_OFFSET : NVMTL_SAMPLE_POSITION_BYTES };
     else if (out->stencil_emu) pc[npc++] = (VkPushConstantRange){ VK_SHADER_STAGE_FRAGMENT_BIT, NVMTL_STENCIL_EMU_OFFSET, 4u };
-    VkPipelineLayoutCreateInfo plci = { VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, NULL, 0, nsl, sl2, npc, npc ? pc : NULL };
-    NVMTL_PIPELINE_STAGE(nvmtl_opaque_CreatePipelineLayout(g_dev, &plci, NULL, &out->layout), "vkCreatePipelineLayout");
+    NVMTL_PIPELINE_STAGE(nvmtl_pipeline_layout_get(nsl, sl2, npc, npc ? pc : NULL, &out->layout, &out->layout_shared), "vkCreatePipelineLayout");
 
     VkPipelineVertexInputDivisorStateCreateInfoKHR vdi = { VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_DIVISOR_STATE_CREATE_INFO_KHR, NULL, ndiv, vdiv };
     VkPipelineVertexInputStateCreateInfo vi = { VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO, ndiv ? &vdi : NULL, 0, nvib, vib, nvia, via };
@@ -6742,9 +6832,19 @@ static int nvmtl_vk_compute_pipeline_create_g_lifetime_body(const void *cs, size
     VKCK(pvkCreateShaderModule(g_dev, &smi, NULL, &mod), "vkCreateShaderModule(compute)");
     out->mod = mod;
     VkDescriptorSetLayout sl2c[3] = { g_setLayout, g_setLayout, g_heapLayout };
+    uint32_t nslc = g_heapSet ? 3u : 2u;
+    if (nvmtl_compute_skip_set1_on() && !nvmtl_spirv_uses_set(cs, n / 4, 1)) {
+        pthread_mutex_lock(&g_desc_lock);
+        const int ok = nvmtl_empty_set_ensure_locked() == 0;
+        pthread_mutex_unlock(&g_desc_lock);
+        if (ok) {
+            out->compute_no_set1 = 1;
+            sl2c[1] = g_emptyLayout;
+            nslc = g_heapSet ? 3u : 1u;
+        }
+    }
     VkPushConstantRange pcr = { VK_SHADER_STAGE_COMPUTE_BIT, 0, NVMTL_DISPATCH_PC_BYTES };
-    VkPipelineLayoutCreateInfo plci = { VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, NULL, 0, g_heapSet ? 3 : 2, sl2c, 1, &pcr };
-    VKCK(nvmtl_opaque_CreatePipelineLayout(g_dev, &plci, NULL, &out->layout), "vkCreatePipelineLayout(compute)");
+    VKCK(nvmtl_pipeline_layout_get(nslc, sl2c, 1, &pcr, &out->layout, &out->layout_shared), "vkCreatePipelineLayout(compute)");
     VkComputePipelineCreateInfo cpi = { VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO, NULL, 0,
         { VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, NULL, 0, VK_SHADER_STAGE_COMPUTE_BIT, mod, "main", NULL },
         out->layout, VK_NULL_HANDLE, -1 };
@@ -7691,8 +7791,11 @@ void nvmtl_vk_cmd_dispatch_threads(nvk_cmdbuf *c, nvk_pipeline *p, const uint32_
     uint32_t tg[3], groups[3];
     for (int d = 0; d < 3; d++) { if (!tgIn[d] || !threads[d]) return; tg[d] = tgIn[d]; groups[d] = (threads[d] + tg[d] - 1) / tg[d]; }
     if (!(p = nvmtl_align_guard_pick(c, p))) { c->skipped++; return; }
-    VkDescriptorSet s[3] = { nvmtl_snapshot_set_c(c, 0, p), nvmtl_snapshot_set_c(c, 1, p), g_heapSet };
-    if (!s[0] || !s[1]) { c->nobind = 1; return; }
+    VkDescriptorSet s[3] = { nvmtl_snapshot_set_c(c, 0, p),
+                             p->compute_no_set1 ? g_emptySet : nvmtl_snapshot_set_c(c, 1, p), g_heapSet };
+    const uint32_t scount = p->compute_no_set1 ? (g_heapSet ? 3u : 1u) : (g_heapSet ? 3u : 2u);
+    const uint32_t doff = nvmtl_table_ubo() ? (p->compute_no_set1 ? 1u : 2u) : 0u;
+    if (!s[0] || (scount >= 2u && !s[1])) { c->nobind = 1; return; }
     c->nobind = 0;
     int bound = 0;
     for (uint32_t mask = 0; mask < 8; mask++) {
@@ -7709,7 +7812,7 @@ void nvmtl_vk_cmd_dispatch_threads(nvk_cmdbuf *c, nvk_pipeline *p, const uint32_
         VkPipeline vp = nvmtl_compute_variant_cached(c, p, local);
         if (!vp) { c->skipped++; continue; }
         nvmtl_bind_compute_pipeline(c, vp);
-        if (!bound) { nvmtl_bind_compute_sets(c, (VkPipelineLayout)p->layout, g_heapSet ? 3 : 2, s, nvmtl_table_ubo() ? 2 : 0, c->dyn_out); bound = 1; }
+        if (!bound) { nvmtl_bind_compute_sets(c, (VkPipelineLayout)p->layout, scount, s, doff, c->dyn_out); bound = 1; }
         // Metal allows any group count per axis; Vulkan caps it (NVK: 0x7fffffff x 65535 x 65535, the width of the QMD
         // grid fields). Geekbench's OpenCL Face Detection dispatched past 65535 on y and NAK's nak_fill_qmd aborted the
         // process. Split into chunks and advance thread_base/threadgroup_base, which the translated kernel adds to
@@ -7801,12 +7904,15 @@ void nvmtl_vk_cmd_dispatch_indirect_tg(nvk_cmdbuf *c, nvk_pipeline *p, nvk_buffe
     if (!(p = nvmtl_align_guard_pick(c, p))) { c->skipped++; return; }
     VkPipeline vp = nvmtl_compute_variant_cached(c, p, tg);
     if (!vp) { c->skipped++; return; }
-    VkDescriptorSet s[3] = { nvmtl_snapshot_set_c(c, 0, p), nvmtl_snapshot_set_c(c, 1, p), g_heapSet };
-    if (!s[0] || !s[1]) { c->nobind = 1; return; }
+    VkDescriptorSet s[3] = { nvmtl_snapshot_set_c(c, 0, p),
+                             p->compute_no_set1 ? g_emptySet : nvmtl_snapshot_set_c(c, 1, p), g_heapSet };
+    const uint32_t scount = p->compute_no_set1 ? (g_heapSet ? 3u : 1u) : (g_heapSet ? 3u : 2u);
+    const uint32_t doff = nvmtl_table_ubo() ? (p->compute_no_set1 ? 1u : 2u) : 0u;
+    if (!s[0] || (scount >= 2u && !s[1])) { c->nobind = 1; return; }
     c->nobind = 0;
     (void)g;   // the grid is the GPU's to write: never read at record time (it was stale or 0, Eevee's light culling)
     nvmtl_bind_compute_pipeline(c, vp);
-    nvmtl_bind_compute_sets(c, (VkPipelineLayout)p->layout, g_heapSet ? 3 : 2, s, nvmtl_table_ubo() ? 2 : 0, c->dyn_out);
+    nvmtl_bind_compute_sets(c, (VkPipelineLayout)p->layout, scount, s, doff, c->dyn_out);
     // 0x80000000 | threadgroup size: the shader takes threads_per_grid and threadgroups_per_grid from NumWorkgroups
     // (translator stage_input/kernel_grid.rs), the grid the GPU actually dispatched
     const uint32_t F = 0x80000000u;
@@ -7823,10 +7929,12 @@ void nvmtl_vk_cmd_dispatch(nvk_cmdbuf *c, nvk_pipeline *p, uint32_t gx, uint32_t
     c->host_copy_untracked = 1;
     nvmtl_bind_compute_pipeline(c, (VkPipeline)p->pipe);
     VkDescriptorSet s[3] = { p->storage16_bias ? nvmtl_snapshot_set_c(c, 0, p) : nvmtl_snapshot_set_t(c, 0, p->stex_hi[0], p->tbany ? p->tbm[0] : NULL),
-                             nvmtl_snapshot_set_t(c, 1, p->stex_hi[1], p->tbany ? p->tbm[1] : NULL), g_heapSet };
-    if (!s[0] || !s[1]) { c->nobind = 1; return; }
+                             p->compute_no_set1 ? g_emptySet : nvmtl_snapshot_set_t(c, 1, p->stex_hi[1], p->tbany ? p->tbm[1] : NULL), g_heapSet };
+    const uint32_t scount = p->compute_no_set1 ? (g_heapSet ? 3u : 1u) : (g_heapSet ? 3u : 2u);
+    const uint32_t doff = nvmtl_table_ubo() ? (p->compute_no_set1 ? 1u : 2u) : 0u;
+    if (!s[0] || (scount >= 2u && !s[1])) { c->nobind = 1; return; }
     c->nobind = 0;
-    nvmtl_bind_compute_sets(c, (VkPipelineLayout)p->layout, g_heapSet ? 3 : 2, s, nvmtl_table_ubo() ? 2 : 0, c->dyn_out);
+    nvmtl_bind_compute_sets(c, (VkPipelineLayout)p->layout, scount, s, doff, c->dyn_out);
     // This path reads WorkgroupId raw (no base push constants), so it cannot be chunked. Past the device's group
     // count NAK aborts the whole app inside nak_fill_qmd; refuse the one dispatch loudly instead.
     if ((g_lim.maxComputeWorkGroupCount[1] && gy > g_lim.maxComputeWorkGroupCount[1]) ||
@@ -13048,7 +13156,7 @@ void nvmtl_vk_pipeline_destroy(nvk_pipeline *p)
     pthread_mutex_unlock(&g_rpv_lock);
     if (p->rp) { nvmtl_fb_cache_drop_rp((VkRenderPass)p->rp); pvkDestroyRenderPass(g_dev, (VkRenderPass)p->rp, NULL); }
     if (p->mod) pvkDestroyShaderModule(g_dev, (VkShaderModule)p->mod, NULL);
-    if (p->layout) pvkDestroyPipelineLayout(g_dev, (VkPipelineLayout)p->layout, NULL);
+    if (p->layout && !p->layout_shared) pvkDestroyPipelineLayout(g_dev, (VkPipelineLayout)p->layout, NULL);
     free(p->ag_src);
     memset(p, 0, sizeof *p);
     static _Atomic unsigned long long freed;
