@@ -1,0 +1,49 @@
+--- a/src/nouveau/compiler/nak_nir.c
++++ b/src/nouveau/compiler/nak_nir.c
+@@ -2755,24 +2755,27 @@ split_wide_global_load(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+    const unsigned comp_bytes = intr->def.bit_size / 8;
+    const unsigned bytes = comp_bytes * intr->def.num_components;
+    const unsigned align = nir_intrinsic_align(intr);
+-   if (bytes <= align || intr->def.num_components == 1 || comp_bytes > align)
++   if (bytes <= align)
+       return false;
+ 
++   const unsigned piece_bytes = MIN2(align, comp_bytes);
++   const unsigned piece_count = bytes / piece_bytes;
+    b->cursor = nir_before_instr(&intr->instr);
+-   nir_def *comps[NIR_MAX_VEC_COMPONENTS];
++   nir_def *pieces[NIR_MAX_VEC_COMPONENTS * 8];
+    const int base = nir_intrinsic_has_base(intr) ? nir_intrinsic_base(intr) : 0;
+-   for (unsigned i = 0; i < intr->def.num_components; i++) {
+-      nir_def *v = nir_load_global_nv(b, 1, intr->def.bit_size, intr->src[0].ssa, intr->src[1].ssa,
++   for (unsigned i = 0; i < piece_count; i++) {
++      nir_def *v = nir_load_global_nv(b, 1, piece_bytes * 8, intr->src[0].ssa, intr->src[1].ssa,
+                                       intr->src[2].ssa);
+       nir_intrinsic_instr *one = nir_def_as_intrinsic(v);
+       if (nir_intrinsic_has_base(one))
+-         nir_intrinsic_set_base(one, base + (int)(i * comp_bytes));
++         nir_intrinsic_set_base(one, base + (int)(i * piece_bytes));
+       nir_intrinsic_set_access(one, nir_intrinsic_access(intr));
+-      nir_intrinsic_set_align_mul(one, comp_bytes);
++      nir_intrinsic_set_align_mul(one, piece_bytes);
+       nir_intrinsic_set_align_offset(one, 0);
+-      comps[i] = v;
++      pieces[i] = v;
+    }
+-   nir_def_replace(&intr->def, nir_vec(b, comps, intr->def.num_components));
++   nir_def_replace(&intr->def, nir_extract_bits(b, pieces, piece_count, 0, intr->def.num_components,
++                                                intr->def.bit_size));
+    return true;
+ }
+ 
+@@ -3089,8 +3092,8 @@ nak_postprocess_nir(nir_shader *nir,
+ 
+    /* NullMoth: the last word on access width. A global load wider than its alignment still reached instruction
+     * selection after both splits on VFX ray-tracing kernels (3 x 32 bit, align 4), and from_nir.rs asserts size <= align
+-    * ("Internal compiler error in NAK"). Whatever pass made it, it is split here into loads of one component each,
+-    * each at the alignment that component has, with the same predicate and address. */
++    * ("Internal compiler error in NAK"). Whatever pass made it, it is split here into loads no wider than its alignment
++    * and no wider than one component, with the same predicate and address, and the pieces are reassembled. */
+    OPT(nir, nak_nir_split_wide_global_loads);
+ 
+    OPT(nir, nir_convert_to_lcssa, false, false);
