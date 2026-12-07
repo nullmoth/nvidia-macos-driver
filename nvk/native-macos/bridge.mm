@@ -90,7 +90,7 @@ struct Surface {
 };
 struct Queue { VkQueue raw{}; uint32_t family{}; std::weak_ptr<Device> dev; };
 struct Image { VkImage raw{}; VkDeviceMemory memory{}; bool acquired{},present_pending{}; };
-struct MailboxFrame { uint32_t index; VkSemaphore ready; };
+struct MailboxFrame { uint32_t index; VkSemaphore ready; VkFence done; };
 struct Frame;
 struct Chain {
    std::shared_ptr<Device> dev;
@@ -113,9 +113,12 @@ struct Chain {
    bool hud_disabled{};
 #endif
    std::mutex mutex;
+   std::mutex mailbox_reap_mutex;
    std::condition_variable available;
    uint32_t cursor{};
    std::optional<MailboxFrame> mailbox_pending;
+   std::vector<MailboxFrame> mailbox_retiring;
+   std::vector<VkFence> mailbox_fence_pool;
    bool mailbox_scheduled{};
    bool retired{};
    VkResult present_error{VK_SUCCESS};
@@ -137,7 +140,7 @@ struct Device {
    VkQueue copy_queue{};
    bool swapchain{};
    bool private_copy_queue{};
-   bool mailbox{}, ordered_async{};
+   bool mailbox{}, mailbox_async{true}, ordered_async{};
    VkFence mailbox_fence{};
    bool reuse_present_resources{}, profile_present{};
    VkDeviceSize host_present_alignment{};
@@ -177,8 +180,127 @@ void fail_presenter(Device *d) {
    }
    fprintf(stderr,"NVK Bridge: asynchronous presentation failed; device/resources retained\n");
 }
+void finish_mailbox_frames(const std::shared_ptr<Chain> &c,std::vector<MailboxFrame> &completed) {
+   auto d=c->dev;
+   if(completed.empty() || d->uncertain)return;
+   std::vector<VkFence> overflow;
+   {
+      std::lock_guard<std::recursive_mutex> submit(d->submit);
+      if(d->uncertain)return;
+      for(auto &f:completed) {
+         if(f.ready) { DP(d,DestroySemaphore)(d->raw,f.ready,nullptr);f.ready=VK_NULL_HANDLE; }
+      }
+   }
+   {
+      std::lock_guard<std::mutex> lock(c->mutex);
+      for(auto &f:completed) {
+         if(f.done) {
+            if(c->mailbox_fence_pool.size()<16)c->mailbox_fence_pool.push_back(f.done);
+            else overflow.push_back(f.done);
+            f.done=VK_NULL_HANDLE;
+         }
+         if(f.index<c->images.size()) {
+            c->images[f.index].acquired=false;
+            c->images[f.index].present_pending=false;
+         }
+      }
+      c->available.notify_all();
+   }
+   if(!overflow.empty() && !d->uncertain) {
+      std::lock_guard<std::recursive_mutex> submit(d->submit);
+      if(!d->uncertain)for(auto fence:overflow)DP(d,DestroyFence)(d->raw,fence,nullptr);
+   }
+   completed.clear();
+}
+VkResult poll_mailbox_fence(const std::shared_ptr<Device> &d,VkFence fence) {
+   if(!fence)return VK_SUCCESS;
+   if(auto status=DP(d,GetFenceStatus))return status(d->raw,fence);
+   VkResult r=DP(d,WaitForFences)(d->raw,1,&fence,VK_TRUE,0);
+   return r==VK_TIMEOUT?VK_NOT_READY:r;
+}
+bool reap_mailbox_retiring(const std::shared_ptr<Chain> &c) {
+   auto d=c->dev;
+   if(d->uncertain)return false;
+   std::lock_guard<std::mutex> reap(c->mailbox_reap_mutex);
+   std::vector<MailboxFrame> batch;
+   {
+      std::lock_guard<std::mutex> lock(c->mutex);
+      if(c->mailbox_retiring.empty())return false;
+      batch.swap(c->mailbox_retiring);
+   }
+   std::vector<MailboxFrame> done,busy;
+   for(auto &f:batch) {
+      if(d->uncertain) { busy.push_back(f);continue; }
+      VkResult st=poll_mailbox_fence(d,f.done);
+      if(st==VK_SUCCESS)done.push_back(f);
+      else if(st==VK_NOT_READY)busy.push_back(f);
+      else { busy.push_back(f);fail_presenter(d.get()); }
+   }
+   if(!busy.empty()) {
+      std::lock_guard<std::mutex> lock(c->mutex);
+      c->mailbox_retiring.insert(c->mailbox_retiring.begin(),busy.begin(),busy.end());
+   }
+   if(done.empty())return false;
+   finish_mailbox_frames(c,done);
+   return true;
+}
+VkResult wait_one_mailbox_retiring(const std::shared_ptr<Chain> &c,uint64_t timeout_ns) {
+   auto d=c->dev;
+   if(d->uncertain)return VK_ERROR_DEVICE_LOST;
+   std::lock_guard<std::mutex> reap(c->mailbox_reap_mutex);
+   MailboxFrame frame{};
+   {
+      std::lock_guard<std::mutex> lock(c->mutex);
+      if(c->mailbox_retiring.empty())return VK_NOT_READY;
+      frame=c->mailbox_retiring.front();
+      c->mailbox_retiring.erase(c->mailbox_retiring.begin());
+   }
+   constexpr uint64_t hang_ns=5000000000ull;
+   const bool capped=timeout_ns>hang_ns;
+   VkResult r=frame.done?DP(d,WaitForFences)(d->raw,1,&frame.done,VK_TRUE,capped?hang_ns:timeout_ns):VK_SUCCESS;
+   if(r==VK_SUCCESS) {
+      std::vector<MailboxFrame> one{frame};
+      finish_mailbox_frames(c,one);
+      return VK_SUCCESS;
+   }
+   {
+      std::lock_guard<std::mutex> lock(c->mutex);
+      c->mailbox_retiring.insert(c->mailbox_retiring.begin(),frame);
+   }
+   if(r==VK_TIMEOUT && !capped)return VK_TIMEOUT;
+   fail_presenter(d.get());
+   return VK_ERROR_DEVICE_LOST;
+}
+void drain_mailbox_retiring(const std::shared_ptr<Chain> &c) {
+   auto d=c->dev;
+   if(d->uncertain)return;
+   std::lock_guard<std::mutex> reap(c->mailbox_reap_mutex);
+   std::vector<MailboxFrame> batch;
+   {
+      std::lock_guard<std::mutex> lock(c->mutex);
+      if(c->mailbox_retiring.empty())return;
+      batch.swap(c->mailbox_retiring);
+   }
+   std::vector<MailboxFrame> done,failed;
+   for(auto &f:batch) {
+      if(d->uncertain) { failed.push_back(f);continue; }
+      VkResult r=f.done?DP(d,WaitForFences)(d->raw,1,&f.done,VK_TRUE,5000000000ull):VK_SUCCESS;
+      if(r==VK_SUCCESS)done.push_back(f);
+      else { failed.push_back(f);fail_presenter(d.get()); }
+   }
+   if(!failed.empty()) {
+      std::lock_guard<std::mutex> lock(c->mutex);
+      c->mailbox_retiring.insert(c->mailbox_retiring.begin(),failed.begin(),failed.end());
+   }
+   if(!done.empty())finish_mailbox_frames(c,done);
+}
 void drain_presenter(const std::shared_ptr<Device> &d) {
    if(d->presenter)d->presenter->drain();
+   std::vector<std::shared_ptr<Chain>> owned;
+   { std::lock_guard<std::mutex> guard(registry);
+     for(auto &entry:chains)if(entry.second->dev==d)owned.push_back(entry.second);
+   }
+   for(auto &c:owned)drain_mailbox_retiring(c);
 }
 void shutdown_presenters() {
    // Registered after loading the renderer, so workers stop before either its
@@ -209,6 +331,14 @@ bool async_present_requested() {
 
 bool mailbox_requested() {
    const char *value=getenv("NULLMOTH_PRESENT_MAILBOX");
+   return !value || strcmp(value,"0")!=0;
+}
+bool mailbox_async_requested() {
+   const char *value=getenv("NULLMOTH_MAILBOX_SYNC");
+   return !value || strcmp(value,"1")!=0;
+}
+bool mailbox_vsync_requested() {
+   const char *value=getenv("NULLMOTH_MAILBOX_VSYNC");
    return !value || strcmp(value,"0")!=0;
 }
 
@@ -555,12 +685,12 @@ VkResult VKAPI_CALL create_device(VkPhysicalDevice physical, const VkDeviceCreat
    auto instance = find(physicals,physical); if (!instance) return VK_ERROR_INITIALIZATION_FAILED;
    auto state = std::make_shared<Device>(); state->physical=physical; state->instance=instance;
 #ifdef NVKBRIDGE_WINE
-   // Wine options stay process-local and survive Wine children. Reuse completed
-   // presentation resources by default; keep an explicit troubleshooting opt-out.
    const char *reuse=getenv("WINE_NVK_PRESENT_REUSE"),*profile=getenv("WINE_NVK_PRESENT_PROFILE");
+#else
+   const char *reuse=getenv("NULLMOTH_PRESENT_REUSE"),*profile=getenv("NULLMOTH_PRESENT_PROFILE");
+#endif
    state->reuse_present_resources=!reuse || strcmp(reuse,"0")!=0;
    state->profile_present=profile && !strcmp(profile,"1");
-#endif
    IP(instance, GetPhysicalDeviceProperties)(physical,&state->properties);
    IP(instance, GetPhysicalDeviceMemoryProperties)(physical,&state->memory);
    std::vector<const char *> extensions;
@@ -620,6 +750,7 @@ VkResult VKAPI_CALL create_device(VkPhysicalDevice physical, const VkDeviceCreat
    // Use the worker only with a queue reserved separately from the application.
    state->ordered_async=async_present_requested();
    state->mailbox=mailbox_requested();
+   state->mailbox_async=mailbox_async_requested();
 #ifdef NVKBRIDGE_WINE
    state->mailbox=state->mailbox && state->ordered_async;
 #endif
@@ -636,7 +767,8 @@ VkResult VKAPI_CALL create_device(VkPhysicalDevice physical, const VkDeviceCreat
    fprintf(stderr,"NVK Bridge: presentation completion=%s; private copy queue=%s\n",
       state->presenter && state->ordered_async?"asynchronous (bounded to 2 jobs)":"synchronous",state->private_copy_queue?"yes":"no");
    if(state->presenter && state->mailbox)
-      fprintf(stderr,"NVK Bridge: latest-frame presentation enabled for immediate swaps\n");
+      fprintf(stderr,"NVK Bridge: latest-frame presentation enabled for immediate swaps (%s, reuse=%s)\n",
+         state->mailbox_async?"async":"sync",state->reuse_present_resources?"yes":"no");
    return VK_SUCCESS;
 }
 void VKAPI_CALL get_queue(VkDevice device,uint32_t family,uint32_t index,VkQueue *out) {
@@ -769,6 +901,9 @@ void release_images(const std::shared_ptr<Chain> &c) {
    if (c->dev->uncertain) return;
    for(auto &entry:c->present_cache)entry.reset();
    c->present_cache_bytes=0;
+   std::vector<VkFence> pooled;
+   { std::lock_guard<std::mutex> lock(c->mutex);pooled.swap(c->mailbox_fence_pool); }
+   for(auto fence:pooled)if(fence)DP(c->dev,DestroyFence)(c->dev->raw,fence,nullptr);
 #ifdef NVKBRIDGE_WINE
    if(c->hud_mapping)DP(c->dev,UnmapMemory)(c->dev->raw,c->hud_memory);
    if(c->hud_buffer)DP(c->dev,DestroyBuffer)(c->dev->raw,c->hud_buffer,c->alloc());
@@ -799,13 +934,15 @@ VkResult VKAPI_CALL create_swapchain(VkDevice device,const VkSwapchainCreateInfo
    if (s->layer.device && s->layer.device.registryID!=d->metal.registryID) return VK_ERROR_SURFACE_LOST_KHR;
    s->layer.device=d->metal; s->layer.pixelFormat=info->imageFormat==VK_FORMAT_B8G8R8A8_SRGB?MTLPixelFormatBGRA8Unorm_sRGB:MTLPixelFormatBGRA8Unorm;
    s->layer.framebufferOnly=NO; s->layer.allowsNextDrawableTimeout=YES;
+   const bool mailbox_chain=d->presenter && d->mailbox && info->presentMode==VK_PRESENT_MODE_IMMEDIATE_KHR;
    s->layer.maximumDrawableCount=std::min(3u,info->minImageCount);
    s->layer.drawableSize=CGSizeMake(info->imageExtent.width,info->imageExtent.height);
-   s->layer.displaySyncEnabled=info->presentMode!=VK_PRESENT_MODE_IMMEDIATE_KHR;
+   s->layer.displaySyncEnabled=info->presentMode!=VK_PRESENT_MODE_IMMEDIATE_KHR || (mailbox_chain && mailbox_vsync_requested());
    s->layer.opaque=info->compositeAlpha==VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
    auto c=std::make_shared<Chain>(); c->dev=d;c->surface=s;c->format=info->imageFormat;c->extent=info->imageExtent;c->present_mode=info->presentMode;
    if (alloc) { c->allocator=*alloc; c->custom_allocator=true; }
-   c->images.resize(info->minImageCount);
+   const uint32_t image_count=mailbox_chain?std::min(8u,std::max(info->minImageCount,4u)):info->minImageCount;
+   c->images.resize(image_count);
    std::vector<uint32_t> families;
    if (info->imageSharingMode==VK_SHARING_MODE_CONCURRENT && info->queueFamilyIndexCount)
       families.assign(info->pQueueFamilyIndices,info->pQueueFamilyIndices+info->queueFamilyIndexCount);
@@ -837,7 +974,7 @@ VkResult VKAPI_CALL create_swapchain(VkDevice device,const VkSwapchainCreateInfo
    c->handle=(VkSwapchainKHR)(uintptr_t)next_handle.fetch_add(1);*out=c->handle;
    { std::lock_guard<std::mutex> lock(registry);chains[c->handle]=c; }
    if (auto old=find(chains,info->oldSwapchain)) { std::lock_guard<std::mutex> lock(old->mutex);old->retired=true;old->available.notify_all(); }
-   fprintf(stderr,"NVK Bridge: swapchain %ux%u, %u Vulkan images, %lu Metal slots\n",c->extent.width,c->extent.height,info->minImageCount,(unsigned long)s->layer.maximumDrawableCount);
+   fprintf(stderr,"NVK Bridge: swapchain %ux%u, %u Vulkan images, %lu Metal slots\n",c->extent.width,c->extent.height,image_count,(unsigned long)s->layer.maximumDrawableCount);
    return VK_SUCCESS;
 }
 void VKAPI_CALL destroy_swapchain(VkDevice device,VkSwapchainKHR swapchain,const VkAllocationCallbacks *) {
@@ -863,12 +1000,30 @@ VkResult VKAPI_CALL acquire_image(VkDevice device,VkSwapchainKHR swapchain,uint6
    auto c=find(chains,swapchain);if (!c || c->dev->raw!=device) return VK_ERROR_OUT_OF_DATE_KHR;
    if (!semaphore && !fence) return VK_ERROR_INITIALIZATION_FAILED;
    auto d=c->dev;if (d->uncertain) return VK_ERROR_DEVICE_LOST;
+   reap_mailbox_retiring(c);
+   const auto deadline=(timeout && timeout!=UINT64_MAX)
+      ? std::chrono::steady_clock::now()+std::chrono::nanoseconds(std::min(timeout,(uint64_t)INT64_MAX))
+      : std::chrono::steady_clock::time_point{};
    std::unique_lock<std::mutex> lock(c->mutex);
    auto ready=[&] { return c->retired || d->uncertain || c->present_error!=VK_SUCCESS || std::any_of(c->images.begin(),c->images.end(),[](auto &im){return !im.acquired;}); };
-   if (!ready()) {
+   while (!ready()) {
       if (!timeout) return VK_NOT_READY;
+      if (!c->mailbox_retiring.empty()) {
+         lock.unlock();
+         uint64_t wait_ns=timeout;
+         if (timeout!=UINT64_MAX) {
+            auto now=std::chrono::steady_clock::now();
+            if (now>=deadline) return VK_TIMEOUT;
+            wait_ns=(uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(deadline-now).count();
+         }
+         VkResult wr=wait_one_mailbox_retiring(c,wait_ns);
+         if (wr==VK_TIMEOUT) return VK_TIMEOUT;
+         if (wr==VK_ERROR_DEVICE_LOST) return VK_ERROR_DEVICE_LOST;
+         lock.lock();
+         continue;
+      }
       if (timeout==UINT64_MAX) c->available.wait(lock,ready);
-      else if (!c->available.wait_for(lock,std::chrono::nanoseconds(std::min(timeout,(uint64_t)INT64_MAX)),ready)) return VK_TIMEOUT;
+      else if (!c->available.wait_until(lock,deadline,ready)) return VK_TIMEOUT;
    }
    if (c->retired) return VK_ERROR_OUT_OF_DATE_KHR;
    if (d->uncertain) return VK_ERROR_DEVICE_LOST;
@@ -1145,29 +1300,22 @@ VkResult copy_to_drawable(const std::shared_ptr<Chain> &c,id<CAMetalDrawable> dr
    }
    if (auto observer=present_observer.load()) observer(backend_gdpa,d->raw,d->copy_queue,frame->buffer,(uint32_t)row,c->extent.width,c->extent.height,d->copy_family);
    PresentTimer publication(d->profile_present,7);
+   id<CAMetalDrawable> present_drawable=frame->drawable;
+   frame->drawable=nil;
+   IOSurfaceRef publish_surface=nullptr;
    if(frame->host_locked) {
       if(IOSurfaceUnlock(frame->surface,0,nullptr)!=kIOReturnSuccess)return VK_ERROR_SURFACE_LOST_KHR;
       frame->host_locked=false;
    } else {
       if (surface_dirty(d->raw,IOSurfaceGetID(frame->surface),0)) return VK_ERROR_SURFACE_LOST_KHR;
-      publish_tag(frame->surface);
+      publish_surface=(IOSurfaceRef)CFRetain(frame->surface);
    }
-   [frame->drawable present];
-   publication.finish();
-   frame->drawable=nil;
-#ifdef NVKBRIDGE_WINE
-   if(d->present_from_host && !c->reported_host_frame) {
-      c->reported_host_frame=true;
-      fprintf(stderr,"NVK Bridge: first headless frame submitted to the display compositor\n");
-   }
-   if(c->surface->hud)c->surface->hud->record(std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count());
-#endif
    copies++;copy_bytes+=frame->bytes;
    if(d->profile_present) { present_stats[0]++;present_stats[13]+=frame->bytes; }
    // Never park the drawable, unfinished work or unbounded VRAM imports.
    // A retained IOSurface pins its identity, matching the driver's idle-import
    // contract. All cache entries are idle under the device submission lock.
-   constexpr uint64_t cache_cap=64ull<<20;
+   constexpr uint64_t cache_cap=128ull<<20;
    if(d->reuse_present_resources && frame->allocation_size<=cache_cap) {
       std::shared_ptr<Frame> *slot=nullptr;
       for(auto &entry:c->present_cache)if(!entry) { slot=&entry;break; }
@@ -1182,6 +1330,22 @@ VkResult copy_to_drawable(const std::shared_ptr<Chain> &c,id<CAMetalDrawable> dr
       }
       *slot=std::move(frame);c->present_cache_bytes+=(*slot)->allocation_size;
    }
+   frame.reset();
+   backend_lock.unlock();
+   if(publish_surface) {
+      publish_tag(publish_surface);
+      CFRelease(publish_surface);
+   }
+   [present_drawable present];
+   present_drawable=nil;
+   publication.finish();
+#ifdef NVKBRIDGE_WINE
+   if(d->present_from_host && !c->reported_host_frame) {
+      c->reported_host_frame=true;
+      fprintf(stderr,"NVK Bridge: first headless frame submitted to the display compositor\n");
+   }
+   if(c->surface->hud)c->surface->hud->record(std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count());
+#endif
    return VK_SUCCESS;
 }
 
@@ -1189,35 +1353,40 @@ VkResult copy_frame(const std::shared_ptr<Chain> &c,uint32_t index,VkSemaphore h
    return copy_to_drawable(c,acquire_drawable(c),index,handoff,consumed);
 }
 
-void release_mailbox_image(Chain &chain,MailboxFrame frame) {
-   DP(chain.dev,DestroySemaphore)(chain.dev->raw,frame.ready,nullptr);
-   chain.images[frame.index].acquired=false;
-   chain.images[frame.index].present_pending=false;
-   chain.available.notify_all();
-}
-
 void present_mailbox(const std::shared_ptr<Chain> &c) {
    @autoreleasepool {
       auto d=c->dev;
       if(d->uncertain) return;
       id<CAMetalDrawable> drawable=acquire_drawable(c);
-      MailboxFrame frame;
+      MailboxFrame frame{};
+      bool skip=false;
       {
          std::lock_guard<std::mutex> lock(c->mutex);
          c->mailbox_scheduled=false;
          if(!c->mailbox_pending || d->uncertain) return;
          frame=*c->mailbox_pending;
          c->mailbox_pending.reset();
-         if(c->retired || c->present_error!=VK_SUCCESS) { release_mailbox_image(*c,frame);return; }
+         skip=c->retired || c->present_error!=VK_SUCCESS;
       }
-      // The submitting queue already completed this image before publishing
-      // it to the worker. Keep it reserved until the copy fence completes.
-      bool consumed=false;
-      VkResult result=copy_to_drawable(c,drawable,frame.index,frame.ready,consumed);
-      if(d->uncertain) { fail_presenter(d.get());return; }
-      std::lock_guard<std::mutex> lock(c->mutex);
-      if(result!=VK_SUCCESS) c->present_error=result;
-      release_mailbox_image(*c,frame);
+      VkResult result=VK_SUCCESS;
+      if(!skip) {
+         bool consumed=false;
+         result=copy_to_drawable(c,drawable,frame.index,frame.ready,consumed);
+         drawable=nil;
+         if(d->uncertain) { fail_presenter(d.get());return; }
+      } else {
+         drawable=nil;
+      }
+      if(frame.done && DP(d,WaitForFences)(d->raw,1,&frame.done,VK_TRUE,5000000000ull)!=VK_SUCCESS) {
+         fail_presenter(d.get());
+         return;
+      }
+      if(!skip && result!=VK_SUCCESS) {
+         std::lock_guard<std::mutex> lock(c->mutex);
+         c->present_error=result;
+      }
+      std::vector<MailboxFrame> one{frame};
+      finish_mailbox_frames(c,one);
    }
 }
 
@@ -1225,62 +1394,114 @@ VkResult enqueue_mailbox(const std::shared_ptr<Chain> &c,VkQueue queue,const VkP
    auto d=c->dev;
    uint32_t index=info->pImageIndices[0];
    VkResult rejection=VK_SUCCESS;
+   VkFence recycled=VK_NULL_HANDLE;
+   const bool async_mode=d->mailbox_async;
    {
       std::lock_guard<std::mutex> lock(c->mutex);
       if(c->present_error!=VK_SUCCESS) rejection=c->present_error;
       else if(c->retired || index>=c->images.size() || !c->images[index].acquired ||
               c->images[index].present_pending) rejection=VK_ERROR_OUT_OF_DATE_KHR;
+      else if(async_mode && !c->mailbox_fence_pool.empty()) {
+         recycled=c->mailbox_fence_pool.back();
+         c->mailbox_fence_pool.pop_back();
+      }
    }
-   std::vector<VkPipelineStageFlags> stages(info->waitSemaphoreCount,VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
+   VkPipelineStageFlags inline_stages[4]{VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+      VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,VK_PIPELINE_STAGE_ALL_COMMANDS_BIT};
+   std::vector<VkPipelineStageFlags> heap_stages;
+   const VkPipelineStageFlags *stage_ptr=inline_stages;
+   if(info->waitSemaphoreCount>4) {
+      heap_stages.assign(info->waitSemaphoreCount,VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
+      stage_ptr=heap_stages.data();
+   }
    VkSubmitInfo ready{VK_STRUCTURE_TYPE_SUBMIT_INFO};
    ready.waitSemaphoreCount=info->waitSemaphoreCount;
    ready.pWaitSemaphores=info->pWaitSemaphores;
-   ready.pWaitDstStageMask=stages.data();
-   MailboxFrame frame{index,VK_NULL_HANDLE};
+   ready.pWaitDstStageMask=info->waitSemaphoreCount?stage_ptr:nullptr;
+   const bool use_async=async_mode && rejection==VK_SUCCESS;
+   MailboxFrame frame{index,VK_NULL_HANDLE,VK_NULL_HANDLE};
+   VkFence submit_fence=VK_NULL_HANDLE;
    {
       std::lock_guard<std::recursive_mutex> lock(d->submit);
       if(d->uncertain) return VK_ERROR_DEVICE_LOST;
       VkFenceCreateInfo create{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
-      VkResult result=d->mailbox_fence?DP(d,ResetFences)(d->raw,1,&d->mailbox_fence):
-         DP(d,CreateFence)(d->raw,&create,nullptr,&d->mailbox_fence);
-      if(result!=VK_SUCCESS) return result;
+      VkResult result=VK_SUCCESS;
+      if(use_async) {
+         if(recycled) {
+            result=DP(d,ResetFences)(d->raw,1,&recycled);
+            submit_fence=recycled;
+         } else {
+            result=DP(d,CreateFence)(d->raw,&create,nullptr,&submit_fence);
+         }
+         if(result!=VK_SUCCESS) {
+            if(recycled)DP(d,DestroyFence)(d->raw,recycled,nullptr);
+            return result;
+         }
+         frame.done=submit_fence;
+      } else {
+         result=d->mailbox_fence?DP(d,ResetFences)(d->raw,1,&d->mailbox_fence):
+            DP(d,CreateFence)(d->raw,&create,nullptr,&d->mailbox_fence);
+         if(result!=VK_SUCCESS) return result;
+         submit_fence=d->mailbox_fence;
+      }
       if(rejection==VK_SUCCESS) {
          VkSemaphoreCreateInfo create_signal{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
          result=DP(d,CreateSemaphore)(d->raw,&create_signal,nullptr,&frame.ready);
-         if(result!=VK_SUCCESS) return result;
-         // A fence lets us drop an older submission safely. The semaphore
-         // also makes rendering writes visible to transfers on the copy queue.
+         if(result!=VK_SUCCESS) {
+            if(use_async && submit_fence)DP(d,DestroyFence)(d->raw,submit_fence,nullptr);
+            return result;
+         }
          ready.signalSemaphoreCount=1;ready.pSignalSemaphores=&frame.ready;
       }
       // Rejected WSI presents still consume the caller's wait semaphores.
-      result=DP(d,QueueSubmit)(queue,1,&ready,d->mailbox_fence);
+      result=DP(d,QueueSubmit)(queue,1,&ready,submit_fence);
       if(result!=VK_SUCCESS) {
          if(frame.ready) DP(d,DestroySemaphore)(d->raw,frame.ready,nullptr);
+         if(use_async && submit_fence) DP(d,DestroyFence)(d->raw,submit_fence,nullptr);
          return result;
       }
    }
-   if(DP(d,WaitForFences)(d->raw,1,&d->mailbox_fence,VK_TRUE,5000000000ull)!=VK_SUCCESS) {
-      fail_presenter(d.get());
-      return VK_ERROR_DEVICE_LOST;
-   }
-   if(rejection!=VK_SUCCESS) return rejection;
-   nvkbridge::PresentWorker::Task task;
-   {
-      std::lock_guard<std::mutex> lock(c->mutex);
-      if(d->uncertain) {
-         DP(d,DestroySemaphore)(d->raw,frame.ready,nullptr);
+   if(!use_async) {
+      if(DP(d,WaitForFences)(d->raw,1,&submit_fence,VK_TRUE,5000000000ull)!=VK_SUCCESS) {
+         fail_presenter(d.get());
          return VK_ERROR_DEVICE_LOST;
       }
-      if(c->present_error!=VK_SUCCESS) { release_mailbox_image(*c,frame);return c->present_error; }
-      if(!c->mailbox_scheduled) {
-         try { task=[c]{present_mailbox(c);}; }
-         catch(const std::bad_alloc &) { release_mailbox_image(*c,frame);return VK_ERROR_OUT_OF_HOST_MEMORY; }
-      }
-      if(c->mailbox_pending) release_mailbox_image(*c,*c->mailbox_pending);
-      c->mailbox_pending=frame;
-      c->images[index].present_pending=true;
-      c->mailbox_scheduled=true;
+      if(rejection!=VK_SUCCESS) return rejection;
    }
+   nvkbridge::PresentWorker::Task task;
+   std::vector<MailboxFrame> sync_release;
+   bool need_reap=false;
+   VkResult post_err=VK_SUCCESS;
+   {
+      std::lock_guard<std::mutex> lock(c->mutex);
+      if(d->uncertain) return VK_ERROR_DEVICE_LOST;
+      if(c->present_error!=VK_SUCCESS) {
+         post_err=c->present_error;
+         if(use_async) { c->mailbox_retiring.push_back(frame);need_reap=true; }
+         else sync_release.push_back(frame);
+      } else {
+         if(!c->mailbox_scheduled) {
+            try { task=[c]{present_mailbox(c);}; }
+            catch(const std::bad_alloc &) {
+               post_err=VK_ERROR_OUT_OF_HOST_MEMORY;
+               if(use_async) { c->mailbox_retiring.push_back(frame);need_reap=true; }
+               else sync_release.push_back(frame);
+            }
+         }
+         if(post_err==VK_SUCCESS) {
+            if(c->mailbox_pending) {
+               if(c->mailbox_pending->done) { c->mailbox_retiring.push_back(*c->mailbox_pending);need_reap=true; }
+               else sync_release.push_back(*c->mailbox_pending);
+            }
+            c->mailbox_pending=frame;
+            c->images[index].present_pending=true;
+            c->mailbox_scheduled=true;
+         }
+      }
+   }
+   if(!sync_release.empty())finish_mailbox_frames(c,sync_release);
+   if(need_reap)reap_mailbox_retiring(c);
+   if(post_err!=VK_SUCCESS)return post_err;
    if(task && !d->presenter->post(std::move(task))) {
       fail_presenter(d.get());
       return VK_ERROR_DEVICE_LOST;
