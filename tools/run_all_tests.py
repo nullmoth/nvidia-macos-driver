@@ -17,6 +17,7 @@ import concurrent.futures
 import os
 import re
 import shlex
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -30,6 +31,66 @@ NEEDS_INPUT = {
     "test_gl_translation.py": "needs a built libnvmtl_translate.dylib (build step)",
     "test_resource_phi_fold.py": "needs a built libnvmtl_translate.dylib (build step)",
     "test_patch_chain.sh": "needs a pristine NVIDIA open-gpu-kernel-modules 620.70.06 tree (build_nvrm.sh runs it)",
+    "test_kapi_dvi_rgb.py": "needs --ogkm, a pristine NVIDIA open-gpu-kernel-modules 620.70.06 tree",
+    "test_kapi_yuv420.py": "needs --ogkm, a pristine NVIDIA open-gpu-kernel-modules 620.70.06 tree",
+    "test_modeset_vblank_restore.py": "needs --ogkm, a pristine NVIDIA open-gpu-kernel-modules 620.70.06 tree",
+    "test_native_host_present.py": "needs --runtime, --sdl and --output: a built native Minecraft runtime and SDL",
+    "test_native_mapped_memory.py": "needs --runtime, --lwjgl and --output: a built native Minecraft runtime and LWJGL",
+    "test_nvk_small_bar_memory.py": "needs --mesa and --output, a patched Mesa source tree",
+    "test_raster_rate_caps.py": "needs a built libnvmtl_translate.dylib (build step)",
+    "test_translator_readback.py": "needs --plugin, --translator, --tools and --out from a build",
+    "test_video_codec_policy.py": "needs the codec source tree as its argument",
+    "test_opengl_audit_repairs.py": "needs the built translator dependencies (rspirv, metal2vulkan)",
+    "test_zink_buffer_uploads.py": "needs --runtime and --output, a built Zink runtime",
+    "test_zink_iosurface_concurrency.py": "needs --runtime and --output, a built Zink runtime",
+    "test_zink_iosurface_lifetime.py": "needs --output, a scratch folder for its sanitizer builds",
+    "test_zink_iosurface_transfers.py": "needs --runtime and --output, a built Zink runtime",
+    "test_zink_mpv_iosurface.py": "needs --runtime, --output, --libmpv, --headers and --video",
+    "test_zink_runtime.py": "needs --runtime and --output, a built Zink runtime",
+}
+NOT_TAKEN = {
+    "test_accel_registry_props.py": "upstream test of a differing fork implementation (docs/FORK-MERGE-NOTES.md, upstream 3.2 integration)",
+    "test_agdc_maxfb.py": "upstream nvagdcheads opt-in; the fork keeps its NVRMAGDC (docs/UPSTREAM-2.9-INTEGRATION.md)",
+    "test_archive_patch_record.py": "upstream patch-record layout; the fork's build_nvrm.sh checks its own patch chain and archive digests",
+    "test_backlight_startup_default.py": "upstream test of a differing fork implementation (docs/FORK-MERGE-NOTES.md, upstream 3.2 integration)",
+    "test_bar1_move_quiesce.py": "upstream test of a differing fork implementation (docs/FORK-MERGE-NOTES.md, upstream 3.2 integration)",
+    "test_bar_recover.py": "upstream fix not ported to the fork (BAR recovery; the fork keeps its PCI sizing policy)",
+    "test_boot_raster_modes.py": "needs upstream DSR and derived-rate modes, which the fork does not take (docs/FORK-MERGE-NOTES.md)",
+    "test_bootguard_ws_loop.py": "upstream fix not ported to the fork (boot guard WindowServer restart loop)",
+    "test_derived_rates.py": "upstream test of a differing fork implementation (docs/FORK-MERGE-NOTES.md, upstream 3.2 integration)",
+    "test_fb_bounded_gate.py": "upstream framebuffer feature; the fork keeps its own NVRMFB (docs/UPSTREAM-2.9-INTEGRATION.md)",
+    "test_fb_color.py": "upstream framebuffer feature; the fork keeps its own NVRMFB (docs/UPSTREAM-2.9-INTEGRATION.md)",
+    "test_fb_displayid_raster_offer.py": "upstream test of a differing fork implementation (docs/FORK-MERGE-NOTES.md, upstream 3.2 integration)",
+    "test_fb_dsc_connector.py": "upstream framebuffer feature; the fork keeps its own NVRMFB (docs/UPSTREAM-2.9-INTEGRATION.md)",
+    "test_fb_edid_override.py": "upstream framebuffer feature; the fork keeps its own NVRMFB (docs/UPSTREAM-2.9-INTEGRATION.md)",
+    "test_fb_gamma_scale.py": "upstream framebuffer feature; the fork keeps its own NVRMFB (docs/UPSTREAM-2.9-INTEGRATION.md)",
+    "test_fb_hidpi_modes_flag.py": "upstream test of a differing fork implementation (docs/FORK-MERGE-NOTES.md, upstream 3.2 integration)",
+    "test_fb_highrefresh.py": "upstream framebuffer feature; the fork keeps its own NVRMFB (docs/UPSTREAM-2.9-INTEGRATION.md)",
+    "test_fb_keep_front.py": "upstream framebuffer feature; the fork keeps its own NVRMFB (docs/UPSTREAM-2.9-INTEGRATION.md)",
+    "test_fb_location.py": "upstream per-head location helper; the fork sets it in configureDisplayIdentity",
+    "test_fb_rot_scale.py": "upstream nvfbrotscale opt-in; the fork keeps its own rotation (docs/DISPLAY-ROTATION.md)",
+    "test_fb_scaler_limit.py": "upstream framebuffer feature; the fork keeps its own NVRMFB (docs/UPSTREAM-2.9-INTEGRATION.md)",
+    "test_fb_timing_budget.py": "upstream fix not ported to the fork (timing list prioritised by refresh rate)",
+    "test_host_pages_lease.py": "upstream fix not ported to the fork (shared host-page leases; the fork's lease code is not wired)",
+    "test_hybrid_scripts.sh": "upstream hybrid kernel log lines; the fork uses its own Intel panel bridge (docs/HYBRID-LAPTOPS.md)",
+    "test_hybrid_wiring.py": "upstream hybrid wiring; the fork uses its own Intel panel bridge (docs/HYBRID-LAPTOPS.md)",
+    "test_multigpu_wiring.py": "upstream kernel multi-GPU publication, not taken by the fork",
+    "test_nmhda_gain.py": "upstream NMHDA volume hooks; the fork does not build or ship NMHDA",
+    "test_nmxvt_register.py": "upstream NMXVT opt-in; the fork keeps its codec registrar (docs/UPSTREAM-2.9-REVIEW.md)",
+    "test_notebook_power_wiring.py": "upstream notebook power wiring; the fork has its own TGP manager (docs/NOTEBOOK-TGP.md)",
+    "test_nv_rtd3_refusal.py": "upstream test of a differing fork implementation (docs/FORK-MERGE-NOTES.md, upstream 3.2 integration); test_nv_rtd3_policy.py covers the fork's",
+    "test_nvaccel_log_volume.py": "upstream fix not ported to the fork (NVAccel verbose-only log lines)",
+    "test_nvencvt_selection.py": "upstream libnvencvt selection; the fork scopes it with nvmtl_nvencvt_scope",
+    "test_nvk_tsg_reprioritise.py": "upstream fix not ported to the fork (Game Mode live TSG re-prioritisation)",
+    "test_nvrmfb_log_volume.py": "upstream fix not ported to the fork (nvfblog verbose-only log lines)",
+    "test_nvrmfb_rotate_180.py": "upstream test of a differing fork implementation (docs/FORK-MERGE-NOTES.md, upstream 3.2 integration)",
+    "test_off_bar.py": "upstream nvoffbar opt-in, not wired in the fork",
+    "test_pageoff_hold.py": "upstream unlocked page-off wait; the fork's pageoff waits with the lock held",
+    "test_rearm_policy.py": "upstream test of a differing fork implementation (docs/FORK-MERGE-NOTES.md, upstream 3.2 integration)",
+    "test_startup_policy.py": "upstream fix not ported to the fork (upstream start-up policy wiring)",
+    "test_vlink_memo.py": "upstream test of a differing fork implementation (docs/FORK-MERGE-NOTES.md, upstream 3.2 integration)",
+    "test_vram_class.py": "upstream fix not ported to the fork (small-BAR1 request size classes)",
+    "test_warn_ceiling.py": "upstream fix not ported to the fork (warning-ceiling gates in every build script)",
 }
 BUILD_LINE = re.compile(r"(?:^|[\s*/])(cc|c\+\+|clang|clang\+\+)\s+(.*?)\s+&&\s+\S+")
 TIMEOUT = 600
@@ -57,11 +118,17 @@ def run_one(path):
     name = path.name
     if name in NEEDS_INPUT:
         return name, "norun", NEEDS_INPUT[name]
+    if name in NOT_TAKEN:
+        return name, "fork", NOT_TAKEN[name]
     try:
         if path.suffix == ".py":
             r = subprocess.run([sys.executable, str(path)], cwd=ROOT, capture_output=True, text=True, timeout=TIMEOUT)
         elif path.suffix == ".sh":
-            r = subprocess.run(["/bin/bash", str(path)], cwd=TOOLS, capture_output=True, text=True, timeout=TIMEOUT)
+            env = dict(os.environ)
+            zstd = shutil.which("zstd")
+            if zstd and "ZSTD" not in env:
+                env["ZSTD"] = zstd
+            r = subprocess.run(["/bin/bash", str(path)], cwd=TOOLS, env=env, capture_output=True, text=True, timeout=TIMEOUT)
         else:
             with tempfile.TemporaryDirectory(prefix="nmtest-") as t:
                 cmd = c_command(path, Path(t) / "t")
@@ -94,14 +161,17 @@ def main(argv):
         print("no test matched"); return 1
     with concurrent.futures.ThreadPoolExecutor(max_workers=jobs) as pool:
         results = list(pool.map(run_one, tests))
-    by = {s: [(n, d) for n, st, d in results if st == s] for s in ("ok", "FAIL", "skip", "norun")}
+    by = {s: [(n, d) for n, st, d in results if st == s] for s in ("ok", "FAIL", "skip", "norun", "fork")}
     for n, d in by["FAIL"]:
         print(f"FAIL {n}: {d}\n")
     for n, d in by["skip"]:
         print(f"skip {n}: {d}")
     for n, d in by["norun"]:
         print(f"not run {n}: {d}")
-    print(f"{len(by['ok'])} passed, {len(by['FAIL'])} failed, {len(by['skip'])} skipped, {len(by['norun'])} not run, of {len(results)}")
+    for n, d in by["fork"]:
+        print(f"not taken {n}: {d}")
+    print(f"{len(by['ok'])} passed, {len(by['FAIL'])} failed, {len(by['skip'])} skipped, {len(by['norun'])} not run, "
+          f"{len(by['fork'])} not taken, of {len(results)}")
     return 1 if by["FAIL"] else 0
 
 

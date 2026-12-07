@@ -19,11 +19,11 @@ for sel in ('setFragmentSamplerState:(id<MTLSamplerState>)s atIndex', 'setVertex
     check(f'{sel.split(":")[0]} {"lod-clamp form" if "lod" in sel else ""} builds no key string per bind'.replace('  ', ' '),
           'stringValue' not in body and 'stringWithFormat' not in body)
 
-m = re.search(r'static NSString \*nvmtl_sampler_slot_key\(NSUInteger i\) \{.*?\n\}\n', src, re.S)
+m = re.search(r'static NSString \*(nvmtl_sampler_(?:slot|index)_key)\(NSUInteger i\) \{.*?\n\}\n', src, re.S)
 if not m:
     check('the slot key comes from a table made once', False, 'nvmtl_sampler_slot_key missing')
 else:
-    h = '#import <Foundation/Foundation.h>\n' + m.group(0) + r'''
+    h = '#import <Foundation/Foundation.h>\n' + m.group(0).replace(m.group(1), 'nvmtl_sampler_slot_key', 1) + r'''
 int main(void) { int bad = 0, same = 1;
   for (NSUInteger i = 0; i < 40; i++) { NSString *a = nvmtl_sampler_slot_key(i);
     if (![a isEqualToString:[@(i) stringValue]]) bad++;

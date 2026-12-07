@@ -16,7 +16,7 @@ def check(name, ok):
     fails += 0 if ok else 1
 
 
-i = src.index('if (!kapiOk) {\n        // nvfbheads=4')
+i = src.index('if (!kapiOk) {\n')
 blk = src[i:src.index('return false;', i)]
 check('a spare instance is reported as expected only when kapiInit stopped for want of a display (flag set at that exit, not re-read later)',
       'if (fSpareIndex)' in blk and 'spare framebuffer instance' in blk

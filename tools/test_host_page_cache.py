@@ -13,6 +13,7 @@ from test_support import method
 source = (ROOT / 'plugin/nvmtl_vk.c').read_text()
 methods = '\n'.join(method(source, name) for name in [
     'static uint64_t nvmtl_host_pages_cap(', 'void nvmtl_vk_host_pages_drop(',
+    'static int nvmtl_hp_share_on(', 'static void nvmtl_hp_expire(', 'static int nvmtl_hp_lease(',
     'static nvk_buffer *nvmtl_host_pages(', 'static void nvmtl_host_pages_done('])
 fixture = r'''
 #include <assert.h>
@@ -21,7 +22,15 @@ fixture = r'''
 #include <stdlib.h>
 #include <stdatomic.h>
 #include <string.h>
+#include <time.h>
+#include <pthread.h>
+#include "nvmtl_import_cache.h"
 typedef struct { void *buf,*map; size_t size; } nvk_buffer;
+static void nvlog(const char *fmt,...) { (void)fmt; }
+static nvmtl_ic g_hp_ic;
+static pthread_mutex_t g_hp_lock = PTHREAD_MUTEX_INITIALIZER;
+static __thread struct { int set; uint32_t sid; uint64_t cookie; } t_hp_key;
+static __thread void *t_hp_leased;
 static _Atomic uint64_t g_host_pages_kept;
 static unsigned imports,drops;static int refused;
 static int nvmtl_vk_buffer_import_host(void *base,size_t bytes,nvk_buffer *out) {
@@ -59,6 +68,6 @@ with tempfile.TemporaryDirectory(prefix='nvmtl-host-page-cache-') as directory:
     directory = Path(directory)
     (directory / 'test.c').write_text(fixture.replace('@@METHODS@@', methods))
     subprocess.run(['xcrun', 'clang', '-O1', '-g', '-fsanitize=address,undefined',
-                    '-fno-sanitize-recover=all', str(directory / 'test.c'), '-o', str(directory / 'test')], check=True)
+                    '-fno-sanitize-recover=all', '-I' + str(ROOT / 'plugin'), str(directory / 'test.c'), '-o', str(directory / 'test')], check=True)
     subprocess.run([str(directory / 'test')], env={**os.environ, 'NVMTL_HOST_PAGES_MB': '1'}, check=True)
     subprocess.run([str(directory / 'test'), 'off'], env={**os.environ, 'NVMTL_HOST_PAGES_MB': '0'}, check=True)

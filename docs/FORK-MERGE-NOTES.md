@@ -54,6 +54,14 @@ Upstream tests of differing fork implementations stay as unqualified fixtures:
 `test_fb_hidpi_modes_flag`, `test_nvrmfb_rotate_180`, `test_backlight_startup_default`
 and `test_vlink_memo`.
 
+`tools/run_all_tests.py` reports these, and every other upstream test of an excluded
+or unported implementation, as "not taken" with its reason (`NOT_TAKEN`). Tests that
+need build inputs are listed in `NEEDS_INPUT`. On 2026-12-07 the user chose not to
+port the remaining upstream fixes behind `NOT_TAKEN`: start-up policy wiring, the
+WindowServer restart-loop guard, BAR recovery, small-BAR1 size classes, refresh-rate
+timing priority, log-volume gating, warning ceilings, host-page leases and Game Mode
+TSG re-prioritisation. Remove an entry when its implementation is adopted.
+
 Host validation: all components built with zero warnings, NVK exports matched the
 pre-merge renderer and both modeset ABI markers remained. The full suite had no new
 failures in previously passing tests, and nine earlier failures passed. The new

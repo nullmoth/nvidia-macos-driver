@@ -9,7 +9,7 @@ nvk/nvk-unbound-stage.patch takes the record after each stage and keeps the ship
 build today keep building until this has run on real applications): the last stage's read fails as before, an earlier
 stage's is reported once, and NVK_UNBOUND_STAGE_STRICT=1 refuses it too. The flow is modelled in C with the record's
 real rules; the model of the shipped order is the reference the default must equal."""
-import pathlib, shutil, subprocess, sys, tempfile
+import pathlib, re, shutil, subprocess, sys, tempfile
 
 R = pathlib.Path(__file__).resolve().parents[1]
 patch = (R / "nvk/nvk-unbound-stage.patch").read_text()
@@ -74,5 +74,6 @@ arm("a refusal frees every stage's NIR, clears the outputs and names the stage",
 chain = next((l for l in bld.splitlines() if l.strip().startswith('CHAIN="nvk-macos') and "nvk-card-select" in l), "")
 arm("the patch comes after every patch that changes the shader compile path",
     "nvk-warnings nvk-unbound-stage" in chain, chain[-80:])
-arm("the 2.8 chain is unchanged", "nvk-unbound-stage" not in next(l for l in bld.splitlines() if 'CHAIN="nvk-macos @FIXES nvk-620-kernel nvk-recycle nvk-slab nvk-slabdef" ;;' in l))
+chain28 = re.search(r'^\s*2\.8\).*\n\s*(CHAIN="[^"]*")', bld, re.M)
+arm("the 2.8 chain is unchanged", chain28 is not None and "nvk-unbound-stage" not in chain28.group(1))
 print("FAILED" if fails else "PASS"); sys.exit(1 if fails else 0)

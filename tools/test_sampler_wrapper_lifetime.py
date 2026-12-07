@@ -47,6 +47,8 @@ fixture = r'''
 #include <vulkan/vulkan.h>
 #include "nvmtl_vk.h"
 #include "nvmtl_sampler_state.h"
+#include "nvmtl_devtmp.h"
+#include "nvmtl_env_knobs.h"
 #define nvlog(...) ((void)0)
 #define VKCK(call, label) do { if ((call) != VK_SUCCESS) return -1; } while (0)
 static VkDevice g_dev;

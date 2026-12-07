@@ -84,9 +84,16 @@ extern "C" int LLVMProbe() { return llvm::shared_analysis(); }
 ''' + "".join(f'extern "C" void {name}() {{}}\n' for name in sorted(checker.required_api_names())))
         exports = cls.folder / "exports"
         exports.write_text("".join("_" + s + "\n" for s in (ROOT / "build/air_runtime.exports").read_text().splitlines()))
+        helper_source = cls.folder / "helper.cpp"
+        helper_source.write_text('extern "C" void HelperEntry() {}\n')
+        subprocess.run(["xcrun", "clang++", "-dynamiclib", str(helper_source), "-o", str(cls.folder / "helper.dylib")],
+                       capture_output=True, text=True, check=True)
         for name, value, private in [("system", 10, False), ("unrestricted", 20, False), ("private", 20, True),
-                                     ("incomplete", 20, True)]:
-            command = ["xcrun", "clang++", "-dynamiclib", "-O0", "-DVALUE=" + str(value), str(source), "-o", str(cls.folder / (name + ".dylib"))]
+                                     ("incomplete", 20, True), ("linked", 20, True)]:
+            command = ["xcrun", "clang++", "-dynamiclib", "-O0", "-DVALUE=" + str(value), str(source), "-o", str(cls.folder / (name + ".dylib")),
+                       "-install_name", "@loader_path/" + name + ".dylib"]
+            if name == "linked":
+                command += ["-Wl,-needed_library," + str(cls.folder / "helper.dylib")]
             if name == "incomplete":
                 command.append("-DLLVMGetNextGlobal=MissingEntry")
             if private:
@@ -117,6 +124,10 @@ extern "C" int LLVMProbe() { return llvm::shared_analysis(); }
 
     def test_gate_accepts_private_library(self):
         checker.check(self.folder / "private.dylib")
+
+    def test_gate_rejects_library_outside_the_system(self):
+        with self.assertRaisesRegex(ValueError, "links libraries outside the system: .*helper.dylib"):
+            checker.check(self.folder / "linked.dylib")
 
     def test_gate_rejects_missing_walk_entry(self):
         with self.assertRaisesRegex(ValueError, "lacks required LLVM C entry points: _LLVMGetNextGlobal"):

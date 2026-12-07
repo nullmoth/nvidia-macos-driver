@@ -42,6 +42,7 @@ fixture = r'''
 #include <vector>
 #define NVRM_SS_KERNEL_ABI
 #include "nvrm_surfshare_abi.h"
+#include "nvrm_caller_policy.h"
 using SInt32 = int32_t;
 using SInt64 = int64_t;
 using NvU16 = uint16_t;
@@ -103,6 +104,8 @@ static bool OSCompareAndSwap(SInt32 old, SInt32 value, SInt32 *address) {
 static void OSAddAtomic64(SInt64 value, SInt64 *address) { __atomic_fetch_add(address, value, __ATOMIC_RELAXED); }
 static void proc_selfname(char *name, int length) { std::snprintf(name, length, "%s", caller); }
 static task_t current_task() { return reinterpret_cast<void *>(1); }
+static uint32_t kauth_getuid() { return kNvWindowServerUid; }
+static bool nvSurfWaitReady(unsigned int id, bool keepPending = false);
 @@PENDING@@
 @@GPU_ESCAPE@@
 static bool isPending(unsigned id) {
@@ -180,6 +183,8 @@ static bool nv_xnu_chat() { return false; }
 static void nv_pm_close(uint64_t) {}
 struct Owner { unsigned fPassDone=2; nv_state_t fNv; };
 struct Mapping { struct { bool valid=true; } context; };
+static std::atomic<unsigned> runtimeReleases;
+struct NvrmRuntimeDemand { void release() { runtimeReleases++; } };
 struct NVRMUserClient {
     Owner owner;
     Owner *fOwner=&owner;
@@ -190,6 +195,7 @@ struct NVRMUserClient {
     int fNvfp=0, fFd=-1;
     uint64_t fPm=0;
     Mapping *fMapList=nullptr;
+    NvrmRuntimeDemand fRuntimeDemand;
     std::atomic<unsigned> terminations{0};
     struct Gate {
         IOLock *l;
@@ -293,7 +299,7 @@ static void dispatchChecks() {
     Latch entered, released; markEntered=&entered; releaseMark=&released; blockMark=true;
     Mapping mapping; client.fMapList=&mapping;
     std::thread inFlight([&] { auto done=request(); assert(!client.esc(NVRM_ESC_SURF_DIRTY,&done,sizeof done)); });
-    entered.wait(); assert(!client.clientClose() && client.terminations==1 && cleanups==1 && !mapping.context.valid);
+    entered.wait(); assert(!client.clientClose() && client.terminations==1 && cleanups==1 && runtimeReleases==1 && !mapping.context.valid);
     released.signal(); inFlight.join(); blockMark=false;
     const unsigned calls=serviceCalls;
     client.gate.mutex.lock();

@@ -22,6 +22,7 @@ assert commit.index("restart:NO];") < commit.index("nvmtl_gpu_uses_raise(self, _
 
 fixture = r'''
 #import <Foundation/Foundation.h>
+#import <Metal/Metal.h>
 #include <assert.h>
 @interface NVMTLBuffer : NSObject { @public int _gpuRefs, _resRefs; } @end
 @implementation NVMTLBuffer @end
@@ -90,6 +91,6 @@ int main(void) { @autoreleasepool {
 with tempfile.TemporaryDirectory() as directory:
     path = pathlib.Path(directory)
     (path / "completion.m").write_text(fixture + accounting + queries + checks)
-    subprocess.run(["clang", "-fobjc-arc", "-framework", "Foundation",
+    subprocess.run(["clang", "-fobjc-arc", "-framework", "Foundation", "-framework", "Metal",
                     str(path / "completion.m"), "-o", str(path / "completion")], check=True)
     subprocess.run([str(path / "completion")], check=True)

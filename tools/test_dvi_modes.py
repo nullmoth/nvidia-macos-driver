@@ -4,6 +4,7 @@ import argparse
 import os
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -203,6 +204,10 @@ includes = [ROOT / 'kexts/NVRMFB/fb'] + [args.ogkm / name for name in [
     'src/nvidia-modeset/include', 'src/nvidia-modeset/os-interface/include',
     'src/common/sdk/nvidia/inc', 'src/common/inc', 'src/common/shared/inc',
     'src/common/unix/common/inc', 'src/common/modeset']]
+kapi_header = args.ogkm / 'src/nvidia-modeset/kapi/interface/nvkms-kapi.h'
+if not kapi_header.is_file():
+    print(f'SKIP: no NVIDIA open-gpu-kernel-modules tree at {args.ogkm} (set OGKM or pass --ogkm)')
+    sys.exit(2)
 with tempfile.TemporaryDirectory(prefix='nv-dvi-modes-') as directory:
     out = Path(directory)
     (out / 'test.cpp').write_text(fixture)

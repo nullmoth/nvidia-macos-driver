@@ -8,7 +8,10 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 SOURCE = Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else ROOT/'vendor/nvenc/src'
-HEADERS = Path(os.environ['NVDEC_HEADERS'])
+HEADER_DIRS = [os.environ.get('NVDEC_HEADERS', ''), str(Path.home()/'nvencvt-headers/ogd/classes/video')]
+HEADERS = next((Path(d) for d in HEADER_DIRS if d and (Path(d)/'nvdec_drv.h').exists()), None)
+if HEADERS is None:
+    print('SKIP: nvdec_drv.h (open-gpu-doc classes/video) not found; set NVDEC_HEADERS'); sys.exit(2)
 PROGRAM = r'''
 #include <assert.h>
 #include <limits.h>
