@@ -286,6 +286,7 @@ NVK_EXPORT void nvk_zink_present_release(struct nvk_zink_context *ctx)
       if (ctx->present[i].surface) CFRelease(ctx->present[i].surface);
       ctx->present[i].surface = NULL;
    }
+   nvk_zink_present_purge(ctx->screen->fscreen.screen);
 }
 
 NVK_EXPORT int nvk_zink_present_import(struct nvk_zink_context *ctx, unsigned slot,

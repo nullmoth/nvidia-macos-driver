@@ -23,15 +23,32 @@ typedef uint32_t (*surface_dirty_fn)(VkDevice, uint32_t, uint32_t);
 
 struct copy_frame {
    struct copy_frame *next;
-   void *renderer;
    IOSurfaceRef surface;
    struct pipe_resource *image;
    VkBuffer buffer;
    VkDeviceMemory memory;
    VkCommandPool pool;
+   VkCommandBuffer command;
    VkFence fence;
+   uint32_t surface_id;
+   size_t row, allocation_size;
+   unsigned height;
    bool host_locked;
 };
+struct present_cache {
+   struct present_cache *next;
+   struct zink_screen *screen;
+   void *renderer;
+   stage_import_fn stage;
+   surface_dirty_fn dirty;
+   struct copy_frame *idle;
+   unsigned idle_count, epoch;
+   size_t idle_bytes;
+};
+#define IDLE_FRAMES 3
+#define IDLE_BYTES ((size_t)64 << 20)
+static pthread_mutex_t cache_lock = PTHREAD_MUTEX_INITIALIZER;
+static struct present_cache *caches;
 static pthread_mutex_t quarantine_lock = PTHREAD_MUTEX_INITIALIZER;
 static struct copy_frame *quarantine;
 static _Atomic(nvk_zink_present_observer) present_observer;
@@ -51,8 +68,124 @@ static void release_frame(struct zink_screen *screen, struct copy_frame *frame)
    if (frame->host_locked) IOSurfaceUnlock(frame->surface, 0, NULL);
    pipe_resource_reference(&frame->image, NULL);
    if (frame->surface) CFRelease(frame->surface);
-   if (frame->renderer) dlclose(frame->renderer);
    free(frame);
+}
+
+static void release_frames(struct zink_screen *screen, struct copy_frame *frames)
+{
+   while (frames) {
+      struct copy_frame *next = frames->next;
+      release_frame(screen, frames);
+      frames = next;
+   }
+}
+
+static struct present_cache *create_cache(struct zink_screen *screen)
+{
+   /* Resolve private hooks only from the ICD implementing this exact device's
+    * command entrypoint. A loader/layer wrapper or unrelated NVK image is
+    * rejected rather than passing foreign handles to a private ABI. */
+   if (!util_dl_get_proc_address(screen->loader_lib, "nvkbridgeSetPresentObserver")) return NULL;
+   PFN_vkVoidFunction copy = screen->vk_GetDeviceProcAddr(screen->dev, "vkCmdCopyImageToBuffer");
+   Dl_info origin = {0};
+   if (!copy || !dladdr((void *)copy, &origin) || !origin.dli_fname) return NULL;
+   struct present_cache *cache = calloc(1, sizeof(*cache));
+   if (!cache) return NULL;
+   cache->renderer = dlopen(origin.dli_fname, RTLD_NOW | RTLD_LOCAL | RTLD_FIRST | RTLD_NOLOAD);
+   if (!cache->renderer) { free(cache); return NULL; }
+   PFN_vkGetInstanceProcAddr gipa = (void *)dlsym(cache->renderer, "vk_icdGetInstanceProcAddr");
+   PFN_vkGetDeviceProcAddr gdpa = gipa ? (void *)gipa(screen->instance, "vkGetDeviceProcAddr") : NULL;
+   cache->stage = (void *)dlsym(cache->renderer, "nvmtl_nvk_stage_import");
+   cache->dirty = (void *)dlsym(cache->renderer, "nvmtl_nvk_surface_dirty");
+   if (!gdpa || gdpa(screen->dev, "vkCmdCopyImageToBuffer") != copy || !cache->stage || !cache->dirty) {
+      dlclose(cache->renderer);
+      free(cache);
+      return NULL;
+   }
+   cache->screen = screen;
+   return cache;
+}
+
+static struct present_cache *screen_cache(struct zink_screen *screen)
+{
+   pthread_mutex_lock(&cache_lock);
+   struct present_cache *cache = caches;
+   while (cache && cache->screen != screen) cache = cache->next;
+   if (!cache && (cache = create_cache(screen))) {
+      cache->next = caches;
+      caches = cache;
+   }
+   pthread_mutex_unlock(&cache_lock);
+   return cache;
+}
+
+static struct copy_frame *take_idle_frame(struct present_cache *cache, uint32_t surface_id,
+                                          size_t row, unsigned height, unsigned *epoch)
+{
+   pthread_mutex_lock(&cache_lock);
+   *epoch = cache->epoch;
+   struct copy_frame **link = &cache->idle;
+   while (*link && !((*link)->surface_id == surface_id && (*link)->row == row &&
+                     (*link)->height == height))
+      link = &(*link)->next;
+   struct copy_frame *frame = *link;
+   if (frame) {
+      *link = frame->next;
+      frame->next = NULL;
+      cache->idle_count--;
+      cache->idle_bytes -= frame->allocation_size;
+   }
+   pthread_mutex_unlock(&cache_lock);
+   return frame;
+}
+
+static void park_frame(struct present_cache *cache, struct copy_frame *frame, unsigned epoch)
+{
+   struct copy_frame *evicted = NULL;
+   pthread_mutex_lock(&cache_lock);
+   if (epoch == cache->epoch && frame->allocation_size <= IDLE_BYTES) {
+      frame->next = cache->idle;
+      cache->idle = frame;
+      frame = NULL;
+      struct copy_frame **link = &cache->idle;
+      unsigned kept = 0;
+      size_t bytes = 0;
+      while (*link) {
+         struct copy_frame *item = *link;
+         if (kept < IDLE_FRAMES && bytes + item->allocation_size <= IDLE_BYTES) {
+            kept++;
+            bytes += item->allocation_size;
+            link = &item->next;
+         } else {
+            *link = item->next;
+            item->next = evicted;
+            evicted = item;
+         }
+      }
+      cache->idle_count = kept;
+      cache->idle_bytes = bytes;
+   }
+   pthread_mutex_unlock(&cache_lock);
+   if (frame) release_frame(cache->screen, frame);
+   release_frames(cache->screen, evicted);
+}
+
+void nvk_zink_present_purge(struct pipe_screen *pscreen)
+{
+   struct copy_frame *idle = NULL;
+   struct zink_screen *screen = zink_screen(pscreen);
+   pthread_mutex_lock(&cache_lock);
+   struct present_cache *cache = caches;
+   while (cache && cache->screen != screen) cache = cache->next;
+   if (cache) {
+      cache->epoch++;
+      idle = cache->idle;
+      cache->idle = NULL;
+      cache->idle_count = 0;
+      cache->idle_bytes = 0;
+   }
+   pthread_mutex_unlock(&cache_lock);
+   release_frames(screen, idle);
 }
 
 static int publish_tag(IOSurfaceRef surface)
@@ -71,44 +204,20 @@ static int publish_tag(IOSurfaceRef surface)
    return 1;
 }
 
-int nvk_zink_copy_vram(struct pipe_screen *pscreen, struct pipe_resource *image,
-                       IOSurfaceRef surface)
+static struct copy_frame *create_frame(struct zink_screen *screen, struct present_cache *cache,
+                                       IOSurfaceRef surface, size_t row, size_t size, unsigned height)
 {
-   struct zink_screen *screen = zink_screen(pscreen);
-   if (!image || !surface || screen->info.driver_props.driverID != VK_DRIVER_ID_MESA_NVK ||
-       screen->info.props.vendorID != 0x10de || !screen->info.have_KHR_external_memory_fd ||
-       IOSurfaceGetPlaneCount(surface) > 1 || IOSurfaceGetPixelFormat(surface) != 0x42475241 ||
-       IOSurfaceGetWidth(surface) != image->width0 || IOSurfaceGetHeight(surface) != image->height0 ||
-       IOSurfaceGetBytesPerElement(surface) != 4 || image->format != PIPE_FORMAT_B8G8R8A8_UNORM)
-      return 0;
-   size_t row = IOSurfaceGetBytesPerRow(surface), size = IOSurfaceGetAllocSize(surface);
-   if (!row || row % 4 || row < (uint64_t)image->width0 * 4 || row / 4 > UINT32_MAX ||
-       image->height0 > SIZE_MAX / row || row * image->height0 > size)
-      return 0;
-
-   /* Resolve private hooks only from the ICD implementing this exact device's
-    * command entrypoint. A loader/layer wrapper or unrelated NVK image is
-    * rejected rather than passing foreign handles to a private ABI. */
-   if (!util_dl_get_proc_address(screen->loader_lib, "nvkbridgeSetPresentObserver")) return 0;
-   PFN_vkVoidFunction copy = screen->vk_GetDeviceProcAddr(screen->dev, "vkCmdCopyImageToBuffer");
-   Dl_info origin = {0};
-   if (!copy || !dladdr((void *)copy, &origin) || !origin.dli_fname) return 0;
    struct copy_frame *frame = calloc(1, sizeof(*frame));
-   if (!frame) return 0;
-   frame->renderer = dlopen(origin.dli_fname, RTLD_NOW | RTLD_LOCAL | RTLD_FIRST | RTLD_NOLOAD);
-   if (!frame->renderer) { free(frame); return 0; }
-   PFN_vkGetInstanceProcAddr gipa = (void *)dlsym(frame->renderer, "vk_icdGetInstanceProcAddr");
-   PFN_vkGetDeviceProcAddr gdpa = gipa ? (void *)gipa(screen->instance, "vkGetDeviceProcAddr") : NULL;
-   stage_import_fn stage = (void *)dlsym(frame->renderer, "nvmtl_nvk_stage_import");
-   surface_dirty_fn dirty = (void *)dlsym(frame->renderer, "nvmtl_nvk_surface_dirty");
-   if (!gdpa || gdpa(screen->dev, "vkCmdCopyImageToBuffer") != copy || !stage || !dirty)
-      goto failed;
+   if (!frame) return NULL;
    frame->surface = (IOSurfaceRef)CFRetain(surface);
-   pipe_resource_reference(&frame->image, image);
+   frame->surface_id = IOSurfaceGetID(surface);
+   frame->row = row;
+   frame->height = height;
+   frame->allocation_size = size;
    VkExternalMemoryBufferCreateInfo external = { .sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO,
       .handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT };
    VkBufferCreateInfo buffer = { .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .pNext = &external,
-      .size = row * image->height0, .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+      .size = row * height, .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
       .sharingMode = VK_SHARING_MODE_EXCLUSIVE };
    if (screen->vk.CreateBuffer(screen->dev, &buffer, NULL, &frame->buffer) != VK_SUCCESS) goto failed;
    VkMemoryRequirements requirements;
@@ -125,10 +234,10 @@ int nvk_zink_copy_vram(struct pipe_screen *pscreen, struct pipe_resource *image,
       .handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT, .fd = fd };
    VkMemoryAllocateInfo allocation = { .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
       .pNext = &imported, .allocationSize = requirements.size, .memoryTypeIndex = type };
-   const struct surface_import record = {3, IOSurfaceGetID(surface), 0, 0, requirements.size};
-   stage(&record);
+   const struct surface_import record = {3, frame->surface_id, 0, 0, requirements.size};
+   cache->stage(&record);
    VkResult result = screen->vk.AllocateMemory(screen->dev, &allocation, NULL, &frame->memory);
-   stage(NULL); /* Clear thread-local staged imports on every allocation result. */
+   cache->stage(NULL); /* Clear thread-local staged imports on every allocation result. */
    if (result != VK_SUCCESS) {
       close(fd);
       /* A small BAR1 aperture can be full while ordinary GPU memory remains
@@ -168,10 +277,47 @@ int nvk_zink_copy_vram(struct pipe_screen *pscreen, struct pipe_resource *image,
    VkCommandPoolCreateInfo pool = { .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
       .queueFamilyIndex = screen->gfx_queue };
    if (screen->vk.CreateCommandPool(screen->dev, &pool, NULL, &frame->pool) != VK_SUCCESS) goto failed;
-   VkCommandBuffer command;
    VkCommandBufferAllocateInfo cb = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
       .commandPool = frame->pool, .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = 1 };
-   if (screen->vk.AllocateCommandBuffers(screen->dev, &cb, &command) != VK_SUCCESS) goto failed;
+   if (screen->vk.AllocateCommandBuffers(screen->dev, &cb, &frame->command) != VK_SUCCESS) goto failed;
+   VkFenceCreateInfo fence = {.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+   if (screen->vk.CreateFence(screen->dev, &fence, NULL, &frame->fence) != VK_SUCCESS) goto failed;
+   return frame;
+failed:
+   release_frame(screen, frame);
+   return NULL;
+}
+
+int nvk_zink_copy_vram(struct pipe_screen *pscreen, struct pipe_resource *image,
+                       IOSurfaceRef surface)
+{
+   struct zink_screen *screen = zink_screen(pscreen);
+   if (!image || !surface || screen->info.driver_props.driverID != VK_DRIVER_ID_MESA_NVK ||
+       screen->info.props.vendorID != 0x10de || !screen->info.have_KHR_external_memory_fd ||
+       IOSurfaceGetPlaneCount(surface) > 1 || IOSurfaceGetPixelFormat(surface) != 0x42475241 ||
+       IOSurfaceGetWidth(surface) != image->width0 || IOSurfaceGetHeight(surface) != image->height0 ||
+       IOSurfaceGetBytesPerElement(surface) != 4 || image->format != PIPE_FORMAT_B8G8R8A8_UNORM)
+      return 0;
+   size_t row = IOSurfaceGetBytesPerRow(surface), size = IOSurfaceGetAllocSize(surface);
+   if (!row || row % 4 || row < (uint64_t)image->width0 * 4 || row / 4 > UINT32_MAX ||
+       image->height0 > SIZE_MAX / row || row * image->height0 > size)
+      return 0;
+
+   struct present_cache *cache = screen_cache(screen);
+   if (!cache) return 0;
+   unsigned epoch;
+   struct copy_frame *frame = take_idle_frame(cache, IOSurfaceGetID(surface), row, image->height0, &epoch);
+   if (frame) {
+      if (screen->vk.ResetCommandPool(screen->dev, frame->pool, 0) != VK_SUCCESS ||
+          screen->vk.ResetFences(screen->dev, 1, &frame->fence) != VK_SUCCESS) {
+         release_frame(screen, frame);
+         return 0;
+      }
+   } else if (!(frame = create_frame(screen, cache, surface, row, size, image->height0))) {
+      return 0;
+   }
+   pipe_resource_reference(&frame->image, image);
+   VkCommandBuffer command = frame->command;
    VkCommandBufferBeginInfo begin = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
       .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT };
    if (screen->vk.BeginCommandBuffer(command, &begin) != VK_SUCCESS) goto failed;
@@ -204,14 +350,12 @@ int nvk_zink_copy_vram(struct pipe_screen *pscreen, struct pipe_resource *image,
    screen->vk.CmdPipelineBarrier(command, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
                                  0, 0, NULL, 0, NULL, 1, &barrier);
    if (screen->vk.EndCommandBuffer(command) != VK_SUCCESS) goto failed;
-   VkFenceCreateInfo fence = {.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
-   if (screen->vk.CreateFence(screen->dev, &fence, NULL, &frame->fence) != VK_SUCCESS) goto failed;
    VkSubmitInfo submit = { .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
       .commandBufferCount = 1, .pCommandBuffers = &command };
    /* Respect Zink's own queue lock, including other shared GL contexts and its
     * submission worker. The caller has already completed the scratch blit. */
    simple_mtx_lock(screen->queue_lock);
-   result = screen->vk.QueueSubmit(screen->queue, 1, &submit, frame->fence);
+   VkResult result = screen->vk.QueueSubmit(screen->queue, 1, &submit, frame->fence);
    simple_mtx_unlock(screen->queue_lock);
    if (result == VK_SUCCESS)
       result = screen->vk.WaitForFences(screen->dev, 1, &frame->fence, VK_TRUE, 5000000000ull);
@@ -237,15 +381,21 @@ int nvk_zink_copy_vram(struct pipe_screen *pscreen, struct pipe_resource *image,
       pthread_mutex_unlock(&quarantine_lock);
       return -1; /* No destruction or drawable publication after uncertain work. */
    }
+   const bool reusable = !frame->host_locked;
    int published;
    if (frame->host_locked) {
       published = IOSurfaceUnlock(surface, 0, NULL) == kIOReturnSuccess;
       frame->host_locked = false;
       published = observed && published;
    } else {
-      published = observed && dirty(screen->dev, IOSurfaceGetID(surface), 0) == 0 && publish_tag(surface);
+      published = observed && cache->dirty(screen->dev, IOSurfaceGetID(surface), 0) == 0 && publish_tag(surface);
    }
-   release_frame(screen, frame);
+   if (reusable) {
+      pipe_resource_reference(&frame->image, NULL);
+      park_frame(cache, frame, epoch);
+   } else {
+      release_frame(screen, frame);
+   }
    return published;
 failed:
    release_frame(screen, frame);
