@@ -23,11 +23,17 @@ static VkPhysicalDeviceMemoryProperties memory_properties;
 static std::mutex expected_mutex;
 static std::deque<unsigned> expected_frames;
 static uint64_t verified_frames{},verified_bytes{};
+static bool immediate_present{};
+static long last_verified_frame=-1;
+static int frame_red(unsigned frame) { return (int)lround((frame%60)/59.0*255.0); }
+static int frame_green(unsigned frame) { return immediate_present?(int)((frame/60)*4%256):51; }
 using PresentObserver=void (*)(PFN_vkGetDeviceProcAddr,VkDevice,VkQueue,VkBuffer,uint32_t,uint32_t,uint32_t,uint32_t);
 static void verify_pixels(PFN_vkGetDeviceProcAddr gdpa,VkDevice device,VkQueue queue,VkBuffer source,uint32_t row,uint32_t width,uint32_t height,uint32_t family) {
    unsigned current_frame;
+   std::deque<unsigned> candidates;
    { std::lock_guard<std::mutex> lock(expected_mutex);
      require(!expected_frames.empty(),"unexpected presentation callback");
+     if(immediate_present)candidates=expected_frames;
      current_frame=expected_frames.front();expected_frames.pop_front(); }
    D(CreateBuffer);D(DestroyBuffer);D(GetBufferMemoryRequirements);D(AllocateMemory);D(FreeMemory);D(BindBufferMemory);
    D(CreateCommandPool);D(DestroyCommandPool);D(AllocateCommandBuffers);D(BeginCommandBuffer);D(EndCommandBuffer);
@@ -55,7 +61,17 @@ static void verify_pixels(PFN_vkGetDeviceProcAddr gdpa,VkDevice device,VkQueue q
    VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO};submit.commandBufferCount=1;submit.pCommandBuffers=&commands;check(QueueSubmit(queue,1,&submit,fence),"verification submit");
    check(WaitForFences(device,1,&fence,VK_TRUE,5000000000ull),"verification completion");void *data=nullptr;check(MapMemory(device,memory,0,VK_WHOLE_SIZE,0,&data),"verification map");
    std::vector<unsigned char> snapshot((size_t)row*height);memcpy(snapshot.data(),data,snapshot.size());
-   int red=(int)lround((current_frame%60)/59.0*255.0),blue=255-red;
+   if(immediate_present) {
+      const unsigned char *probe=snapshot.data()+(size_t)(height-1)*row+(size_t)(width-1)*4;
+      size_t skipped=0;
+      while(skipped<candidates.size() && (abs((int)probe[2]-frame_red(candidates[skipped]))>1 ||
+                                         abs((int)probe[1]-frame_green(candidates[skipped]))>1))skipped++;
+      require(skipped<candidates.size(),"immediate drawable matches no submitted frame");
+      current_frame=candidates[skipped];
+      std::lock_guard<std::mutex> lock(expected_mutex);
+      for(size_t i=1;i<=skipped && !expected_frames.empty();i++)expected_frames.pop_front();
+   }
+   int red=frame_red(current_frame),green=frame_green(current_frame),blue=255-red;
    bool verify_hud=getenv("NVKBRIDGE_VERIFY_HUD")!=nullptr;uint32_t hud_white=0,hud_background=0;
    for (uint32_t y=0;y<height;y++) for (uint32_t x=0;x<width;x++) {
       auto p=snapshot.data()+(size_t)y*row+x*4;
@@ -64,19 +80,21 @@ static void verify_pixels(PFN_vkGetDeviceProcAddr gdpa,VkDevice device,VkQueue q
          bool background=p[0]==16&&p[1]==16&&p[2]==16&&p[3]==255;
          require(white||background,"invalid GPU HUD pixel");hud_white+=white;hud_background+=background;continue;
       }
-      if (abs((int)p[0]-blue)>1 || abs((int)p[1]-51)>1 || abs((int)p[2]-red)>1 || p[3]!=255) {
-         fprintf(stderr,"PIXEL MISMATCH frame=%u x=%u y=%u BGRA=%u,%u,%u,%u expected=%d,51,%d,255\n",current_frame,x,y,p[0],p[1],p[2],p[3],blue,red);
+      if (abs((int)p[0]-blue)>1 || abs((int)p[1]-green)>1 || abs((int)p[2]-red)>1 || p[3]!=255) {
+         fprintf(stderr,"PIXEL MISMATCH frame=%u x=%u y=%u BGRA=%u,%u,%u,%u expected=%d,%d,%d,255\n",current_frame,x,y,p[0],p[1],p[2],p[3],blue,green,red);
          throw std::runtime_error("drawable pixel verification failed");
       }
    }
    if(verify_hud)require(hud_white>100&&hud_background>100,"GPU HUD text/background is missing");
-   verified_frames++;verified_bytes+=(uint64_t)row*height;UnmapMemory(device,memory);
+   verified_frames++;verified_bytes+=(uint64_t)row*height;last_verified_frame=current_frame;UnmapMemory(device,memory);
    DestroyCommandPool(device,pool,nullptr);DestroyFence(device,fence,nullptr);DestroyBuffer(device,target,nullptr);FreeMemory(device,memory,nullptr);
 }
 
 int main(int argc,char **argv) { @autoreleasepool { try {
    require(argc>=2,"Usage: smoke entry.dylib [SDL3.dylib [images=3 [frames=90]]]");
    bool windowed=argc>=3;
+   immediate_present=getenv("NVKBRIDGE_TEST_IMMEDIATE")!=nullptr;
+   require(!immediate_present || argc<5 || atoi(argv[4])<=3840,"immediate verification frames are unique up to 3840");
    void *entry=dlopen(argv[1],RTLD_NOW|RTLD_LOCAL|RTLD_FIRST);require(entry!=nullptr,dlerror()?:"entry load");
    const bool force_host_present=getenv("NVKBRIDGE_TEST_HOST_PRESENT")!=nullptr;
    if(force_host_present)sym<void(*)()>(entry,"nvkbridgeTestHostPresent")();
@@ -191,7 +209,7 @@ int main(int argc,char **argv) { @autoreleasepool { try {
       sc.imageFormat=VK_FORMAT_B8G8R8A8_UNORM;sc.imageColorSpace=VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;sc.imageExtent=caps.currentExtent;
       sc.imageArrayLayers=1;sc.imageUsage=VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT|VK_IMAGE_USAGE_TRANSFER_DST_BIT;
       sc.imageSharingMode=VK_SHARING_MODE_EXCLUSIVE;sc.preTransform=VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
-      sc.compositeAlpha=VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;sc.presentMode=VK_PRESENT_MODE_FIFO_KHR;sc.clipped=VK_TRUE;sc.oldSwapchain=chain;
+      sc.compositeAlpha=VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;sc.presentMode=immediate_present?VK_PRESENT_MODE_IMMEDIATE_KHR:VK_PRESENT_MODE_FIFO_KHR;sc.clipped=VK_TRUE;sc.oldSwapchain=chain;
       VkSwapchainKHR replacement{};check(CreateSwapchainKHR(device,&sc,nullptr,&replacement),"swapchain");
       if (chain) DestroySwapchainKHR(device,chain,nullptr);chain=replacement;
       check(GetSwapchainImagesKHR(device,chain,&n,nullptr),"image count");images.resize(n);initialized.assign(n,false);
@@ -222,7 +240,7 @@ int main(int argc,char **argv) { @autoreleasepool { try {
       barrier.srcQueueFamilyIndex=barrier.dstQueueFamilyIndex=VK_QUEUE_FAMILY_IGNORED;
       barrier.image=images[image];barrier.subresourceRange={VK_IMAGE_ASPECT_COLOR_BIT,0,1,0,1};
       CmdPipelineBarrier(cb,VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,VK_PIPELINE_STAGE_TRANSFER_BIT,0,0,nullptr,0,nullptr,1,&barrier);
-      VkClearColorValue color{{(frame%60)/59.0f,0.2f,1.0f-(frame%60)/59.0f,1.0f}};
+      VkClearColorValue color{{(frame%60)/59.0f,frame_green(frame)/255.0f,1.0f-(frame%60)/59.0f,1.0f}};
       CmdClearColorImage(cb,images[image],VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,&color,1,&barrier.subresourceRange);
       barrier.oldLayout=VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;barrier.newLayout=VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
       barrier.srcAccessMask=VK_ACCESS_TRANSFER_WRITE_BIT;barrier.dstAccessMask=0;
@@ -238,7 +256,8 @@ int main(int argc,char **argv) { @autoreleasepool { try {
    check(DeviceWaitIdle(device),"final idle");DestroySwapchainKHR(device,chain,nullptr);
    uint64_t stats[7]{};sym<void(*)(uint64_t *)>(test_entry,"nvkbridgeGetStats")(stats);
    printf("STATS copies=%llu bytes=%llu import_failures=%llu cpu_readback=%llu cpu_upload=%llu\n",
-      stats[0],stats[1],stats[4],stats[5],stats[6]);require(stats[0]==frames && stats[4]<=frames && !stats[5] && !stats[6],"copy accounting");
+      stats[0],stats[1],stats[4],stats[5],stats[6]);
+   require((immediate_present?stats[0]>0 && stats[0]<=frames:stats[0]==frames) && stats[4]<=stats[0] && !stats[5] && !stats[6],"copy accounting");
    if(force_host_present)require(stats[4]>0,"refused VRAM imports must recover through host pages");
    if(auto present_stats=(void(*)(uint64_t *))dlsym(test_entry,"nvkbridgeGetPresentStats")) {
       uint64_t detail[16]{};present_stats(detail);
@@ -246,7 +265,13 @@ int main(int argc,char **argv) { @autoreleasepool { try {
          detail[0],detail[1],detail[2],detail[3],detail[4],detail[5],detail[6],detail[7],detail[8],detail[9],detail[10],detail[11],detail[12],detail[13],detail[14]);
    }
    printf("VERIFICATION frames=%llu separate_test_readback_bytes=%llu\n",verified_frames,verified_bytes);
-   if (getenv("NVKBRIDGE_VERIFY_PIXELS")) require(verified_frames==frames,"verification frame count");
+   if (getenv("NVKBRIDGE_VERIFY_PIXELS")) {
+      require(verified_frames==stats[0],"verification frame count");
+      if(immediate_present) {
+         require(last_verified_frame==(long)frames-1,"the latest immediate frame must reach the display");
+         expected_frames.clear();
+      }
+   }
    require(expected_frames.empty(),"all accepted presentations must complete before idle returns");
    DestroyFence(device,fence,nullptr);DestroySemaphore(device,acquired,nullptr);DestroySemaphore(device,rendered,nullptr);
    DestroyCommandPool(device,pool,nullptr);DestroySurfaceKHR(instance,surface,nullptr);DestroyDevice(device,nullptr);DestroyInstance(instance,nullptr);
