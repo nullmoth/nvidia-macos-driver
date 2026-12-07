@@ -60,6 +60,66 @@ failures in previously passing tests, and nine earlier failures passed. The new
 NVRM/NVRMFB paths, flip-latch deferral, VFX translator and NAK split still need RTX
 2060 SUPER / Tahoe runtime testing. Sequoia and other GPUs remain unqualified.
 
+## Runtime performance batch, 2026-12-07
+
+Keep these when merging upstream. Each behaviour change has a switch that
+restores the previous path.
+
+NVK: the 3.1 chain appends `nvk-nak-split-narrow`, `nvk-bind-reuse-va` and
+`nvk-event-wait-gate` after `nvk-boost-apps`.
+- `nvk-nak-split-narrow` splits any global load still wider than its alignment
+  before NAK's `size <= align` assertion. It covers single values and components
+  wider than the alignment. It is a candidate fix for the Haste report, not yet
+  confirmed against that game's shaders.
+- `nvk-bind-reuse-va` binds an image at its memory's VA when the PTE kinds match.
+  The memory must not be shared or imported and the image must not be sparse;
+  the bounds and alignment checks must pass. The VA records the kind RM returned.
+  Switch: `NVK_BIND_REUSE_VA=0`.
+- `nvk-event-wait-gate` registers the completion OS event and emits non-stall
+  interrupts only when event waits are on. It does not emit them on copy-engine-only
+  channels. Synchronous flush, `wait_block` and device creation share one mode
+  decision.
+
+Metal plugin:
+- The explicit render shadow is created only when the pipeline beginning the
+  pass reads colour; a later colour-reading pipeline restarts the pass into a
+  shadow. Switch: `NVMTL_FETCH_SHADOW_ALWAYS=1`.
+- `nvmtl.execution` runs at user-interactive QoS.
+- Bind paths skip retains already recorded in the same seal generation and skip
+  surface work for plain textures. Switch: `NVMTL_BIND_FAST=0`.
+- Framebuffers, attachment views and fences are cached or pooled, with
+  invalidation on image, view and pipeline destruction. Switches:
+  `NVMTL_FB_CACHE=0`, `NVMTL_ATT_VIEW_CACHE=0`, `NVMTL_FENCE_POOL=0`.
+- Compute skips an unused set 1, and pipeline layouts are interned. Switches:
+  `NVMTL_COMPUTE_SKIP_SET1=0`, `NVMTL_LAYOUT_INTERN=0`.
+- Per-draw state is cached. Switches: `NVMTL_STATE_CACHE=0`, `NVMTL_ADDR_FAST=0`.
+- Asynchronous `replaceRegion:` uploads are on for non-IOSurface textures, with
+  all-commands barriers and pooled staging. Switches: `NVMTL_ASYNC_TEX_UPLOAD=0`,
+  `NVMTL_ASYNC_STAGE_POOL=0`.
+- Changed IOSurface uploads are coalesced per command buffer at seal, outside
+  WindowServer. Switch: `NVMTL_SURFIN_BATCH=0`.
+- Shader-cache writes no longer request `F_FULLFSYNC`. Switch: `NVMTL_CACHE_FSYNC=1`.
+
+Not adopted: `STORE_OP_DONT_CARE`, which gives no gain on NVK and is unsafe with
+mid-encoder pass restarts. Removing `nvmtl_order_barrier` is also excluded,
+because it is needed for Cyberpunk correctness.
+
+Zink: the generated CGL adapter reads the current context once per call. The
+backing-size poll runs once per presented frame, and `glViewport` caller checks
+are cached. Native present resolves hooks once per screen and reuses copy frames,
+at most 3 idle frames and 64 MiB. Resizes and teardown purge the reused frames.
+
+Translator: pointer-select consumer inlining runs in one pass, and
+`vec_scalar_merge` skips modules and functions without vector memory operations.
+SPIR-V output was byte-identical across 7,326 cached inputs. Switches:
+`NVMTL_NO_LINEAR_PTR_INLINE=1`, `NVMTL_NO_VSM_PREFILTER=1`.
+
+Validation:
+- Local packages passed the bundle suite and the kernel-collection link checks
+  for macOS 15 and 26.
+- The user ran them on an RTX 2060 SUPER with Tahoe 26.7.3, at 8 GB and 256 MB BAR1.
+- Sequoia and other GPUs remain unqualified.
+
 ## 16-bit compute buffer offsets
 
 Preserve scalar 16-bit array accesses when the Metal binding starts between
