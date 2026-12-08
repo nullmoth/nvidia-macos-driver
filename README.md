@@ -43,6 +43,9 @@ Experimental [notebook TGP support](docs/NOTEBOOK-TGP.md) is available with
 Optional [NMXAudio HD Audio](docs/OPTIONAL-AUDIO.md) is offered separately on
 Tahoe, also defaulting to **No**. Existing independent audio drivers are preserved.
 
+Optional [Local AI](docs/LOCAL-AI.md) (Hackintosh-cuda by GeekAudio) defaults to
+**No** and stages a helper to fetch and verify GeekAudio's release after restart.
+
 ## 1401 Mac app
 
 Download the upstream [1401 Mac app](https://github.com/nullmoth/1401/releases),

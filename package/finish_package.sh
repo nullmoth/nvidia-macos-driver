@@ -51,4 +51,6 @@ bash "$HERE/stage_nmsmn.sh" "$NKEXT" "$NBIN" "$NSHA" "$ROOT"
 [ -z "$VLOAD" ] || bash "$HERE/stage_vulkan_loader.sh" "$ROOT" "$VLOAD"
 cp "$HERE/sums_complete.sh" "$ROOT/sums_complete.sh"
 bash "$HERE/sums_refresh.sh" "$ROOT" sums_complete.sh
+cp "$HERE/ai_install.sh" "$ROOT/ai_install.sh" && chmod 755 "$ROOT/ai_install.sh"
+bash "$HERE/sums_refresh.sh" "$ROOT" ai_install.sh
 bash "$HERE/check_package.sh" "$ROOT"

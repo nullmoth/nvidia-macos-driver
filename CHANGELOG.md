@@ -6,6 +6,9 @@
   copy are excluded. See [merge notes](docs/FORK-MERGE-NOTES.md#upstream-33-integration).
 - System Information shows the CUDA compatibility version below Metal when GeekAudio's optional CUDASlotInfo kext
   is installed, by GeekAudio ([GeekAudio/nvidia-macos-driver](https://github.com/GeekAudio/nvidia-macos-driver)).
+- Add an optional Local AI installer choice (`--local-ai=yes|no`, `NULLMOTH_AI=1|0`, default No) that stages
+  `ai_install.sh` to fetch, verify and run GeekAudio's Hackintosh-cuda release after reboot instead of bundling a
+  pinned copy. See [Local AI setup](docs/LOCAL-AI.md).
 
 ## Fork integration of upstream 3.1 and 3.2 (unreleased)
 

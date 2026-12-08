@@ -281,6 +281,21 @@ if [ "$REMOVE_BOOST" = 1 ]; then
     echo "Unable to remove all GPU boost files." >&2
   rmdir "$BOOST_DIR" 2>/dev/null || true
 fi
+AI_DIR=/Library/NullMoth/ai
+if [ -e "$AI_DIR" ] || [ -L "$AI_DIR" ]; then
+  if [ -L /Library/NullMoth ] || [ ! -d /Library/NullMoth ] || [ -L "$AI_DIR" ] || [ ! -d "$AI_DIR" ]; then
+    echo "NOTE: $AI_DIR is a symlink or not a directory; skipping removal." >&2
+  else
+    if rm -rf "$AI_DIR"; then
+      echo "Local AI staging removed from $AI_DIR."
+      echo "Any per-user copy under ~/Library/Application Support/GeekAudio/Hackintosh-cuda-Inference is GeekAudio's own install and was left in place."
+      echo "To remove it for your user account, run:"
+      echo '  rm -rf "$HOME/Library/Application Support/GeekAudio/Hackintosh-cuda-Inference"'
+    else
+      echo "NOTE: unable to remove $AI_DIR." >&2
+    fi
+  fi
+fi
 # Change boot-args only after removal commits. A failed NVRAM write keeps the ownership record for recovery.
 # Keep identical to install.sh: an unreadable NVRAM store is not empty boot-args.
 read_boot_args() {

@@ -54,3 +54,12 @@ Selective upstream backports: BAR preflight/address limits from GeekAudio's
              contribution to NullMoth (3889d54; based on yuanjing-hash's preflight
              work), and package manifest completeness from NullMoth (28afa39).
              See docs/UPSTREAM-2.9-REVIEW.md for the retained implementation scope.
+
+Local AI     Hackintosh-cuda by GeekAudio (https://github.com/GeekAudio),
+             https://github.com/GeekAudio/Hackintosh-cuda, with contributions from manmuouo:
+             CUDA Driver, Runtime and cuBLAS libraries over NVK, llama.cpp CUDA inference
+             package and installer. PolyForm Noncommercial License 1.0.0; the downloaded
+             package carries its own LICENSE, NOTICE and third-party licences (llama.cpp, MIT).
+             This driver does not redistribute Hackintosh-cuda; the optional package/ai_install.sh
+             helper downloads releases from the author's GitHub releases on request and verifies
+             GitHub's published SHA-256 digest.

@@ -590,6 +590,11 @@ def stage(args):
         shared = work / "Library/GPUBundles/NVIDIAShared.bundle"
         if shared.exists() or shared.is_symlink():
             shutil.rmtree(shared)
+        bundled_ai = work / "ai"
+        if bundled_ai.is_symlink() or bundled_ai.is_file():
+            bundled_ai.unlink()
+        elif bundled_ai.exists():
+            shutil.rmtree(bundled_ai)
         if nvrm:
             destination = work / NVRM
             shutil.rmtree(destination)
@@ -670,7 +675,8 @@ def stage(args):
             if accelerator:
                 write_manifest(work / ACCEL[major].parent)
         replace_file(REPO / "package/sums_complete.sh", work / "sums_complete.sh")
-        for name in ("install.sh", "uninstall.sh"):
+        replace_file(REPO / "package/ai_install.sh", work / "ai_install.sh")
+        for name in ("install.sh", "uninstall.sh", "ai_install.sh"):
             (work / name).chmod(0o755)
         validate_links(work)
         validate_native_gld(work)

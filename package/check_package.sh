@@ -46,6 +46,14 @@ fi
 # Linux ELF files, which the Mach-O checks below never looked at; nothing this package builds is ELF, so any ELF file is
 # somebody else's binary carried in from an older package tree.
 [ ! -e "$ROOT/Library/GPUBundles/NVIDIAShared.bundle" ] || { echo "STOP: the package carries NVIDIAShared.bundle (NVIDIA's closed compiler libraries); it cannot ship"; fail=1; }
+if [ -e "$ROOT/ai" ] || [ -n "$(find "$ROOT" -maxdepth 3 -name 'Hackintosh-cuda*.zip' -print -quit 2>/dev/null)" ]; then
+  echo "STOP: the package carries bundled Hackintosh-cuda files; it cannot ship"; fail=1
+fi
+if [ -f "$ROOT/ai_install.sh" ]; then
+  [ ! -L "$ROOT/ai_install.sh" ] || { echo "STOP: ai_install.sh is a link"; fail=1; }
+  aw=$(shasum -a 256 "$ROOT/ai_install.sh" | cut -d' ' -f1)
+  grep -qE "^$aw  (\./)?ai_install\.sh\$" "$ROOT/SHA256SUMS" 2>/dev/null || { echo "STOP: SHA256SUMS has no matching line for ai_install.sh"; fail=1; }
+fi
 # A file added to the plugin bundle after it was sealed breaks the seal; finish_package.sh seals it again.
 PB="Library/GPUBundles/NVMTLDriver.bundle"
 if [ -f "$ROOT/$PB/Contents/MacOS/NVMTLDriver" ]; then

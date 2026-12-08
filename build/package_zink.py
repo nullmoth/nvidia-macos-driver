@@ -192,10 +192,16 @@ def stage(base, zink, output, components=None, native_gld=False, records=None, w
     with tempfile.TemporaryDirectory(prefix='.zink-package-', dir=output.parent) as temp:
         payload = Path(temp) / 'pkgroot'
         copy_bundle(base, payload)
+        bundled_ai = payload / 'ai'
+        if bundled_ai.is_symlink() or bundled_ai.is_file():
+            bundled_ai.unlink()
+        elif bundled_ai.exists():
+            shutil.rmtree(bundled_ai)
         shutil.copy2(ROOT / 'docs/GPU-UTILIZATION.md', payload / 'GPU-UTILIZATION.md')
         # Guides from this checkout; organize() moves them into Guides/ (older bases only inherited stale copies).
         shutil.copy2(ROOT / 'video/INSTALL.md', payload / 'VIDEO-CODECS.md')
         shutil.copy2(ROOT / 'docs/NOTEBOOK-TGP.md', payload / 'NOTEBOOK-TGP.md')
+        shutil.copy2(ROOT / 'docs/LOCAL-AI.md', payload / 'LOCAL-AI.md')
         audio_identity = stage_optional_audio(payload)
         amd_panel_identity = stage_amd_panel(payload, Path(temp)/'amd-panel')
         keeper = payload/'Optional/Panel-Brightness'
@@ -338,7 +344,7 @@ def stage(base, zink, output, components=None, native_gld=False, records=None, w
         if test_dir.exists(): shutil.rmtree(test_dir)
         # Use this checkout's installer fixes, preserving its private payload,
         # preflight, backup, rollback and OS accelerator-selection behavior.
-        for name in ('install.sh', 'uninstall.sh', 'sums_complete.sh'):
+        for name in ('install.sh', 'uninstall.sh', 'sums_complete.sh', 'ai_install.sh'):
             shutil.copy2(ROOT / 'package' / name, payload / name)
             (payload / name).chmod(0o755)
         native_dlss = None
