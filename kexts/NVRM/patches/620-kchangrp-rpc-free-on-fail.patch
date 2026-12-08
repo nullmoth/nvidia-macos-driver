@@ -1,0 +1,35 @@
+diff --git a/src/nvidia/src/kernel/gpu/fifo/kernel_channel_group_api.c b/src/nvidia/src/kernel/gpu/fifo/kernel_channel_group_api.c
+--- a/src/nvidia/src/kernel/gpu/fifo/kernel_channel_group_api.c
++++ b/src/nvidia/src/kernel/gpu/fifo/kernel_channel_group_api.c
+@@ -55,6 +55,7 @@ kchangrpapiConstruct_IMPL
+ )
+ {
+     NvBool                                  bTsgAllocated       = NV_FALSE;
++    NvBool                                  bRpcAllocated       = NV_FALSE;
+     RsResourceRef                          *pResourceRef        = pCallContext->pResourceRef;
+     NV_STATUS                               rmStatus;
+     OBJVASPACE                             *pVAS                = NULL;
+@@ -477,6 +478,7 @@ kchangrpapiConstruct_IMPL
+                       "KernelChannelGroupApi alloc RPC to vGpu Host failed\n");
+             goto failed;
+         }
++        bRpcAllocated = NV_TRUE;
+ 
+         if (IS_VIRTUAL_WITH_FULL_SRIOV(pGpu) || IS_GSP_CLIENT(pGpu))
+         {
+@@ -560,6 +562,15 @@ kchangrpapiConstruct_IMPL
+                          pKernelChannelGroupApi->hKernelGraphicsContext);
+         }
+ 
++        if (bRpcAllocated)
++        {
++            NV_STATUS tmpStatus = NV_OK;
++
++            NV_RM_RPC_FREE(pGpu, pParams->hClient, pParams->hParent,
++                           pParams->hResource, tmpStatus);
++            NV_ASSERT(tmpStatus == NV_OK);
++        }
++
+         if (pKernelChannelGroup != NULL)
+         {
+             if (bTsgAllocated)
