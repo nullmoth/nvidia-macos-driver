@@ -271,11 +271,11 @@ int main() { @autoreleasepool {
       std::vector<const char *> extensions{VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME};
       advertise_host_memory=true;const int before=host_property_queries;
       assert(!limited_bar_memory(m));enable_host_present(topology,extensions);
-      assert(!topology->host_present_alignment && host_property_queries==before && extensions.size()==1);
-      // Wine's headless device needs system pages even when BAR1 covers VRAM.
+      assert(topology->host_present_alignment==4096 && host_property_queries==before+1 && extensions.size()==2);
+      topology->host_present_alignment=0;extensions.resize(1);
       topology->present_from_host=true;
       enable_host_present(topology,extensions);
-      assert(topology->host_present_alignment==4096 && host_property_queries==before+1 && extensions.size()==2);
+      assert(topology->host_present_alignment==4096 && host_property_queries==before+2 && extensions.size()==2);
       topology->present_from_host=false;topology->host_present_alignment=0;extensions.resize(1);
       // The old limited-BAR layout has a small visible heap; the new one has
       // no visible VRAM type. Both permit the same presentation recovery.
@@ -438,6 +438,14 @@ int main() { @autoreleasepool {
       // Full BAR, unsupported host import and unrelated allocation errors
       // keep the original failure; only the precise limited-BAR refusal retries.
       assert(copy_frame(c,0,VK_NULL_HANDLE,consumed)==VK_ERROR_INVALID_EXTERNAL_HANDLE);
+      assert(wsi_present_error(VK_ERROR_INVALID_EXTERNAL_HANDLE)==VK_ERROR_OUT_OF_DATE_KHR);
+      assert(wsi_present_error(VK_ERROR_FORMAT_NOT_SUPPORTED)==VK_ERROR_OUT_OF_DATE_KHR);
+      assert(wsi_present_error(VK_ERROR_OUT_OF_DEVICE_MEMORY)==VK_ERROR_OUT_OF_DEVICE_MEMORY);
+      assert(wsi_present_error(VK_ERROR_DEVICE_LOST)==VK_ERROR_DEVICE_LOST);
+      c->present_error=VK_ERROR_INVALID_EXTERNAL_HANDLE;
+      uint32_t mapped_idx=0;
+      assert(acquire_image(d->raw,c->handle,0,semaphore,VK_NULL_HANDLE,&mapped_idx)==VK_ERROR_OUT_OF_DATE_KHR);
+      c->present_error=VK_SUCCESS;
       assert(host_imports==imports_before && surface_locks==locks_before);
       d->host_present_alignment=64;fd_import_result=VK_ERROR_OUT_OF_DEVICE_MEMORY;
       assert(copy_frame(c,0,VK_NULL_HANDLE,consumed)==VK_ERROR_OUT_OF_DEVICE_MEMORY);

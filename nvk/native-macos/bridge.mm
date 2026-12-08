@@ -405,6 +405,7 @@ void redirect_renderer_sandbox_imports(void *renderer, const std::string &path) 
 
 bool initialize() {
    std::call_once(backend_once, [] {
+      setenv("NVK_VRAM_SPILL","1",0);
 #ifdef NVKBRIDGE_WINE
       // Wine preserves WINE_* variables in the Unix environment of PE child
       // processes. Forward the explicit opt-in before Mesa reads its options.
@@ -633,7 +634,7 @@ VkResult VKAPI_CALL device_extensions(VkPhysicalDevice physical, const char *lay
    return enumerate(all,count,out);
 }
 
-bool limited_bar_memory(const VkPhysicalDeviceMemoryProperties &memory) {
+[[maybe_unused]] bool limited_bar_memory(const VkPhysicalDeviceMemoryProperties &memory) {
    VkDeviceSize vram=0;
    for(uint32_t h=0;h<memory.memoryHeapCount;h++)
       if(memory.memoryHeaps[h].flags&VK_MEMORY_HEAP_DEVICE_LOCAL_BIT)
@@ -655,9 +656,6 @@ bool limited_bar_memory(const VkPhysicalDeviceMemoryProperties &memory) {
 }
 
 void enable_host_present(const std::shared_ptr<Device> &d,std::vector<const char *> &extensions) {
-   // A headless NVIDIA GPU publishes through IOSurface system pages.
-   // A display-owning GPU needs host import only for limited-BAR recovery.
-   if(!d->present_from_host && !limited_bar_memory(d->memory))return;
    uint32_t count=0;
    auto enumerate_extensions=IP(d->instance,EnumerateDeviceExtensionProperties);
    if(enumerate_extensions(d->physical,nullptr,&count,nullptr)!=VK_SUCCESS)return;
@@ -897,6 +895,34 @@ int memory_type(const Device &d,uint32_t bits,VkMemoryPropertyFlags flags) {
    for (uint32_t i=0;i<d.memory.memoryTypeCount;i++) if ((bits&(1u<<i)) && (d.memory.memoryTypes[i].propertyFlags&flags)==flags) return (int)i;
    return -1;
 }
+int sysmem_memory_type(const Device &d,uint32_t bits) {
+   for (uint32_t i=0;i<d.memory.memoryTypeCount;i++) {
+      if (!(bits&(1u<<i))) continue;
+      const auto flags=d.memory.memoryTypes[i].propertyFlags;
+      if (!(flags&VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) &&
+          (flags&(VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT|VK_MEMORY_PROPERTY_HOST_COHERENT_BIT))==
+          (VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT|VK_MEMORY_PROPERTY_HOST_COHERENT_BIT))
+         return (int)i;
+   }
+   for (uint32_t i=0;i<d.memory.memoryTypeCount;i++)
+      if ((bits&(1u<<i)) && !(d.memory.memoryTypes[i].propertyFlags&VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT))
+         return (int)i;
+   return -1;
+}
+VkResult wsi_present_error(VkResult r) {
+   switch (r) {
+      case VK_SUCCESS:
+      case VK_SUBOPTIMAL_KHR:
+      case VK_ERROR_OUT_OF_DATE_KHR:
+      case VK_ERROR_SURFACE_LOST_KHR:
+      case VK_ERROR_DEVICE_LOST:
+      case VK_ERROR_OUT_OF_HOST_MEMORY:
+      case VK_ERROR_OUT_OF_DEVICE_MEMORY:
+         return r;
+      default:
+         return VK_ERROR_OUT_OF_DATE_KHR;
+   }
+}
 void release_images(const std::shared_ptr<Chain> &c) {
    if (c->dev->uncertain) return;
    for(auto &entry:c->present_cache)entry.reset();
@@ -939,10 +965,14 @@ VkResult VKAPI_CALL create_swapchain(VkDevice device,const VkSwapchainCreateInfo
    s->layer.drawableSize=CGSizeMake(info->imageExtent.width,info->imageExtent.height);
    s->layer.displaySyncEnabled=info->presentMode!=VK_PRESENT_MODE_IMMEDIATE_KHR || (mailbox_chain && mailbox_vsync_requested());
    s->layer.opaque=info->compositeAlpha==VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
+   auto old_chain=find(chains,info->oldSwapchain);
+   if (old_chain && old_chain->dev==d) {
+      for (auto &entry:old_chain->present_cache) entry.reset();
+      old_chain->present_cache_bytes=0;
+   }
    auto c=std::make_shared<Chain>(); c->dev=d;c->surface=s;c->format=info->imageFormat;c->extent=info->imageExtent;c->present_mode=info->presentMode;
    if (alloc) { c->allocator=*alloc; c->custom_allocator=true; }
-   const uint32_t image_count=mailbox_chain?std::min(8u,std::max(info->minImageCount,4u)):info->minImageCount;
-   c->images.resize(image_count);
+   uint32_t image_count=mailbox_chain?std::min(8u,std::max(info->minImageCount,4u)):info->minImageCount;
    std::vector<uint32_t> families;
    if (info->imageSharingMode==VK_SHARING_MODE_CONCURRENT && info->queueFamilyIndexCount)
       families.assign(info->pQueueFamilyIndices,info->pQueueFamilyIndices+info->queueFamilyIndexCount);
@@ -961,20 +991,48 @@ VkResult VKAPI_CALL create_swapchain(VkDevice device,const VkSwapchainCreateInfo
 #endif
    image.sharingMode=families.size()>1?VK_SHARING_MODE_CONCURRENT:VK_SHARING_MODE_EXCLUSIVE;
    image.queueFamilyIndexCount=families.size()>1?(uint32_t)families.size():0;image.pQueueFamilyIndices=families.data();
-   for (auto &im:c->images) {
-      VkResult r=DP(d,CreateImage)(device,&image,c->alloc(),&im.raw); if (r!=VK_SUCCESS) { release_images(c);return r; }
-      VkMemoryRequirements req{};DP(d,GetImageMemoryRequirements)(device,im.raw,&req);
-      int mt=memory_type(*d,req.memoryTypeBits,VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
-      if (mt<0) { release_images(c);return VK_ERROR_OUT_OF_DEVICE_MEMORY; }
-      VkMemoryAllocateInfo allocation{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};allocation.allocationSize=req.size;allocation.memoryTypeIndex=mt;
-      r=DP(d,AllocateMemory)(device,&allocation,c->alloc(),&im.memory);
-      if (r==VK_SUCCESS) r=DP(d,BindImageMemory)(device,im.raw,im.memory,0);
-      if (r!=VK_SUCCESS) { release_images(c);return r; }
+   bool used_sysmem=false;
+   auto alloc_chain=[&](uint32_t count,bool allow_sysmem) -> VkResult {
+      used_sysmem=false;
+      c->images.assign(count,{});
+      for (auto &im:c->images) {
+         VkResult r=DP(d,CreateImage)(device,&image,c->alloc(),&im.raw); if (r!=VK_SUCCESS) { release_images(c);return r; }
+         VkMemoryRequirements req{};DP(d,GetImageMemoryRequirements)(device,im.raw,&req);
+         int mt=memory_type(*d,req.memoryTypeBits,VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+         r=VK_ERROR_OUT_OF_DEVICE_MEMORY;
+         if (mt>=0) {
+            VkMemoryAllocateInfo allocation{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};allocation.allocationSize=req.size;allocation.memoryTypeIndex=mt;
+            r=DP(d,AllocateMemory)(device,&allocation,c->alloc(),&im.memory);
+         }
+         if (r==VK_ERROR_OUT_OF_DEVICE_MEMORY && allow_sysmem) {
+            int smt=sysmem_memory_type(*d,req.memoryTypeBits);
+            if (smt>=0) {
+               VkMemoryAllocateInfo allocation{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};allocation.allocationSize=req.size;allocation.memoryTypeIndex=smt;
+               r=DP(d,AllocateMemory)(device,&allocation,c->alloc(),&im.memory);
+               if (r==VK_SUCCESS) used_sysmem=true;
+            }
+         }
+         if (r==VK_SUCCESS) r=DP(d,BindImageMemory)(device,im.raw,im.memory,0);
+         if (r!=VK_SUCCESS) { release_images(c);return r; }
+      }
+      return VK_SUCCESS;
+   };
+   VkResult ar=alloc_chain(image_count,false);
+   if (ar==VK_ERROR_OUT_OF_DEVICE_MEMORY) {
+      DP(d,DeviceWaitIdle)(device);
+      ar=alloc_chain(image_count,false);
    }
+   if (ar==VK_ERROR_OUT_OF_DEVICE_MEMORY && image_count>info->minImageCount) {
+      image_count=info->minImageCount;
+      ar=alloc_chain(image_count,false);
+   }
+   if (ar==VK_ERROR_OUT_OF_DEVICE_MEMORY)
+      ar=alloc_chain(image_count,true);
+   if (ar!=VK_SUCCESS) return ar;
    c->handle=(VkSwapchainKHR)(uintptr_t)next_handle.fetch_add(1);*out=c->handle;
    { std::lock_guard<std::mutex> lock(registry);chains[c->handle]=c; }
-   if (auto old=find(chains,info->oldSwapchain)) { std::lock_guard<std::mutex> lock(old->mutex);old->retired=true;old->available.notify_all(); }
-   fprintf(stderr,"NVK Bridge: swapchain %ux%u, %u Vulkan images, %lu Metal slots\n",c->extent.width,c->extent.height,image_count,(unsigned long)s->layer.maximumDrawableCount);
+   if (old_chain) { std::lock_guard<std::mutex> lock(old_chain->mutex);old_chain->retired=true;old_chain->available.notify_all(); }
+   fprintf(stderr,"NVK Bridge: swapchain %ux%u, %u Vulkan images, %lu Metal slots%s\n",c->extent.width,c->extent.height,image_count,(unsigned long)s->layer.maximumDrawableCount,used_sysmem?" (sysmem fallback)":"");
    return VK_SUCCESS;
 }
 void VKAPI_CALL destroy_swapchain(VkDevice device,VkSwapchainKHR swapchain,const VkAllocationCallbacks *) {
@@ -1027,7 +1085,7 @@ VkResult VKAPI_CALL acquire_image(VkDevice device,VkSwapchainKHR swapchain,uint6
    }
    if (c->retired) return VK_ERROR_OUT_OF_DATE_KHR;
    if (d->uncertain) return VK_ERROR_DEVICE_LOST;
-   if (c->present_error!=VK_SUCCESS) return c->present_error;
+   if (c->present_error!=VK_SUCCESS) return wsi_present_error(c->present_error);
    for (uint32_t j=0;j<c->images.size();j++) {
       uint32_t k=(c->cursor+j)%(uint32_t)c->images.size();
       if (!c->images[k].acquired) { c->images[k].acquired=true;*index=k;c->cursor=(k+1)%(uint32_t)c->images.size();break; }
@@ -1200,11 +1258,14 @@ VkResult copy_to_drawable(const std::shared_ptr<Chain> &c,id<CAMetalDrawable> dr
       r=DP(d,ResetCommandPool)(d->raw,frame->pool,0);if(r!=VK_SUCCESS)return r;
       r=DP(d,ResetFences)(d->raw,1,&frame->fence);if(r!=VK_SUCCESS)return r;
       if(frame->host_pointer) {
-         if(IOSurfaceLock(surface,0,nullptr)!=kIOReturnSuccess)return VK_ERROR_INVALID_EXTERNAL_HANDLE;
-         frame->host_locked=true;
-         if(IOSurfaceGetBaseAddress(surface)!=frame->host_pointer)return VK_ERROR_INVALID_EXTERNAL_HANDLE;
+         if(IOSurfaceLock(surface,0,nullptr)!=kIOReturnSuccess) frame.reset();
+         else {
+            frame->host_locked=true;
+            if(IOSurfaceGetBaseAddress(surface)!=frame->host_pointer) frame.reset();
+         }
       }
-   } else {
+   }
+   if(!frame) {
       frame=std::make_shared<Frame>();frame->dev=d;
       frame->surface=(IOSurfaceRef)CFRetain(surface);frame->row=row;frame->allocation_size=size;
       frame->bytes=(uint64_t)row*c->extent.height;
@@ -1383,7 +1444,7 @@ void present_mailbox(const std::shared_ptr<Chain> &c) {
       }
       if(!skip && result!=VK_SUCCESS) {
          std::lock_guard<std::mutex> lock(c->mutex);
-         c->present_error=result;
+         c->present_error=wsi_present_error(result);
       }
       std::vector<MailboxFrame> one{frame};
       finish_mailbox_frames(c,one);
@@ -1553,7 +1614,7 @@ void run_present_job(const std::shared_ptr<PresentJob> &job) {
       std::lock_guard<std::mutex> lock(c->mutex);
       if(!d->uncertain) {
          c->images[target.index].acquired=false;c->images[target.index].present_pending=false;
-         if(target.result!=VK_SUCCESS)c->present_error=target.result;
+         if(target.result!=VK_SUCCESS)c->present_error=wsi_present_error(target.result);
       }
       c->available.notify_all();
    }
@@ -1646,7 +1707,7 @@ VkResult VKAPI_CALL queue_present(VkQueue queue,const VkPresentInfoKHR *info) {
          bool valid;
          { std::lock_guard<std::mutex> guard(c->mutex);valid=c->images[k].acquired && !c->retired; }
          if (valid) {
-            result=copy_frame(c,k,consumed?VK_NULL_HANDLE:handoff,consumed);
+            result=wsi_present_error(copy_frame(c,k,consumed?VK_NULL_HANDLE:handoff,consumed));
          }
          if (!d->uncertain) { std::lock_guard<std::mutex> guard(c->mutex);c->images[k].acquired=false;c->available.notify_all(); }
       }
