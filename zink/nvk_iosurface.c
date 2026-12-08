@@ -12,6 +12,7 @@
 #include "state_tracker/st_sampler_view.h"
 #include "main/context.h"
 #include "main/errors.h"
+#include "main/glthread.h"
 #include "main/framebuffer.h"
 #include "main/hash.h"
 #include "main/teximage.h"
@@ -252,6 +253,7 @@ NVK_EXPORT int nvk_zink_flush_iosurfaces(struct nvk_zink_context *ctx)
 {
    if (!ctx || !ctx->iosurfaces || !p_atomic_read(&ctx->iosurfaces->count)) return 1;
    if (!usable(ctx)) return 0;
+   _mesa_glthread_finish(ctx->st->ctx);
    if (st_api_get_current()==ctx->st && _mesa_inside_begin_end(ctx->st->ctx)) return 1;
    struct zink_context *writer=drain(ctx);
    struct nvk_iosurface_group *g=ctx->iosurfaces; int ok=1;
@@ -302,6 +304,7 @@ NVK_EXPORT int nvk_zink_refresh_iosurfaces(struct nvk_zink_context *ctx, unsigne
        (framebuffer && target!=GL_FRAMEBUFFER && target!=GL_DRAW_FRAMEBUFFER && target!=GL_READ_FRAMEBUFFER)) return 1;
    if (!ctx || !ctx->iosurfaces || !p_atomic_read(&ctx->iosurfaces->count)) return 1;
    if (!usable(ctx) || st_api_get_current()!=ctx->st) return 0;
+   _mesa_glthread_finish(ctx->st->ctx);
    if (_mesa_inside_begin_end(ctx->st->ctx)) return 1;
    struct nvk_iosurface_group *g=ctx->iosurfaces;
    unsigned count;
@@ -372,6 +375,7 @@ NVK_EXPORT int nvk_zink_bind_iosurface(struct nvk_zink_context *ctx, unsigned ta
    unsigned internal, int width, int height, unsigned format, unsigned type, IOSurfaceRef surface, unsigned plane)
 {
    if (!usable(ctx) || st_api_get_current()!=ctx->st) return IO_BAD_CONTEXT;
+   _mesa_glthread_finish(ctx->st->ctx);
    if (!surface) return IO_BAD_ADDRESS;
    if (_mesa_inside_begin_end(ctx->st->ctx)) return IO_BAD_STATE;
    if (target!=GL_TEXTURE_RECTANGLE) return IO_BAD_ENUM;

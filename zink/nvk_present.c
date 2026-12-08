@@ -59,6 +59,11 @@ nvk_zink_set_present_observer(nvk_zink_present_observer observer)
    atomic_store(&present_observer, observer);
 }
 
+bool nvk_zink_has_present_observer(void)
+{
+   return atomic_load_explicit(&present_observer, memory_order_acquire) != NULL;
+}
+
 static void release_frame(struct zink_screen *screen, struct copy_frame *frame)
 {
    if (frame->pool) screen->vk.DestroyCommandPool(screen->dev, frame->pool, NULL);
