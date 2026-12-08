@@ -39,13 +39,12 @@ static bool parse_bool_env(const char *value, bool fallback)
    return fallback;
 }
 
-static bool glthread_requested(bool legacy)
+static bool glthread_requested(void)
 {
    const char *v = getenv("mesa_glthread");
-   if (v && *v) return parse_bool_env(v, !legacy);
+   if (v && *v) return parse_bool_env(v, false);
    v = getenv("NVKZINK_GLTHREAD");
-   if (v && *v) return parse_bool_env(v, !legacy);
-   return !legacy;
+   return parse_bool_env(v, false);
 }
 
 static bool async_present_enabled(void)
@@ -300,7 +299,7 @@ nvk_zink_create_drawable_profile(unsigned width, unsigned height, struct nvk_zin
    if (!ctx->st) { nvk_zink_destroy(ctx); return NULL; }
    ctx->st->frontend_context = ctx;
    if (!nvk_iosurface_group_init(ctx, share)) { nvk_zink_destroy(ctx); return NULL; }
-   if (glthread_requested(legacy != 0))
+   if (glthread_requested())
       _mesa_glthread_init(ctx->st->ctx);
    return ctx;
 }
