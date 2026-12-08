@@ -324,7 +324,8 @@ static int initialize_capabilities(struct nvk_cgl_bridge *b)
    GLint version=major*10+minor,limit=b->legacy?api_compatibility_version:api_core_version;
    b->api_version=version<limit?version:limit;
    const char *mesa=(const char *)string(GL_VERSION),*suffix=mesa?strchr(mesa,' '):NULL;
-   snprintf(b->api_version_string,sizeof(b->api_version_string),"%d.%d%s",b->api_version/10,b->api_version%10,suffix?suffix:"");
+   snprintf(b->api_version_string, sizeof(b->api_version_string), "%d.%d%.80s ZinkCGL-%s",
+            b->api_version / 10, b->api_version % 10, suffix ? suffix : "", NVK_CGL_CACHE_ID);
    unsigned glsl=b->api_version>=33?(unsigned)b->api_version*10: b->api_version==32?150:b->api_version==31?140:130;
    snprintf(b->api_glsl_string,sizeof(b->api_glsl_string),"%u.%02u Mesa CGL",glsl/100,glsl%100);
    b->api_extensions=extensions;b->api_extension_count=kept;b->api_extension_string=all;b->api_ready=true;

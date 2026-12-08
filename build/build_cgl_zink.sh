@@ -10,6 +10,14 @@ mkdir -p "$2"
 CGL_BUILD=$(cd "$2" && pwd)
 python3 "$REPO/build/generate_cgl_dispatch.py" "$ZINK_OUTPUT/cgl_renderer_probe" "$CGL_BUILD"
 CGL_OS_BUILD=$(sw_vers -buildVersion)
+CGL_CACHE_ID=$(
+  shasum -a 256 \
+    "$ZINK_OUTPUT/libnvk_zink.dylib" "$ZINK_OUTPUT/libnvk_zink_vulkan.dylib" "$ZINK_OUTPUT/libnvk_renderer.dylib" \
+    "$CGL_BUILD/cgl_api.inc" "$CGL_BUILD/cgl_dispatch.inc" \
+    "$REPO/zink/nvk_cgl.c" "$REPO/zink/nvk_cgl.h" "$REPO/zink/appkit.m" \
+    "$REPO/zink/native_drawable.m" "$REPO/zink/native_drawable.h" "$REPO/build/build_cgl_zink.sh" \
+  | awk '{print $1}' | shasum -a 256 | cut -c1-24
+)
 clang -arch x86_64 -mmacosx-version-min=15.5 -fobjc-arc -fblocks -O2 -Wall -Wextra -Werror \
   -Wno-deprecated-declarations -fvisibility=hidden -c "$REPO/zink/appkit.m" \
   -o "$CGL_BUILD/appkit.o"
@@ -18,6 +26,7 @@ clang -arch x86_64 -mmacosx-version-min=15.5 -fobjc-arc -fblocks -O2 -Wall -Wext
   -o "$CGL_BUILD/native_drawable.o"
 clang -arch x86_64 -mmacosx-version-min=15.5 -std=c11 -O2 -Wall -Wextra -Werror -Wno-deprecated-declarations \
   -fvisibility=hidden \
+  "-DNVK_CGL_CACHE_ID=\"$CGL_CACHE_ID\"" \
   -I"$REPO/zink" -I"$CGL_BUILD" "$REPO/zink/nvk_cgl.c" "$CGL_BUILD/appkit.o" "$CGL_BUILD/native_drawable.o" \
   -dynamiclib -L"$ZINK_OUTPUT" -lnvk_zink -framework Cocoa -framework OpenGL -framework IOSurface -framework CoreFoundation -framework QuartzCore -framework Metal -framework IOKit \
   -Wl,-rpath,@loader_path -Wl,-rpath,/Library/GPUBundles/nvmtl \
