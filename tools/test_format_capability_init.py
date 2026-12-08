@@ -82,6 +82,7 @@ MACRO
 #define DECL(f) static PFN_##f p##f;
 INSTANCE_FNS(DECL)
 LOADER
+static _Bool g_exported_cache_dir;
 static int nvmtl_vk_initialize(void) { INSTANCE_FNS(LOAD_I) g_state = 1; return 0; }
 GUARD
 QUERY

@@ -124,6 +124,11 @@ sudo /Library/NullMoth/ai/ai_install.sh --remove
 
 ## Supported GPUs
 
+Hackintosh-cuda currently supports Ampere, Ada and Blackwell (RTX 30, 40 and 50
+series). Turing (RTX 20 and GTX 16 series) is not supported yet: the installer
+reports "No compatible CUDA target with a working NVK renderer was found" and
+activates nothing.
+
 See GeekAudio's [GPU and workload compatibility list](https://github.com/GeekAudio/Hackintosh-cuda/blob/main/cuda/INFERENCE-COMPATIBILITY.md)
 for tested cards, profiles and inference notes.
 

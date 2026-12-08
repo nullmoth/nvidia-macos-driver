@@ -9,6 +9,8 @@
 - Add an optional Local AI installer choice (`--local-ai=yes|no`, `NULLMOTH_AI=1|0`, default No) that stages
   `ai_install.sh` to fetch, verify and run GeekAudio's Hackintosh-cuda release after reboot instead of bundling a
   pinned copy. See [Local AI setup](docs/LOCAL-AI.md).
+- Programs started from the login window no longer inherit root's Mesa shader cache folder. Command-line Vulkan
+  and CUDA tools had their shader disk cache disabled with "Permission denied".
 
 ## Fork integration of upstream 3.1 and 3.2 (unreleased)
 
