@@ -679,6 +679,28 @@ void enable_host_present(const std::shared_ptr<Device> &d,std::vector<const char
    d->host_present_alignment=alignment;
 }
 
+bool retry_without_private_copy_queue(VkResult status) {
+   return status==VK_ERROR_UNKNOWN || status==VK_ERROR_OUT_OF_DEVICE_MEMORY || status==VK_ERROR_TOO_MANY_OBJECTS;
+}
+
+VkResult create_backend_device(VkPhysicalDevice physical, const std::shared_ptr<Instance> &instance,
+                               const VkDeviceCreateInfo *info, VkDeviceCreateInfo copy,
+                               const std::shared_ptr<Device> &state, bool shared_copy_present,
+                               const VkAllocationCallbacks *alloc, VkDevice *result) {
+   VkResult status=IP(instance,CreateDevice)(physical,&copy,alloc,result);
+   if (status!=VK_SUCCESS && state->swapchain && state->private_copy_queue && shared_copy_present &&
+       retry_without_private_copy_queue(status)) {
+      state->copy_index=0;
+      state->private_copy_queue=false;
+      copy.queueCreateInfoCount=info->queueCreateInfoCount;
+      copy.pQueueCreateInfos=info->pQueueCreateInfos;
+      status=IP(instance,CreateDevice)(physical,&copy,alloc,result);
+      if (status==VK_SUCCESS)
+         fprintf(stderr,"NVK Bridge: private copy queue unavailable; falling back to shared queue %u:0\n",state->copy_family);
+   }
+   return status;
+}
+
 VkResult VKAPI_CALL create_device(VkPhysicalDevice physical, const VkDeviceCreateInfo *info, const VkAllocationCallbacks *alloc, VkDevice *result) {
    auto instance = find(physicals,physical); if (!instance) return VK_ERROR_INITIALIZATION_FAILED;
    auto state = std::make_shared<Device>(); state->physical=physical; state->instance=instance;
@@ -703,6 +725,7 @@ VkResult VKAPI_CALL create_device(VkPhysicalDevice physical, const VkDeviceCreat
    std::vector<VkDeviceQueueCreateInfo> queue_info(info->pQueueCreateInfos,info->pQueueCreateInfos+info->queueCreateInfoCount);
    float priority=1.0f;
    std::vector<float> expanded_priorities;
+   bool shared_copy_present=false;
    if (state->swapchain) {
       int family=transfer_family(physical,instance);
       if (family<0 || !(state->metal=metal_device(state->properties))) {
@@ -710,7 +733,6 @@ VkResult VKAPI_CALL create_device(VkPhysicalDevice physical, const VkDeviceCreat
          return VK_ERROR_FEATURE_NOT_PRESENT;
       }
       state->copy_family=static_cast<uint32_t>(family);
-      bool present=false;
       for (auto &q:queue_info) if (q.queueFamilyIndex==state->copy_family) {
          uint32_t n=0; IP(instance,GetPhysicalDeviceQueueFamilyProperties)(physical,&n,nullptr);
          std::vector<VkQueueFamilyProperties> props(n); IP(instance,GetPhysicalDeviceQueueFamilyProperties)(physical,&n,props.data());
@@ -720,9 +742,9 @@ VkResult VKAPI_CALL create_device(VkPhysicalDevice physical, const VkDeviceCreat
             expanded_priorities.assign(q.pQueuePriorities,q.pQueuePriorities+q.queueCount);
             expanded_priorities.push_back(priority); q.queueCount++; q.pQueuePriorities=expanded_priorities.data();
          }
-         present=true; break;
+         shared_copy_present=true; break;
       }
-      if (!present) {
+      if (!shared_copy_present) {
          state->private_copy_queue=true;
          VkDeviceQueueCreateInfo q{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
          q.queueFamilyIndex=state->copy_family; q.queueCount=1; q.pQueuePriorities=&priority; queue_info.push_back(q);
@@ -741,7 +763,8 @@ VkResult VKAPI_CALL create_device(VkPhysicalDevice physical, const VkDeviceCreat
    VkDeviceCreateInfo copy=*info;
    copy.enabledExtensionCount=static_cast<uint32_t>(extensions.size()); copy.ppEnabledExtensionNames=extensions.data();
    copy.queueCreateInfoCount=static_cast<uint32_t>(queue_info.size()); copy.pQueueCreateInfos=queue_info.data();
-   VkResult status=IP(instance,CreateDevice)(physical,&copy,alloc,result); if (status!=VK_SUCCESS) return status;
+   VkResult status=create_backend_device(physical,instance,info,copy,state,shared_copy_present,alloc,result);
+   if (status!=VK_SUCCESS) return status;
    state->raw=*result;
    std::call_once(device_procs_once,[&] { backend_gdpa=IP(instance,GetDeviceProcAddr); });
    if (state->swapchain) DP(state,GetDeviceQueue)(*result,state->copy_family,state->copy_index,&state->copy_queue);
