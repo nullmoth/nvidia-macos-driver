@@ -635,6 +635,300 @@ fn emit_guard_finite_negative(
     ]);
 }
 
+fn emit_guard_negative(
+    ctx: &mut Ctx,
+    out: &mut Vec<Instruction>,
+    float_ty: Word,
+    bool_ty: Word,
+    n: u32,
+    basef: Word,
+    val: Word,
+    dst: Word,
+) {
+    let zero = splat_or_scalar(ctx, float_ty, 0.0, n);
+    let not_a_number = splat_or_scalar(ctx, float_ty, f32::NAN, n);
+    let base_is_negative = ctx.module.fresh_id();
+    out.extend([
+        Instruction::new(
+            Op::FOrdLessThan,
+            Some(bool_ty),
+            Some(base_is_negative),
+            vec![Operand::IdRef(basef), Operand::IdRef(zero)],
+        ),
+        Instruction::new(
+            Op::Select,
+            Some(float_ty),
+            Some(dst),
+            vec![
+                Operand::IdRef(base_is_negative),
+                Operand::IdRef(not_a_number),
+                Operand::IdRef(val),
+            ],
+        ),
+    ]);
+}
+
+pub(in crate::passes) fn lower_metal_powr(
+    ctx: &mut Ctx,
+    name: &str,
+    res: Word,
+    rty: Word,
+    base: Word,
+    exponent: Word,
+) -> Option<Vec<Instruction>> {
+    let exp_val = uniform_const_f32(ctx, exponent)?;
+    if !exp_val.is_finite() {
+        return None;
+    }
+    let fast = name.starts_with("air.fast_") || name.starts_with("air.native_");
+    let float_ty = float_equivalent(ctx, rty);
+    let n = vector_len(ctx, float_ty);
+    let is_small_pos = exp_val.fract() == 0.0
+        && (2.0..=64.0).contains(&exp_val)
+        && pow_uint_mul_count(exp_val as u32) <= 6;
+    let is_small_neg = exp_val.fract() == 0.0
+        && (-16.0..=-1.0).contains(&exp_val)
+        && pow_uint_mul_count((-exp_val) as u32) <= 6;
+    let is_half_int = matches!(exp_val, 0.5 | -0.5 | 1.5 | 2.5);
+    if !(exp_val == 0.0 || exp_val == 1.0 || is_small_pos || is_small_neg || is_half_int) {
+        return None;
+    }
+    if fast && exp_val == 0.0 {
+        let one_rty = splat_or_scalar(ctx, rty, 1.0, n);
+        return Some(vec![Instruction::new(
+            Op::CopyObject,
+            Some(rty),
+            Some(res),
+            vec![Operand::IdRef(one_rty)],
+        )]);
+    }
+    if fast && exp_val == 1.0 {
+        return Some(vec![Instruction::new(
+            Op::CopyObject,
+            Some(rty),
+            Some(res),
+            vec![Operand::IdRef(base)],
+        )]);
+    }
+    let mut out = Vec::new();
+    let basef = if float_ty == rty {
+        base
+    } else {
+        let wide = ctx.module.fresh_id();
+        out.push(Instruction::new(
+            Op::FConvert,
+            Some(float_ty),
+            Some(wide),
+            vec![Operand::IdRef(base)],
+        ));
+        wide
+    };
+    let guarded = if float_ty == rty {
+        res
+    } else {
+        ctx.module.fresh_id()
+    };
+    let bool_ty = if n > 1 { ctx.ty_vec_bool(n) } else { ctx.ty_bool() };
+    if exp_val == 0.0 {
+        let zero = splat_or_scalar(ctx, float_ty, 0.0, n);
+        let one = splat_or_scalar(ctx, float_ty, 1.0, n);
+        let infinity = splat_or_scalar(ctx, float_ty, f32::INFINITY, n);
+        let not_a_number = splat_or_scalar(ctx, float_ty, f32::NAN, n);
+        let is_pos = ctx.module.fresh_id();
+        let is_fin = ctx.module.fresh_id();
+        let valid = ctx.module.fresh_id();
+        out.extend([
+            Instruction::new(
+                Op::FOrdGreaterThan,
+                Some(bool_ty),
+                Some(is_pos),
+                vec![Operand::IdRef(basef), Operand::IdRef(zero)],
+            ),
+            Instruction::new(
+                Op::FOrdNotEqual,
+                Some(bool_ty),
+                Some(is_fin),
+                vec![Operand::IdRef(basef), Operand::IdRef(infinity)],
+            ),
+            Instruction::new(
+                Op::LogicalAnd,
+                Some(bool_ty),
+                Some(valid),
+                vec![Operand::IdRef(is_pos), Operand::IdRef(is_fin)],
+            ),
+            Instruction::new(
+                Op::Select,
+                Some(float_ty),
+                Some(guarded),
+                vec![
+                    Operand::IdRef(valid),
+                    Operand::IdRef(one),
+                    Operand::IdRef(not_a_number),
+                ],
+            ),
+        ]);
+    } else if exp_val == 1.0 {
+        let ext = ctx.glsl();
+        let mag = ctx.module.fresh_id();
+        out.push(Instruction::new(
+            Op::ExtInst,
+            Some(float_ty),
+            Some(mag),
+            vec![
+                Operand::IdRef(ext),
+                Operand::LiteralExtInstInteger(GLSLstd450::FAbs as u32),
+                Operand::IdRef(basef),
+            ],
+        ));
+        emit_guard_negative(ctx, &mut out, float_ty, bool_ty, n, basef, mag, guarded);
+    } else if is_small_pos {
+        let k = exp_val as u32;
+        let val_dst = if fast { guarded } else { ctx.module.fresh_id() };
+        let arg = if !fast && (k & 1) != 0 {
+            let ext = ctx.glsl();
+            let mag = ctx.module.fresh_id();
+            out.push(Instruction::new(
+                Op::ExtInst,
+                Some(float_ty),
+                Some(mag),
+                vec![
+                    Operand::IdRef(ext),
+                    Operand::LiteralExtInstInteger(GLSLstd450::FAbs as u32),
+                    Operand::IdRef(basef),
+                ],
+            ));
+            mag
+        } else {
+            basef
+        };
+        emit_pow_uint(ctx, &mut out, float_ty, arg, k, val_dst);
+        if !fast {
+            emit_guard_negative(ctx, &mut out, float_ty, bool_ty, n, basef, val_dst, guarded);
+        }
+    } else if is_small_neg {
+        let k = (-exp_val) as u32;
+        let one = splat_or_scalar(ctx, float_ty, 1.0, n);
+        let val_dst = if fast { guarded } else { ctx.module.fresh_id() };
+        let arg = if !fast && (k & 1) != 0 {
+            let ext = ctx.glsl();
+            let mag = ctx.module.fresh_id();
+            out.push(Instruction::new(
+                Op::ExtInst,
+                Some(float_ty),
+                Some(mag),
+                vec![
+                    Operand::IdRef(ext),
+                    Operand::LiteralExtInstInteger(GLSLstd450::FAbs as u32),
+                    Operand::IdRef(basef),
+                ],
+            ));
+            mag
+        } else {
+            basef
+        };
+        let denom = if k == 1 {
+            arg
+        } else {
+            let tmp = ctx.module.fresh_id();
+            emit_pow_uint(ctx, &mut out, float_ty, arg, k, tmp);
+            tmp
+        };
+        out.push(Instruction::new(
+            Op::FDiv,
+            Some(float_ty),
+            Some(val_dst),
+            vec![Operand::IdRef(one), Operand::IdRef(denom)],
+        ));
+        if !fast {
+            emit_guard_negative(ctx, &mut out, float_ty, bool_ty, n, basef, val_dst, guarded);
+        }
+    } else {
+        let ext = ctx.glsl();
+        let val_dst = if fast { guarded } else { ctx.module.fresh_id() };
+        let arg = if fast {
+            basef
+        } else {
+            let mag = ctx.module.fresh_id();
+            out.push(Instruction::new(
+                Op::ExtInst,
+                Some(float_ty),
+                Some(mag),
+                vec![
+                    Operand::IdRef(ext),
+                    Operand::LiteralExtInstInteger(GLSLstd450::FAbs as u32),
+                    Operand::IdRef(basef),
+                ],
+            ));
+            mag
+        };
+        if exp_val == 0.5 || exp_val == -0.5 {
+            let op = if exp_val == 0.5 {
+                GLSLstd450::Sqrt
+            } else {
+                GLSLstd450::InverseSqrt
+            };
+            out.push(Instruction::new(
+                Op::ExtInst,
+                Some(float_ty),
+                Some(val_dst),
+                vec![
+                    Operand::IdRef(ext),
+                    Operand::LiteralExtInstInteger(op as u32),
+                    Operand::IdRef(arg),
+                ],
+            ));
+        } else {
+            let root = ctx.module.fresh_id();
+            out.push(Instruction::new(
+                Op::ExtInst,
+                Some(float_ty),
+                Some(root),
+                vec![
+                    Operand::IdRef(ext),
+                    Operand::LiteralExtInstInteger(GLSLstd450::Sqrt as u32),
+                    Operand::IdRef(arg),
+                ],
+            ));
+            if exp_val == 1.5 {
+                out.push(Instruction::new(
+                    Op::FMul,
+                    Some(float_ty),
+                    Some(val_dst),
+                    vec![Operand::IdRef(arg), Operand::IdRef(root)],
+                ));
+            } else {
+                let mr = ctx.module.fresh_id();
+                out.extend([
+                    Instruction::new(
+                        Op::FMul,
+                        Some(float_ty),
+                        Some(mr),
+                        vec![Operand::IdRef(arg), Operand::IdRef(root)],
+                    ),
+                    Instruction::new(
+                        Op::FMul,
+                        Some(float_ty),
+                        Some(val_dst),
+                        vec![Operand::IdRef(mr), Operand::IdRef(arg)],
+                    ),
+                ]);
+            }
+        }
+        if !fast {
+            emit_guard_negative(ctx, &mut out, float_ty, bool_ty, n, basef, val_dst, guarded);
+        }
+    }
+    if float_ty != rty {
+        out.push(Instruction::new(
+            Op::FConvert,
+            Some(rty),
+            Some(res),
+            vec![Operand::IdRef(guarded)],
+        ));
+    }
+    Some(out)
+}
+
 pub(in crate::passes) fn lower_metal_pow(
     ctx: &mut Ctx,
     res: Word,
@@ -697,31 +991,33 @@ pub(in crate::passes) fn lower_metal_pow(
                         return out;
                     }
                 }
-                if exp_val <= -1.0 && exp_val >= -4.0 {
+                if exp_val <= -1.0 && exp_val >= -16.0 {
                     let k = (-exp_val) as u32;
-                    let one = splat_or_scalar(ctx, float_ty, 1.0, n);
-                    let denom = if k == 1 {
-                        basef
-                    } else {
-                        let tmp = ctx.module.fresh_id();
-                        emit_pow_uint(ctx, &mut out, float_ty, basef, k, tmp);
-                        tmp
-                    };
-                    out.push(Instruction::new(
-                        Op::FDiv,
-                        Some(float_ty),
-                        Some(guarded),
-                        vec![Operand::IdRef(one), Operand::IdRef(denom)],
-                    ));
-                    if float_ty != rty {
+                    if pow_uint_mul_count(k) <= 6 {
+                        let one = splat_or_scalar(ctx, float_ty, 1.0, n);
+                        let denom = if k == 1 {
+                            basef
+                        } else {
+                            let tmp = ctx.module.fresh_id();
+                            emit_pow_uint(ctx, &mut out, float_ty, basef, k, tmp);
+                            tmp
+                        };
                         out.push(Instruction::new(
-                            Op::FConvert,
-                            Some(rty),
-                            Some(res),
-                            vec![Operand::IdRef(guarded)],
+                            Op::FDiv,
+                            Some(float_ty),
+                            Some(guarded),
+                            vec![Operand::IdRef(one), Operand::IdRef(denom)],
                         ));
+                        if float_ty != rty {
+                            out.push(Instruction::new(
+                                Op::FConvert,
+                                Some(rty),
+                                Some(res),
+                                vec![Operand::IdRef(guarded)],
+                            ));
+                        }
+                        return out;
                     }
-                    return out;
                 }
                 let ext = ctx.glsl();
                 let expf = splat_or_scalar(ctx, float_ty, exp_val, n);
@@ -1728,5 +2024,98 @@ mod tests {
         assert_eq!(out_h[2].class.opcode, Op::FMul);
         assert_eq!(out_h[3].class.opcode, Op::FConvert);
         assert_eq!(out_h[3].result_id, Some(res_h));
+    }
+
+    #[test]
+    fn const_powr_fast_and_precise_specialize_cleanly() {
+        let mut ctx = Ctx::new(Module::new());
+        let f32_ty = ctx.ty_float();
+        let base = ctx.module.fresh_id();
+
+        let exp16 = ctx.const_float(16.0);
+        let r_fast16 = ctx.module.fresh_id();
+        let out_fast16 = lower_metal_powr(&mut ctx, "air.fast_powr.f32", r_fast16, f32_ty, base, exp16)
+            .expect("fast_powr 16");
+        assert_eq!(out_fast16.len(), 4);
+        assert!(out_fast16.iter().all(|i| i.class.opcode == Op::FMul));
+
+        let r_nat16 = ctx.module.fresh_id();
+        let out_nat16 = lower_metal_powr(&mut ctx, "air.native_powr.f32", r_nat16, f32_ty, base, exp16)
+            .expect("native_powr 16");
+        assert_eq!(out_nat16.len(), 4);
+
+        let r_prec16 = ctx.module.fresh_id();
+        let out_prec16 = lower_metal_powr(&mut ctx, "air.powr.f32", r_prec16, f32_ty, base, exp16)
+            .expect("powr 16");
+        assert_eq!(out_prec16.iter().filter(|i| i.class.opcode == Op::FMul).count(), 4);
+        assert_eq!(out_prec16.last().map(|i| i.class.opcode), Some(Op::Select));
+        assert!(extinst_ops(&out_prec16).is_empty());
+
+        let exp_m8 = ctx.const_float(-8.0);
+        let r_m8 = ctx.module.fresh_id();
+        let out_m8 = lower_metal_pow(&mut ctx, r_m8, f32_ty, base, exp_m8);
+        assert_eq!(out_m8.iter().filter(|i| i.class.opcode == Op::FMul).count(), 3);
+        assert_eq!(out_m8.last().map(|i| i.class.opcode), Some(Op::FDiv));
+
+        let exp_m05 = ctx.const_float(-0.5);
+        let r_fm05 = ctx.module.fresh_id();
+        let out_fm05 = lower_metal_powr(&mut ctx, "air.fast_powr.f32", r_fm05, f32_ty, base, exp_m05)
+            .expect("fast_powr -0.5");
+        assert_eq!(out_fm05.len(), 1);
+        assert_eq!(extinst_ops(&out_fm05), vec![GLSLstd450::InverseSqrt as u32]);
+
+        let r_pm05 = ctx.module.fresh_id();
+        let out_pm05 = lower_metal_powr(&mut ctx, "air.powr.f32", r_pm05, f32_ty, base, exp_m05)
+            .expect("powr -0.5");
+        assert_eq!(
+            extinst_ops(&out_pm05),
+            vec![GLSLstd450::FAbs as u32, GLSLstd450::InverseSqrt as u32]
+        );
+        assert_eq!(out_pm05.last().map(|i| i.class.opcode), Some(Op::Select));
+
+        let exp0 = ctx.const_float(0.0);
+        let r_p0 = ctx.module.fresh_id();
+        let out_p0 = lower_metal_powr(&mut ctx, "air.powr.f32", r_p0, f32_ty, base, exp0)
+            .expect("powr 0.0");
+        assert!(out_p0.iter().any(|i| i.class.opcode == Op::FOrdGreaterThan));
+        assert_eq!(out_p0.last().map(|i| i.class.opcode), Some(Op::Select));
+
+        let exp_gamma = ctx.const_float(2.2);
+        let r_g = ctx.module.fresh_id();
+        assert!(lower_metal_powr(&mut ctx, "air.powr.f32", r_g, f32_ty, base, exp_gamma).is_none());
+
+        let f16_ty = ctx.ty_half();
+        let base_h = ctx.module.fresh_id();
+        let exp_h2 = ctx.const_half(2.0);
+        let res_h2 = ctx.module.fresh_id();
+        let out_h2 = lower_metal_powr(&mut ctx, "air.fast_powr.f16", res_h2, f16_ty, base_h, exp_h2)
+            .expect("fast_powr f16 2.0");
+        assert_eq!(out_h2.len(), 3);
+        assert_eq!(out_h2[0].class.opcode, Op::FConvert);
+        assert_eq!(out_h2[1].class.opcode, Op::FMul);
+        assert_eq!(out_h2[2].class.opcode, Op::FConvert);
+    }
+
+    #[test]
+    fn native_float_math_routes_via_is_air_math() {
+        let mut ctx = Ctx::new(Module::new());
+        let f32_ty = ctx.ty_float();
+        let x = ctx.module.fresh_id();
+        let y = ctx.module.fresh_id();
+        for name in [
+            "air.native_exp10.f32",
+            "air.native_log10.f32",
+            "air.native_cospi.f32",
+            "air.native_sinpi.f32",
+            "air.native_tanpi.f32",
+        ] {
+            let res = ctx.module.fresh_id();
+            let out = lower_float_math(&mut ctx, name, res, f32_ty, &[x]).expect(name);
+            assert!(!out.is_empty(), "{name}");
+        }
+        let res_fmod = ctx.module.fresh_id();
+        assert!(lower_float_math(&mut ctx, "air.native_fmod.f32", res_fmod, f32_ty, &[x, y]).is_ok());
+        let res_sc = ctx.module.fresh_id();
+        assert!(lower_float_math(&mut ctx, "air.native_sincos.f32", res_sc, f32_ty, &[x, y]).is_ok());
     }
 }

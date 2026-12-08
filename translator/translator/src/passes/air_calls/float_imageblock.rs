@@ -323,8 +323,7 @@ pub(in crate::passes) fn lower_float_math(
     rty: Word,
     args: &[Word],
 ) -> Result<Vec<Instruction>, String> {
-    if (name.starts_with("air.fast_sincos.") || name.starts_with("air.sincos.")) && args.len() == 2
-    {
+    if is_air_math(name, "sincos") && args.len() == 2 {
         let ext = ctx.glsl();
         let cos = ctx.module.fresh_id();
         return Ok(vec![
@@ -356,16 +355,16 @@ pub(in crate::passes) fn lower_float_math(
             ),
         ]);
     }
-    if (name.starts_with("air.cospi.") || name.starts_with("air.fast_cospi.")) && args.len() == 1 {
+    if is_air_math(name, "cospi") && args.len() == 1 {
         return lower_metal_pi_scaled_sin_cos(ctx, res, rty, args[0], PiScaled::Cos);
     }
-    if (name.starts_with("air.sinpi.") || name.starts_with("air.fast_sinpi.")) && args.len() == 1 {
+    if is_air_math(name, "sinpi") && args.len() == 1 {
         return lower_metal_pi_scaled_sin_cos(ctx, res, rty, args[0], PiScaled::Sin);
     }
-    if (name.starts_with("air.tanpi.") || name.starts_with("air.fast_tanpi.")) && args.len() == 1 {
+    if is_air_math(name, "tanpi") && args.len() == 1 {
         return lower_metal_pi_scaled_sin_cos(ctx, res, rty, args[0], PiScaled::Tan);
     }
-    if (name.starts_with("air.exp10.") || name.starts_with("air.fast_exp10.")) && args.len() == 1 {
+    if is_air_math(name, "exp10") && args.len() == 1 {
         let ext = ctx.glsl();
         let n = vector_len(ctx, rty);
         let ten = splat_or_scalar(ctx, rty, 10.0, n);
@@ -381,7 +380,7 @@ pub(in crate::passes) fn lower_float_math(
             ],
         )]);
     }
-    if name.starts_with("air.fast_fmod.") || name.starts_with("air.fmod.") {
+    if is_air_math(name, "fmod") {
         if args.len() != 2 {
             return Err(format!("{name} expects two operands"));
         }
@@ -420,7 +419,7 @@ pub(in crate::passes) fn lower_float_math(
             ),
         ]);
     }
-    if (name.starts_with("air.fast_log10.") || name.starts_with("air.log10.")) && args.len() == 1 {
+    if is_air_math(name, "log10") && args.len() == 1 {
         return lower_post_scaled_glsl_unary(
             ctx,
             res,
@@ -631,6 +630,14 @@ pub(in crate::passes) fn lower_float_math(
             && (is_half_scalar_or_vector(ctx, rty) || is_f32_scalar_or_vector(ctx, rty))
         {
             return Ok(lower_metal_pow(ctx, res, rty, args[0], args[1]));
+        }
+        if args.len() == 2
+            && is_air_math(name, "powr")
+            && (is_half_scalar_or_vector(ctx, rty) || is_f32_scalar_or_vector(ctx, rty))
+        {
+            if let Some(specialized) = lower_metal_powr(ctx, name, res, rty, args[0], args[1]) {
+                return Ok(specialized);
+            }
         }
         let ext = ctx.glsl();
         let mut ops = vec![
