@@ -580,6 +580,12 @@ done
 ok "test collection holds all selected kexts"
 [ "${CHECK:-0}" = 1 ] && { rm -rf "$T"; echo; echo "CHECK PASS (nothing changed)"; exit 0; }
 
+SIPS=$(csrutil status 2>/dev/null)
+if printf '%s\n' "$SIPS" | grep -q 'status: enabled\.' || printf '%s\n' "$SIPS" | grep -q 'Filesystem Protections: enabled'; then
+  rm -rf "$T"
+  die "System Integrity Protection is protecting the driver's folders on this start, so nothing can be installed. Set csr-active-config to 0x0A43 in OpenCore's config.plist, restart once so OpenCore applies it, then run the installer again"
+fi
+
 BK=$(mktemp -d "/Library/NullMoth/backup-$(date +%Y%m%d-%H%M%S).XXXXXX") && [ -n "$BK" ] && [ -d "$BK" ] || die "create unique backup directory"
 [ "${CHECK:-0}" = 1 ] || printf 'bk=%s\n' "$BK" >> "$LOCKDIR/owner" || die "cannot record the backup in the installer guard"
 step "4. back up what is there now -> $BK"

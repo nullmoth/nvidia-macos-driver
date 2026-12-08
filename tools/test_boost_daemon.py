@@ -33,8 +33,9 @@ cleanup = 'launchctl bootout system/com.nullmoth.nvmtl-boost'
 check("the uninstaller removes the daemon after committing the driver removal",
       unin.index('REMOVING=0\nrm -rf "$RB"') < unin.index(cleanup) and
       'rm -f "$BOOST_PLIST" "$BOOST_DIR/nvmtl-boost" /Library/NullMoth/gpuboost' in unin)
-check("the Mach-O check passes the binary before -verify_arch",
-      'lipo "$SRC" -verify_arch x86_64 && codesign --verify --strict "$SRC"' in script)
+check("the daemon must be an x86_64 Mach-O, read with file (lipo is a stub without the Command Line Tools), and validly signed",
+      'case "$(/usr/bin/file -b "$SRC" 2>/dev/null)" in *Mach-O*x86_64*) ;;' in script
+      and '/usr/bin/codesign --verify --strict "$SRC" || exit 1' in script and 'lipo' not in script)
 check("the daemon is not installed under /usr/local (user-writable on an Intel Mac)", 'BIN="$DIR/nvmtl-boost"' in script and 'DIR="$P/Library/NullMoth/boost"' in script)
 
 ME = os.getuid()

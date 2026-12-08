@@ -35,6 +35,9 @@ int main(void) {
   printf("root-still-admitted %d\n", nvrm_pin_admit(live, 1024, cap, 1));
   live -= 1024; printf("after-free-user-admitted %d\n", nvrm_pin_admit(live, 1024, cap, 0));
   printf("huge-add %d overflow-add %d\n", nvrm_pin_admit(0, cap * 2, cap, 1), nvrm_pin_admit(~(uint64_t)0 - 5, 100, cap, 1));
+  /* hard ceiling, 8 GiB RAM = 2097152 pages: an unprivileged total stops at 3/4 (1572864); root is never stopped */
+  printf("hard-user-at %d hard-user-over %d hard-root-over %d\n", nvrm_pin_hard_admit(1572864, 8 * GIB, 0),
+         nvrm_pin_hard_admit(1572865, 8 * GIB, 0), nvrm_pin_hard_admit(2097152, 8 * GIB, 1));
   return 0; }
 '''
 
@@ -56,6 +59,8 @@ class CallerPolicy(unittest.TestCase):
         self.assertIn("root-still-admitted 1", out)
         self.assertIn("after-free-user-admitted 1", out)
         self.assertIn("huge-add 0 overflow-add 0", out)
+        # the ceiling nvrmpincap cannot switch off: an ordinary process cannot wire past 3/4 of RAM
+        self.assertIn("hard-user-at 1 hard-user-over 0 hard-root-over 1", out)
 
 
 if __name__ == "__main__":

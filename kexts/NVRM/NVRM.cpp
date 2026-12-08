@@ -17,6 +17,7 @@
 #include "nv_rtd3_policy.h"
 #include "nvrm_console_abi.h"
 #include "nvrm_bar_move_policy.h"
+#include "nvrm_root_owner.h"
 
 extern "C" int nvrm_ddc_transfer(struct NVRMDdcRequest *);
 extern "C" int nvrm_edp_backlight(struct NVRMEdpBacklightRequest *);
@@ -407,6 +408,9 @@ private:
     // RM's pending mapping context for this fd (NVIDIA 620: RM allocates the node with os_alloc_mem and stores it here
     // through nv_acquire_file_va; at most one, a second is refused with NV_ERR_STATE_IN_USE). Freed in free().
     nv_alloc_mapping_list_node_t *fMapList = nullptr;
+    // RM root clients this connection allocated (nvrm_root_owner.h): the only targets its surface shares may name.
+    uint32_t fRoots[kNvRootSlots] = {};
+    unsigned fRootNext = 0;
     // Bytes RM validated for that pending system-memory mapping, from page_index's first byte (pageOffset + Length of
     // its osMapSystemMemory call). 620's context no longer carries a size, and its alloc is the ROOT allocation, which
     // can hold other objects past this one, so the map path clamps to this and refuses when it is 0. Under fMapLock.
@@ -721,6 +725,11 @@ static inline bool nvrmNameIsUnknown(const char *s)
     return true;
 }
 
+static void nvrmNoteProbe(IOService *provider, const char *verdict)
+{
+    if (provider) provider->setProperty("nvrm-probe", verdict);
+}
+
 IOService *NVRM::probe(IOService *provider, SInt32 *score)
 {
     { if (nvrm_driver_off()) return NULL; }
@@ -735,12 +744,14 @@ IOService *NVRM::probe(IOService *provider, SInt32 *score)
     LOG("probe %04x:%04x class %02x.%02x subsystem %04x:%04x", vendor, device, cls, subclass, ssVendor, ssDevice);
     if (!rm_is_supported_pci_device(cls, subclass, vendor, device, ssVendor, ssDevice, NV_TRUE)) {
         LOG("rm_is_supported_pci_device says NO — not claiming %04x:%04x", vendor, device);
+        nvrmNoteProbe(provider, "refused: NVIDIA's RM does not support this device");
         return NULL;
     }
     {
         const char *nm = rm_get_device_name(device, ssVendor, ssDevice);
         LOG("rm_is_supported_pci_device OK; RM names %04x:%04x \"%s\"", vendor, device, nm ? nm : "(null)");
     }
+    nvrmNoteProbe(provider, res ? "accepted" : "accepted by the RM, refused by IOKit's own probe");
     return res;
 }
 
@@ -748,6 +759,7 @@ bool NVRM::start(IOService *provider)
 {
     { if (nvrm_driver_off()) return false; }
     if (!nvrm_kernel_supported()) return false;
+    nvrmNoteProbe(provider, "start began (a start that stops here failed before claiming the card)");
     nvrm_guard_count_start();
     if (!super::start(provider)) return false;
     fPCI = OSDynamicCast(IOPCIDevice, provider);
@@ -823,6 +835,7 @@ bool NVRM::start(IOService *provider)
     }
     LOG("armed on %02x:%02x.%d %04x:%04x", bus, dev, fn, nv->pci_info.vendor_id, nv->pci_info.device_id);
     fPCI->setProperty("nvrm-claimed", kOSBooleanTrue);
+    fPCI->setProperty("nvrm-probe", "started");
     if (!gNvClientsLock) gNvClientsLock = IOLockAlloc();
     if (!gNvClientsLock) { LOG("IOLockAlloc FAILED"); return false; }
     {
@@ -2988,6 +3001,18 @@ void NVRMUserClient::free(void)
 // The pages stay alive through the descriptor, not the node (see nv_inc_alloc_refcount in os-xnu2.cpp).
 #include "nvrm_tok_table.h"
 #include "nvrm_caller_policy.h"
+extern "C" {
+#include "nvos.h"
+}
+// nvrm_root_owner.h reads these parameter blocks by offset; hold it to the SDK's layouts.
+static_assert(sizeof(NVOS21_PARAMETERS) == 32 && __builtin_offsetof(NVOS21_PARAMETERS, hObjectNew) == 8 &&
+              __builtin_offsetof(NVOS21_PARAMETERS, hClass) == 12 && __builtin_offsetof(NVOS21_PARAMETERS, status) == 28,
+              "NVOS21 layout");
+static_assert(sizeof(NVOS64_PARAMETERS) == 48 && __builtin_offsetof(NVOS64_PARAMETERS, hClass) == 12 &&
+              __builtin_offsetof(NVOS64_PARAMETERS, status) == 40, "NVOS64 layout");
+static_assert(sizeof(NVOS00_PARAMETERS) == 16 && __builtin_offsetof(NVOS00_PARAMETERS, hObjectOld) == 8 &&
+              __builtin_offsetof(NVOS00_PARAMETERS, status) == 12, "NVOS00 layout");
+static_assert(NV01_ROOT == 0x0 && NV01_ROOT_CLIENT == 0x41, "root classes");
 static const uint32_t kNvMapTokenBit = 0x80000000u;
 static const unsigned kNvMapTokensPerClient = 4096;
 IOReturn NVRMUserClient::clientMemoryForType(UInt32 type, IOOptionBits *options, IOMemoryDescriptor **memory)
@@ -3267,7 +3292,10 @@ IOReturn NVRMUserClient::sEsc(OSObject *target, void *reference, IOExternalMetho
     if (!me || !me->fOwner) return kIOReturnNotAttached;
     uint32_t cmd = (uint32_t)args->scalarInput[0];
     uint32_t size = args->structureInputDescriptor ? (uint32_t)args->structureInputDescriptor->getLength() : args->structureInputSize;
-    if (size == 0 || size > (1u << 20)) return kIOReturnBadArgument;
+    // NVIDIA's own ceiling for one escape (nv.h, checked by its Linux ioctl path; no RM parameter block comes near it).
+    // The buffer is taken before this client's gate, so every thread queued on one connection holds one: at 1 MiB a few
+    // thousand threads pinned gigabytes of kernel heap, at 16 KiB each costs what its own kernel stack does.
+    if (size == 0 || size > NV_ABSOLUTE_MAX_IOCTL_SIZE) return kIOReturnBadArgument;
     if (!args->structureInputDescriptor && args->structureInputSize != size) return kIOReturnBadArgument;
     void *buf = kern_os_malloc(size);
     if (!buf) return kIOReturnNoMemory;
@@ -3372,10 +3400,23 @@ IOReturn NVRMUserClient::esc(uint32_t cmd, void *data, uint32_t size)
     case NVRM_ESC_SURF_DIRTY:
     case NVRM_ESC_SURF_VRAM: {
         if (size != sizeof(struct NVRMSurfShareEsc)) return kIOReturnBadArgument;
-        return nvrmSurfaceEscape((struct NVRMSurfShareEsc *)data, cmd);
+        struct NVRMSurfShareEsc *ss = (struct NVRMSurfShareEsc *)data;
+        // The share is made by the accelerator's kernel RM client, which the RM does not hold to the caller's file, so
+        // the target must be a client this connection allocated itself.
+        if (cmd == NVRM_ESC_SURF_VRAM && !nvrm_root_owned(fRoots, ss->hClient)) {
+            ss->hSrcClient = ss->hSrcMemory = 0;
+            ss->status = NVRM_SS_OFF;
+            static int logged; if (logged < 8) { logged++; kprintf("NVRM-xnu: surface share refused for pid %d: client %#x is not this connection's [%d/8]\n", fPid, ss->hClient, logged); }
+            return kIOReturnSuccess;
+        }
+        return nvrmSurfaceEscape(ss, cmd);
     }
     default: {
         NV_STATUS st = rm_ioctl(NULL, nv, &fNvfp, cmd, data, size);
+        if (st == NV_OK) {
+            nvrm_root_note(fRoots, &fRootNext, nvrm_root_allocated(cmd, data, size));
+            nvrm_root_forget(fRoots, nvrm_root_freed(cmd, data, size));
+        }
         if (st != NV_OK) kprintf("NVRM-xnu: esc 0x%x size %u -> RM status 0x%x\n", cmd, size, st);
         return st == NV_OK ? kIOReturnSuccess : kIOReturnError;
     }

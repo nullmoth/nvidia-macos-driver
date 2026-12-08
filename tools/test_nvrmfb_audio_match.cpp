@@ -65,9 +65,18 @@ int main()
     assert(!nvrm_audio_fallback_allowed(2, false, false));
     assert(!nvrm_audio_fallback_allowed(1, true, false));
     assert(!nvrm_audio_fallback_allowed(1, false, true));
+    {   // presence fallback: one pin with presence wins, none or several keep pin 4
+        const uint32_t one6[4] = {0, 0, 0x80000000u, 0};               // pins 4..7, the monitor on pin 6
+        const uint32_t none[4] = {0, 0, 0, 0};
+        const uint32_t two[4]  = {0x80000000u, 0, 0xc0000000u, 0};
+        assert(nvrm_audio_presence_pin(one6, 4) == 2);
+        assert(nvrm_audio_presence_pin(none, 4) == -1);
+        assert(nvrm_audio_presence_pin(two, 4) == -1);
+        assert(nvrm_audio_presence_pin(nullptr, 4) == -1);
+    }
     assert(nvrm_audio_snapshot_current(1, 4, 4, 0, 0, 2));
     assert(!nvrm_audio_snapshot_current(1, 3, 4, 0, 0, 2));
     assert(!nvrm_audio_snapshot_current(1, 4, 4, 1, 0, 2));
     assert(!nvrm_audio_snapshot_current(1, 4, 4, 0, 1, 2));
-    puts("PASS: synthetic ELD/EDID, pin order, dual displays, ambiguity, malformed ELD/config, MST/fallback, stale/unavailable snapshots");
+    puts("PASS: synthetic ELD/EDID, pin order, dual displays, ambiguity, malformed ELD/config, MST/fallback, presence fallback, stale/unavailable snapshots");
 }

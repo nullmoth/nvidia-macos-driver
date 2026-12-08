@@ -43,6 +43,7 @@ fixture = r'''
 #define NVRM_SS_KERNEL_ABI
 #include "nvrm_surfshare_abi.h"
 #include "nvrm_caller_policy.h"
+#include "nvrm_root_owner.h"
 using SInt32 = int32_t;
 using SInt64 = int64_t;
 using NvU16 = uint16_t;
@@ -196,6 +197,8 @@ struct NVRMUserClient {
     uint64_t fPm=0;
     Mapping *fMapList=nullptr;
     NvrmRuntimeDemand fRuntimeDemand;
+    uint32_t fRoots[kNvRootSlots] = {};
+    unsigned fRootNext = 0;
     std::atomic<unsigned> terminations{0};
     struct Gate {
         IOLock *l;
@@ -280,7 +283,17 @@ static void dispatchChecks() {
     gated(client,NVRM_ESC_SURF_DIRTY,bad,sizeof bad,kIOReturnSuccess,1);
     gated(client,NVRM_ESC_SURF_DIRTY,request(9,0),sizeof p,kIOReturnSuccess,1);
     gated(client,NVRM_ESC_SURF_DIRTY,request(9,NVRM_SS_PLANE_TRYLOCK),sizeof p,kIOReturnSuccess,1);
-    gated(client,NVRM_ESC_SURF_VRAM,request(),sizeof p,kIOReturnSuccess,1);
+    gated(client,NVRM_ESC_SURF_VRAM,request(),sizeof p,kIOReturnSuccess,0);
+    {
+        auto foreign=request(); foreign.hClient=0x5151;
+        assert(!client.esc(NVRM_ESC_SURF_VRAM,&foreign,sizeof foreign) && foreign.status==NVRM_SS_OFF && !foreign.hSrcClient && !foreign.hSrcMemory);
+    }
+    client.fRoots[0]=0x5151;
+    {
+        auto owned=request(); owned.hClient=0x5151;
+        gated(client,NVRM_ESC_SURF_VRAM,owned,sizeof p,kIOReturnSuccess,1);
+    }
+    client.fRoots[0]=0;
     gated(client,0x42,request(),sizeof p,kIOReturnSuccess,0); assert(rmCalls==1);
     // Adapter readiness/PM accounting still guard ordinary RM use. Marks
     // remain stateless, including during bring-up or system PM transitions.

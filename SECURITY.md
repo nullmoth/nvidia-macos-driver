@@ -27,7 +27,9 @@ system-wide changes:
   entitlements they claim. A program running as you can load code into your other apps, including ones with camera,
   microphone, or Full Disk Access, and can give itself entitlements Apple would normally refuse. `ipc_control_port_options=0`
   relaxes a related protection on task ports.
-- **System Integrity Protection** is partly off (`csr-active-config` 0x0A43).
+- **System Integrity Protection** is partly off (`csr-active-config` 0x0A43). The driver's files live in
+  `/Library/GPUBundles` and the auxiliary kernel collection, which SIP's filesystem protection reserves for Apple, so
+  installing, updating and removing the driver all need it off.
 
 Upstream's Mac app restores the settings recorded by its own setup. This fork's installation and removal scripts do not
 change those OpenCore settings; `uninstall.sh` on its own does not restore them. While

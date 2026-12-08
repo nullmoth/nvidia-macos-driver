@@ -1,5 +1,42 @@
 # Retained fork changes for upstream merges
 
+## Upstream 3.3 integration
+
+Upstream 3.3 arrived as a single commit (`8e5351e1`). This merge keeps the fork's NVIDIA 620
+interface, NVRMFB, display, audio, Safari, panel, rendering and performance changes.
+
+Taken:
+- CUDA-over-NVK fixes in `nvk/dlss/patch_dlss_cache.py`: more than 4,096 ELF sections,
+  64 KiB-plus shared-memory launches, static kernels and GPU-side kernel chaining
+  (`NVK_CUBIN_GDQ=0` restores the old path).
+- Kernel security limits:
+  - The pin reservation is checked against the hard ceiling.
+  - The escape buffer is capped at 16 KiB.
+  - `nvrm_root_owner.h` limits `NVRM_ESC_SURF_VRAM` to RM clients the connection allocated.
+  - The whole-BAR VRAM range, the AGDC object pointers and accelerator completion marks are
+    restricted to root and the window server.
+  - AGDC table locking.
+- NMDRM per-minor open state, the NVRM `IOMatchCategory`, the HDMI audio presence-pin
+  fallback, probe verdict notes and the hard-link/owner check in release log files.
+- The installer's SIP preflight. The boost daemon now checks code signatures, and
+  `vulkan-for-apps.sh` stages files in a root-only folder.
+
+Excluded:
+- NMTrust and NMTrustList. They depend on the 1401 app's code-signing flow and OpenCore
+  changes this fork's installer does not make.
+- The experimental AMD, Intel and older-NVIDIA kits, NVRMLegacy, the nouveau back end and
+  its libdrm, and the legacy macOS paths. The user dropped these as not needed.
+- `kexts_lost` and the second collection build. They protect older-card kits, which the fork
+  does not install.
+- The bundled Local AI copy (Hackintosh-cuda v0.2.4 plus NullMoth patches, "v3.3.0"). The
+  fork replaces it with an optional installer choice that fetches GeekAudio's own release.
+- The upstream items already excluded in earlier merges stay excluded: work-mark #672,
+  nvoffbar, multi-GPU, the plugin import cache and the plane cookie.
+
+`tools/test_surface_mark_dispatch.py` now covers the ownership check. An unowned client is
+refused before the surface service runs; an owned client reaches it. The test fails if the
+check is removed.
+
 ## Upstream 3.2 integration
 
 Upstream `f9e3dd03` (3.2) is merged on top of 3.1. Upstream rewrote its 3.0 history

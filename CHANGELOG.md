@@ -1,3 +1,10 @@
+## Fork integration of upstream 3.3 (unreleased)
+
+- Integrate upstream 3.3's CUDA-over-NVK fixes, kernel security limits, SIP preflight, HDMI audio pin and NVRM
+  match category while retaining the fork's NVIDIA 620 interface, display, audio and rendering changes.
+  NMTrust, the experimental AMD/Intel/older-NVIDIA kits, NVRMLegacy, the nouveau back end and the bundled Local AI
+  copy are excluded. See [merge notes](docs/FORK-MERGE-NOTES.md#upstream-33-integration).
+
 ## Fork integration of upstream 3.1 and 3.2 (unreleased)
 
 - Integrate upstream 3.1 and 3.2 while retaining the fork's NVIDIA 620 interface, bundled firmware and optional
@@ -56,6 +63,25 @@
 - Keep ARM translation separate from the driver package; 1401 uses the standalone `nm-arm` CLI.
 
 # Changelog
+
+## 3.3
+
+### New
+- Each NVIDIA card records what the driver decided about it (accepted, started, refused, off), for the first-login report.
+
+### Fixes
+- CUDA modules with more than 4,096 ELF sections (llama.cpp's sm_120 backend has 5,193) load.
+- A CUDA launch using 64 KiB or more of shared memory no longer wraps to a tiny size; a request above the largest SM configuration is refused instead of stopping the application.
+- Static CUDA kernels in nvcc-built modules are found.
+- Back-to-back CUDA kernels chain on the GPU instead of waiting for idle between them (small kernels 3.1 µs to about 1.7 µs). NVK_CUBIN_GDQ=0 restores the old path.
+- The installer stops with a plain message when System Integrity Protection protects the driver's folders, instead of
+  failing part-way.
+- HDMI / DisplayPort audio with one external display and no ELD takes the codec pin that reports a display.
+- NVRM takes its own match category, so another display driver can no longer win the card and leave NVRM unprobed.
+- Security: an ordinary process can pin only a bounded number of pages; the escape buffer is capped at NVIDIA's 16 KiB;
+  a surface share may name only an RM client the caller allocated; the whole-BAR VRAM range, the AGDC object pointers and
+  accelerator completion marks are only for root and the window server; release logs refuse hard links and files
+  another account owns; vulkan-for-apps.sh stages in a root-only folder.
 
 ## 3.2
 

@@ -58,6 +58,8 @@
 			     A mask match is a WIDE net ON PURPOSE. NVRM::probe() calls NVIDIA's own
 			     rm_is_supported_pci_device() and go() calls rm_is_supported_device(), and THOSE
 			     decide. If some card goes wrong, fix the gate - never narrow this to one id.-->
+			<key>IOMatchCategory</key>
+			<string>NVRM</string>
 			<key>IOPCIPrimaryMatch</key>
 			<string>0x000010de&amp;0x0000ffff</string>
 			<key>IOPCIClassMatch</key>

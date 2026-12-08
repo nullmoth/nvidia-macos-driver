@@ -13,6 +13,7 @@
 #include <kern/thread_call.h>
 #include <kern/clock.h>          // clock_get_uptime/nanoseconds_to_absolutetime: the 0x980 rescan throttle
 #include <libkern/OSAtomic.h>
+#include <sys/kauth.h>          // kauth_getuid: who reads the 0x980 reply
 #define FBLOG(fmt, ...) IOLog("NVRM-agdc: " fmt "\n", ##__VA_ARGS__)
 #include <mach/kmod.h>
 extern "C" kern_return_t _start(kmod_info_t *ki, void *d); extern "C" kern_return_t _stop(kmod_info_t *ki, void *d);
@@ -58,6 +59,20 @@ enum { kAgdcFBMapBytes = 3 + kAgdcMaxFB * 25 + 52 + 1 };
 static_assert(kAgdcMaxFB >= 1 && kAgdcMaxFB <= 8, "IOPresentment's map holds 8 (kext 0x31b3), and kAgdcFBMapBytes assumes one digit for n and each slot index");
 static char   gAgdcFBMap[kAgdcFBMapBytes] = "never scanned";
 static int    gAgdcMaxFBOut = 0;
+// The 0x980 reply carries IOService pointers (pciDevice, framebuffer[]). IOPresentment, in the kernel, uses them as
+// objects; a process reading the reply through AGDC's user client would get kernel heap addresses (a KASLR leak).
+// Kernel threads (uid 0), root and the window server (uid 88) see the pointers; every other caller gets them zeroed,
+// which IOPresentment already handles (it NULL-checks pciDevice; an empty framebuffer slot is published all-zero).
+// Opaque nonzero ids are not used: a kernel consumer on such a thread would dereference them.
+static inline int nvrmAgdcCallerSeesPointers(unsigned uid) { return uid == 0 || uid == 88; }
+// The slot table (gAgdcFB/gAgdcNFB) is rebuilt by any caller of 0x980 (at most once a second) and dropped by the
+// sysctl worker, while K5 answers read properties through the same pointers. Without a lock a rescan or a drop could
+// release a slot that another thread is reading (or report n=0 mid-rebuild). Allocated once at load, never freed (a
+// vendor call may still be returning when the loader stops). Never held across AGDC's start or terminate, which call
+// back into vendor_doDeviceAttribute.
+static IOLock *gAgdcTableLock = nullptr;
+static inline void nvdaAgdcLock(void)   { if (gAgdcTableLock) IOLockLock(gAgdcTableLock); }
+static inline void nvdaAgdcUnlock(void) { if (gAgdcTableLock) IOLockUnlock(gAgdcTableLock); }
 static int    gAgdcK5Asked = 0, gAgdcK5LinkMask = 0, gAgdcK5CapsMask = 0;
 static int    gAgdcK5LastRefusedIdx = -1;
 
@@ -132,6 +147,7 @@ IOReturn NVDADeviceControl::vendor_doDeviceAttribute(unsigned int cmd, unsigned 
     }
     if (cmd == 0x980) {
         if (!out || !outSize || *outSize != sizeof(NVAGDCGPUCapability)) return kIOReturnBadArgument;
+        nvdaAgdcLock();
         // The AMD panel uses its actual pipe index, which is assigned at boot.
         if (!fGop) nvdaAgdcRescanForReply(fPci);
         NVAGDCGPUCapability *c = (NVAGDCGPUCapability *)out; bzero(c, sizeof *c);
@@ -146,10 +162,17 @@ IOReturn NVDADeviceControl::vendor_doDeviceAttribute(unsigned int cmd, unsigned 
             c->maxFramebuffers = n; c->pciDevice = fPci;
         }
         gAgdcMaxFBOut = (int)c->maxFramebuffers;
+        if (!nvrmAgdcCallerSeesPointers((unsigned)kauth_getuid())) {
+            c->pciDevice = nullptr;
+            for (unsigned i = 0; i < sizeof c->framebuffer / sizeof c->framebuffer[0]; i++) c->framebuffer[i] = nullptr;
+        }
+        nvdaAgdcUnlock();
         return kIOReturnSuccess;
     }
     if (gAgdcK5 && (cmd == NVK5_CMD_LINKCONFIG || cmd == NVK5_CMD_FBCAPEX)) {
+        nvdaAgdcLock();
         IOReturn k5 = nvdaK5Answer(fFB, cmd, in, inSize, out, outSize);
+        nvdaAgdcUnlock();
         if (k5 != kIOReturnUnsupported) return k5;
     }
     OSAddAtomic64(1, &gAgdcUnsupported); gAgdcLastRefused = (int)cmd;
@@ -166,7 +189,13 @@ static void nvdaAgdcDropTable(void)
     for (unsigned i = 0; i < kAgdcMaxFB; i++) { IOService *f = gAgdcFB[i]; gAgdcFB[i] = nullptr; if (f) f->release(); }
     if (n) snprintf(gAgdcFBMap, sizeof gAgdcFBMap, "released (the last table had %u slot(s))", n);
 }
-static void nvdaAgdcDropFB(void) { if (gAgdcFBRef) { gAgdcFBRef->release(); gAgdcFBRef = nullptr; } nvdaAgdcDropTable(); }
+static void nvdaAgdcDropFB(void)
+{
+    nvdaAgdcLock();
+    if (gAgdcFBRef) { gAgdcFBRef->release(); gAgdcFBRef = nullptr; }
+    nvdaAgdcDropTable();
+    nvdaAgdcUnlock();
+}
 static IOService *nvdaAgdcGopTarget()
 {
     if (!nvrm_gopfb_enabled()) return nullptr;
@@ -263,7 +292,10 @@ static void nvdaAgdcWorkBody(void)
         IOService *pci = nullptr, *fb = nullptr; nvdaAgdcTargets(&pci, &fb);
         if (!pci || !fb) { gAgdcState = -1; FBLOG("AGDC: no PCI device or no framebuffer yet (pci %p fb %p)", pci, fb); return; }
         const bool gop = fb->metaCast(NVRM_GOP_PANEL) != nullptr;
-        if (!nvdaAgdcScan(pci, gop ? fb : nullptr)) { gAgdcState = -6; nvdaAgdcDropFB(); return; }
+        nvdaAgdcLock();
+        const bool scanned = nvdaAgdcScan(pci, gop ? fb : nullptr);
+        nvdaAgdcUnlock();
+        if (!scanned) { gAgdcState = -6; nvdaAgdcDropFB(); return; }
         NVDADeviceControl *d = OSTypeAlloc(NVDADeviceControl);
         if (!d) { gAgdcState = -2; FBLOG("AGDC: alloc failed"); nvdaAgdcDropFB(); return; }
         if (!d->init(nullptr)) { gAgdcState = -3; FBLOG("AGDC: init failed"); d->release(); nvdaAgdcDropFB(); return; }
@@ -340,6 +372,8 @@ bool NVDAGDCLoader::start(IOService *provider)
 {
     { if (nvrm_driver_off()) return false; }
     if (!IOService::start(provider)) return false;
+    if (!gAgdcTableLock) gAgdcTableLock = IOLockAlloc();
+    if (!gAgdcTableLock) { FBLOG("no memory for the slot-table lock; not starting"); IOService::stop(provider); return false; }
     nvdaAgdcInstallSysctl(); FBLOG("loaded; idle until `sysctl debug.nvrmfb_agdc=1`"); return true;
 }
 void NVDAGDCLoader::stop(IOService *provider)
