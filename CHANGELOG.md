@@ -4,6 +4,8 @@
   match category while retaining the fork's NVIDIA 620 interface, display, audio and rendering changes.
   NMTrust, the experimental AMD/Intel/older-NVIDIA kits, NVRMLegacy, the nouveau back end and the bundled Local AI
   copy are excluded. See [merge notes](docs/FORK-MERGE-NOTES.md#upstream-33-integration).
+- System Information shows the CUDA compatibility version below Metal when GeekAudio's optional CUDASlotInfo kext
+  is installed, by GeekAudio ([GeekAudio/nvidia-macos-driver](https://github.com/GeekAudio/nvidia-macos-driver)).
 
 ## Fork integration of upstream 3.1 and 3.2 (unreleased)
 

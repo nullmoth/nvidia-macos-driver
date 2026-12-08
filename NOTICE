@@ -22,6 +22,11 @@ Vulkan loader  The Khronos Vulkan-Loader v1.4.367 (commit aa6dee8385afe4b2cc0152
              Apache-2.0 (licenses/Vulkan-Loader-LICENSE.txt), https://github.com/KhronosGroup/Vulkan-Loader. Built against
              Vulkan-Headers v1.4.367 (commit 9fbc2a782ee3f8a4db64e7d991e23da75e893f44), Apache-2.0.
 
+plugin/NVMTLSystemInformation.m and tools/test_cuda_report_layout.py are GeekAudio's work
+  (https://github.com/GeekAudio), from the GeekAudio/nvidia-macos-driver fork: the CUDA compatibility row that
+  CUDASlotInfo from Hackintosh-cuda (https://github.com/GeekAudio/Hackintosh-cuda) shows in System Information.
+  Commits 5a8107e6, 50606db8 and 2f5123de, carried with the author's attribution.
+
 kexts/NMIntelFB and the optional Intel-panel copy path in NVAccel include adaptations of
   kitsuneislife/nmx-intel (https://github.com/kitsuneislife/nmx-intel), pinned at
   b4bb3a0c653248ce125ce7d36b920d216e53c16f. See NMX-PROVENANCE.json in that source directory.
