@@ -1,0 +1,884 @@
+diff --git a/src/compiler/nir/nir.h b/src/compiler/nir/nir.h
+index 5a908de..8ad0dc8 100644
+--- a/src/compiler/nir/nir.h
++++ b/src/compiler/nir/nir.h
+@@ -3520,6 +3520,13 @@ nir_alu_src_comp_get_uint(nir_alu_src src, unsigned comp, uint64_t *value)
+    return false;
+ }
+ 
++static inline double
++nir_alu_src_comp_as_float(nir_alu_src src, unsigned comp)
++{
++   nir_scalar scalar = nir_scalar_resolved(src.src.ssa, src.swizzle[comp]);
++   return nir_scalar_as_float(scalar);
++}
++
+ typedef struct nir_binding {
+    bool success;
+ 
+diff --git a/src/compiler/nir/nir_lower_int64.c b/src/compiler/nir/nir_lower_int64.c
+index 4556c7d..90ea327 100644
+--- a/src/compiler/nir/nir_lower_int64.c
++++ b/src/compiler/nir/nir_lower_int64.c
+@@ -405,14 +405,15 @@ lower_mul_2x32_64(nir_builder *b, nir_def *x, nir_def *y,
+ }
+ 
+ static nir_def *
+-lower_imul64(nir_builder *b, nir_def *x, nir_def *y)
++lower_imad64(nir_builder *b, nir_def *x, nir_def *y, nir_def *z)
+ {
+    nir_def *x_lo = nir_unpack_64_2x32_split_x(b, x);
+    nir_def *x_hi = nir_unpack_64_2x32_split_y(b, x);
+    nir_def *y_lo = nir_unpack_64_2x32_split_x(b, y);
+    nir_def *y_hi = nir_unpack_64_2x32_split_y(b, y);
+ 
+-   nir_def *mul_lo = nir_umul_2x32_64(b, x_lo, y_lo);
++   nir_def *mul_lo = z ? nir_umad_2x32_64(b, x_lo, y_lo, z)
++                       : nir_umul_2x32_64(b, x_lo, y_lo);
+    nir_def *res_hi = nir_iadd(b, nir_unpack_64_2x32_split_y(b, mul_lo),
+                               nir_iadd(b, nir_imul(b, x_lo, y_hi),
+                                        nir_imul(b, x_hi, y_lo)));
+@@ -891,6 +892,8 @@ nir_lower_int64_op_to_options_mask(nir_op opcode)
+    case nir_op_imul:
+    case nir_op_amul:
+       return nir_lower_imul64;
++   case nir_op_imad:
++      return nir_lower_imad64;
+    case nir_op_imul_2x32_64:
+    case nir_op_umul_2x32_64:
+       return nir_lower_imul_2x32_64;
+@@ -982,7 +985,9 @@ lower_int64_alu_instr(nir_builder *b, nir_alu_instr *alu)
+    switch (alu->op) {
+    case nir_op_imul:
+    case nir_op_amul:
+-      return lower_imul64(b, src[0], src[1]);
++      return lower_imad64(b, src[0], src[1], NULL);
++   case nir_op_imad:
++      return lower_imad64(b, src[0], src[1], src[2]);
+    case nir_op_imul_2x32_64:
+       return lower_mul_2x32_64(b, src[0], src[1], true);
+    case nir_op_umul_2x32_64:
+diff --git a/src/compiler/nir/nir_opcodes.py b/src/compiler/nir/nir_opcodes.py
+index b117d63..72513cd 100644
+--- a/src/compiler/nir/nir_opcodes.py
++++ b/src/compiler/nir/nir_opcodes.py
+@@ -812,6 +812,11 @@ binop_convert("umul_2x32_64", tuint64, tuint32, _2src_commutative,
+               "(uint64_t)src0 * (uint64_t)src1",
+               description = "Multiply unsigned 32-bit integers, 64-bit result")
+ 
++opcode("umad_2x32_64", 0, tuint64, [0, 0, 0], [tuint32, tuint32, tuint64], False, _2src_commutative, """
++   /* Use 64-bit multiplies to prevent overflow of signed arithmetic */
++   dst = (uint64_t)src0 * (uint64_t)src1 + src2;
++""", description = "Low 32-bits of signed/unsigned integer multiply plus 64 addition")
++
+ binop("imul_high", tint, _2src_commutative, """
+ if (bit_size == 64) {
+    /* We need to do a full 128-bit x 128-bit multiply in order for the sign
+@@ -1693,6 +1698,14 @@ opcode("prmt_nv", 0, tuint32, [0, 0, 0], [tuint32, tuint32, tuint32],
+ opcode("lea_nv", 0, tuint, [0, 0, 0], [tuint, tuint, tuint32], False,
+        "", "src0 + (src1 << (src2 % bit_size))")
+ 
++# Clamps src0 to src1. src1 must be positive otherwise the result is considered undefined.
++opcode("fclamp_nv", 0, tfloat, [0, 0], [tfloat, tfloat], False, "",
++"""
++bool sign = signbit(src0);
++double res = util_min_num(fabs(src0), src1);
++dst = copysign(res, sign ? -1.0 : 0.0);
++""")
++
+ # 24b multiply into 32b result (with sign extension)
+ binop("imul24", tint32, _2src_commutative,
+       "util_mask_sign_extend(src0, 24) * util_mask_sign_extend(src1, 24)")
+diff --git a/src/compiler/nir/nir_opt_algebraic.py b/src/compiler/nir/nir_opt_algebraic.py
+index a466f6e..7736b87 100644
+--- a/src/compiler/nir/nir_opt_algebraic.py
++++ b/src/compiler/nir/nir_opt_algebraic.py
+@@ -190,8 +190,13 @@ optimizations = [
+    (('imul', a, '#b(is_neg_power_of_two)'), ('ineg', ('ishl', a, ('find_lsb', ('iabs', b)))), '!options->lower_bitops'),
+    (('ishl', a, '#b'), ('imul', a, ('ishl', 1, b)), 'options->lower_bitops'),
+ 
++   # Only do this when there is no support for imad32 and if imul_2x32_64 also
++   # gets lowered as otherwise this optimization will actually hurt. It won't
++   # be able to beat a 3 instruction sequence (or 2 with zero high/low bits in
++   # the constant).
+    (('imul@64', a, '#b(is_bitcount2)'), ('iadd', ('ishl', a, ('ufind_msb', b)), ('ishl', a, ('find_lsb', b))),
+-    '!options->lower_bitops && (options->lower_int64_options & (nir_lower_imul64 | nir_lower_shift64)) == nir_lower_imul64'),
++    '!options->lower_bitops && !options->has_imad32 && ' +
++    '(options->lower_int64_options & (nir_lower_imul64 | nir_lower_imul_2x32_64 | nir_lower_shift64)) == (nir_lower_imul64 | nir_lower_imul_2x32_64)'),
+ 
+    (('unpack_64_2x32_split_x', ('imul_2x32_64(is_used_once)', a, b)), ('imul', a, b)),
+    (('unpack_64_2x32_split_x', ('umul_2x32_64(is_used_once)', a, b)), ('imul', a, b)),
+@@ -741,6 +746,10 @@ optimizations.extend([
+    (('ishl', ('iadd(is_used_once)', ('iadd(is_used_once)', a, '#b'), c), '#d'),
+     ('iadd', ('ishl', ('iadd', a, c), d), ('ishl', b, d))),
+ 
++   # (d - a * b) + a * c => d + a * (c - b)
++   (('iadd', ('iadd(is_used_once)', d, ('ineg(is_used_once)', ('imul(is_used_once)', a, b))), ('imul(is_used_once)', a, c)),
++    ('iadd', d, ('imul', a, ('iadd', c, ('ineg', b))))),
++
+    # Comparison simplifications
+    (('inot', ('flt(is_used_once)', 'a(is_a_number)', 'b(is_a_number)')), ('fge', a, b)),
+    (('inot', ('fge(is_used_once)', 'a(is_a_number)', 'b(is_a_number)')), ('flt', a, b)),
+diff --git a/src/compiler/nir/nir_opt_varyings.c b/src/compiler/nir/nir_opt_varyings.c
+index 73ddaf8..5914cb9 100644
+--- a/src/compiler/nir/nir_opt_varyings.c
++++ b/src/compiler/nir/nir_opt_varyings.c
+@@ -5846,6 +5846,7 @@ default_varying_estimate_instr_cost(nir_instr *instr)
+       case nir_op_umul_16x16:
+       case nir_op_imul_2x32_64:
+       case nir_op_umul_2x32_64:
++      case nir_op_umad_2x32_64:
+          return dst_bit_size <= 16 ? 1 : 4 * num_dst_dwords;
+ 
+       /* High bits of 64-bit multiplications. */
+diff --git a/src/compiler/nir/nir_shader_compiler_options.h b/src/compiler/nir/nir_shader_compiler_options.h
+index a1ba885..57f0920 100644
+--- a/src/compiler/nir/nir_shader_compiler_options.h
++++ b/src/compiler/nir/nir_shader_compiler_options.h
+@@ -46,6 +46,7 @@ typedef enum {
+    nir_lower_iadd3_64 = (1 << 25),
+    nir_lower_bitfield_reverse64 = (1 << 26),
+    nir_lower_bitfield_extract64 = (1 << 27),
++   nir_lower_imad64 = (1 << 28),
+ } nir_lower_int64_options;
+ 
+ typedef enum {
+diff --git a/src/nouveau/compiler/meson.build b/src/nouveau/compiler/meson.build
+index f46cc46..ea3c2c3 100644
+--- a/src/nouveau/compiler/meson.build
++++ b/src/nouveau/compiler/meson.build
+@@ -62,6 +62,7 @@ _nak_bindings_rs = rust.bindgen(
+     # provided through compiler::bindings::*
+     '--blocklist-type', 'glsl_.*',
+     '--blocklist-type', 'pipe_format.*',
++    '--blocklist-type', 'gl_frag_depth_layout',
+     '--no-prepend-enum-name',
+     '--with-derive-default',
+   ],
+diff --git a/src/nouveau/compiler/nak.h b/src/nouveau/compiler/nak.h
+index abb2509..a1c1a45 100644
+--- a/src/nouveau/compiler/nak.h
++++ b/src/nouveau/compiler/nak.h
+@@ -209,8 +209,10 @@ struct nak_shader_info {
+          bool post_depth_coverage;
+          bool uses_sample_shading;
+          bool early_fragment_tests;
++         bool z_min_bounded;
++         bool z_max_bounded;
+ 
+-         uint8_t _pad[135];
++         uint8_t _pad[133];
+       } fs;
+ 
+       struct {
+diff --git a/src/nouveau/compiler/nak/api.rs b/src/nouveau/compiler/nak/api.rs
+index 9e99cb8..74da421 100644
+--- a/src/nouveau/compiler/nak/api.rs
++++ b/src/nouveau/compiler/nak/api.rs
+@@ -317,7 +317,9 @@ impl ShaderBin {
+                             post_depth_coverage: fs_info.post_depth_coverage,
+                             uses_sample_shading: fs_info.uses_sample_shading,
+                             early_fragment_tests: fs_info.early_fragment_tests,
+-                            _pad: [0; 135],
++                            z_min_bounded: fs_info.z_min_bounded,
++                            z_max_bounded: fs_info.z_max_bounded,
++                            _pad: [0; 133],
+                         },
+                     }
+                 }
+diff --git a/src/nouveau/compiler/nak/builder.rs b/src/nouveau/compiler/nak/builder.rs
+index 361326f..1bcae0a 100644
+--- a/src/nouveau/compiler/nak/builder.rs
++++ b/src/nouveau/compiler/nak/builder.rs
+@@ -313,6 +313,20 @@ pub trait SSABuilder: Builder {
+         dst
+     }
+ 
++    fn fclamp(&mut self, x: Src, y: Src, ftz: bool) -> SSAValue {
++        assert!(self.sm() >= 86);
++        let dst = self.alloc_ssa(RegFile::GPR);
++        self.push_op(OpFMnMx {
++            dst: dst.into(),
++            srcs: [x.fabs(), y],
++            ftz: ftz,
++            nan: false,
++            xorsign: true,
++            min: true.into(),
++        });
++        dst
++    }
++
+     fn hadd2(&mut self, x: Src, y: Src) -> SSAValue {
+         let dst = self.alloc_ssa(RegFile::GPR);
+         self.push_op(OpHAdd2 {
+@@ -338,6 +352,20 @@ pub trait SSABuilder: Builder {
+         dst.into()
+     }
+ 
++    fn hclamp2(&mut self, x: Src, y: Src, ftz: bool) -> SSAValue {
++        assert!(self.sm() >= 86);
++        let dst = self.alloc_ssa(RegFile::GPR);
++        self.push_op(OpHMnMx2 {
++            dst: dst.into(),
++            srcs: [x.fabs(), y],
++            ftz: ftz,
++            nan: false,
++            xorsign: true,
++            min: true.into(),
++        });
++        dst
++    }
++
+     fn dsetp(&mut self, cmp_op: FloatCmpOp, x: Src, y: Src) -> SSAValue {
+         let dst = self.alloc_ssa(RegFile::Pred);
+         self.push_op(OpDSetP {
+diff --git a/src/nouveau/compiler/nak/from_nir.rs b/src/nouveau/compiler/nak/from_nir.rs
+index 9168ac9..ab5329a 100644
+--- a/src/nouveau/compiler/nak/from_nir.rs
++++ b/src/nouveau/compiler/nak/from_nir.rs
+@@ -74,12 +74,20 @@ fn init_info_from_nir(
+             }),
+             MESA_SHADER_FRAGMENT => {
+                 let info_fs = unsafe { &nir.info.__bindgen_anon_1.fs };
++                let (z_min_bounded, z_max_bounded) =
++                    match info_fs.depth_layout() {
++                        FRAG_DEPTH_LAYOUT_GREATER => (true, false),
++                        FRAG_DEPTH_LAYOUT_LESS => (false, true),
++                        _ => (false, false),
++                    };
+                 ShaderStageInfo::Fragment(FragmentShaderInfo {
+                     uses_kill: false,
+                     reads_interlock_ticket: false,
+                     post_depth_coverage: info_fs.post_depth_coverage(),
+                     early_fragment_tests: info_fs.early_fragment_tests(),
+                     uses_sample_shading: info_fs.uses_sample_shading(),
++                    z_min_bounded,
++                    z_max_bounded,
+                 })
+             }
+             MESA_SHADER_GEOMETRY => {
+@@ -1209,6 +1217,8 @@ impl<'a> ShaderFromNir<'a> {
+                         srcs: [srcs(0), srcs(1)],
+                         min: (alu.op == nir_op_fmin).into(),
+                         ftz: self.float_ctl.fp32.ftz,
++                        nan: false,
++                        xorsign: false,
+                     });
+                 } else if alu.def.bit_size() == 16 {
+                     dst = b.alloc_ssa_vec(RegFile::GPR, 1);
+@@ -1220,12 +1230,27 @@ impl<'a> ShaderFromNir<'a> {
+                         ],
+                         min: (alu.op == nir_op_fmin).into(),
+                         ftz: self.float_ctl.fp16.ftz,
++                        nan: false,
++                        xorsign: false,
+                     });
+                 } else {
+                     panic!("Unsupported float type: f{}", alu.def.bit_size());
+                 }
+                 dst
+             }
++            nir_op_fclamp_nv => match alu.def.bit_size() {
++                32 => {
++                    b.fclamp(srcs(0), srcs(1), self.float_ctl.fp32.ftz).into()
++                }
++                16 => b
++                    .hclamp2(
++                        restrict_f16v2_src(srcs(0)),
++                        restrict_f16v2_src(srcs(1)),
++                        self.float_ctl.fp16.ftz,
++                    )
++                    .into(),
++                bit_size => panic!("Unsupported float type: f{bit_size}"),
++            },
+             nir_op_fmul | nir_op_fmul_rtz => {
+                 let ftype = FloatType::from_bits(alu.def.bit_size().into());
+                 let dst;
+@@ -1572,6 +1597,16 @@ impl<'a> ShaderFromNir<'a> {
+                 let signed = alu.op == nir_op_imul_2x32_64;
+                 b.imul_2x32_64(srcs(0), srcs(1), signed)
+             }
++            nir_op_umad_2x32_64 => {
++                assert!(self.sm.sm() >= 70);
++                let dst = b.alloc_ssa_vec(RegFile::GPR, 2);
++                b.push_op(OpIMad64 {
++                    dst: dst.clone().into(),
++                    srcs: [srcs(0), srcs(1), srcs(2)],
++                    signed: false,
++                });
++                dst.into()
++            }
+             nir_op_imul_high | nir_op_umul_high => {
+                 let signed = alu.op == nir_op_imul_high;
+                 let dst64 = b.imul_2x32_64(srcs(0), srcs(1), signed);
+@@ -2996,8 +3031,12 @@ impl<'a> ShaderFromNir<'a> {
+                 let out_of_bounds = self.get_src(&srcs[2]);
+ 
+                 let data = self.get_src(&srcs[3]);
++
++                let comps = intrin.num_components;
++                assert!(srcs[3].bit_size() == 32);
++                assert!(comps == 1 || comps == 2 || comps == 4);
+                 let image_access =
+-                    ImageAccess::Formatted(ChannelMask::new(0xf));
++                    ImageAccess::Formatted(ChannelMask::for_comps(comps));
+ 
+                 let flags = intrin.flags();
+                 let offset_mode = match flags {
+diff --git a/src/nouveau/compiler/nak/ir.rs b/src/nouveau/compiler/nak/ir.rs
+index e7cc194..eacebbe 100644
+--- a/src/nouveau/compiler/nak/ir.rs
++++ b/src/nouveau/compiler/nak/ir.rs
+@@ -596,6 +596,10 @@ impl SrcRef {
+         }
+     }
+ 
++    pub fn is_immediate(&self) -> bool {
++        matches!(self, SrcRef::Imm32(_))
++    }
++
+     pub fn is_carry(&self) -> bool {
+         match self {
+             SrcRef::SSA(ssa) => ssa.file() == RegFile::Carry,
+@@ -1148,6 +1152,10 @@ impl Src {
+         self.src_ref.is_predicate()
+     }
+ 
++    pub fn is_immediate(&self) -> bool {
++        self.src_ref.is_immediate()
++    }
++
+     pub fn is_zero(&self) -> bool {
+         match self.src_ref {
+             SrcRef::Zero | SrcRef::Imm32(0) => match self.src_mod {
+@@ -1460,7 +1468,7 @@ fn fmt_dst_slice(f: &mut fmt::Formatter<'_>, dsts: &[Dst]) -> fmt::Result {
+ }
+ 
+ #[allow(dead_code)]
+-#[derive(Clone, Copy)]
++#[derive(Clone, Copy, Debug)]
+ pub enum FoldData {
+     Pred(bool),
+     Carry(bool),
+@@ -2840,7 +2848,7 @@ impl DisplayOp for OpFFma {
+ impl_display_for_op!(OpFFma);
+ 
+ #[repr(C)]
+-#[derive(SrcsAsSlice, DstsAsSlice)]
++#[derive(Clone, SrcsAsSlice, DstsAsSlice)]
+ pub struct OpFMnMx {
+     #[dst_type(F32)]
+     pub dst: Dst,
+@@ -2852,20 +2860,66 @@ pub struct OpFMnMx {
+     pub min: Src,
+ 
+     pub ftz: bool,
++    pub nan: bool,
++    pub xorsign: bool,
+ }
+ 
+ impl DisplayOp for OpFMnMx {
+     fn fmt_op(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+         let ftz = if self.ftz { ".ftz" } else { "" };
++        let nan = if self.nan { ".nan" } else { "" };
++        let xorsign = if self.xorsign { ".xorsign" } else { "" };
+         write!(
+             f,
+-            "fmnmx{ftz} {} {} {}",
++            "fmnmx{ftz}{nan}{xorsign} {} {} {}",
+             self.srcs[0], self.srcs[1], self.min
+         )
+     }
+ }
+ impl_display_for_op!(OpFMnMx);
+ 
++impl Foldable for OpFMnMx {
++    fn fold(&self, _sm: &ShaderModelInfo, f: &mut OpFoldData<'_>) {
++        let a = f.get_f32_src(self, &self.srcs[0]);
++        let b = f.get_f32_src(self, &self.srcs[1]);
++        let min = f.get_pred_src(self, &self.min);
++
++        let op = if min { PartialOrd::lt } else { PartialOrd::gt };
++
++        // Canonical NaN results are represented by None are not impacted by
++        // xorsigns behavior.
++        let res = if a == 0.0 && b == 0.0 {
++            if min && a.is_sign_negative() || !min && a.is_sign_positive() {
++                Some(a)
++            } else {
++                Some(b)
++            }
++        } else if !a.is_nan() && !b.is_nan() {
++            Some(if op(&a, &b) { a } else { b })
++        } else if (a.is_nan() && b.is_nan()) || self.nan {
++            None
++        } else if a.is_nan() {
++            Some(b)
++        } else {
++            Some(a)
++        };
++
++        let res = if let Some(mut res) = res {
++            if self.xorsign {
++                let sign =
++                    (a.to_bits() & 0x80000000) ^ (b.to_bits() & 0x80000000);
++                res = f32::from_bits((res.to_bits() & 0x7fff_ffff) | sign);
++            }
++
++            res
++        } else {
++            f32::from_bits(0x7fff_ffff)
++        };
++
++        f.set_f32_dst(self, &self.dst, res);
++    }
++}
++
+ #[repr(C)]
+ #[derive(SrcsAsSlice, DstsAsSlice)]
+ pub struct OpFMul {
+@@ -3623,14 +3677,18 @@ pub struct OpHMnMx2 {
+     pub min: Src,
+ 
+     pub ftz: bool,
++    pub nan: bool,
++    pub xorsign: bool,
+ }
+ 
+ impl DisplayOp for OpHMnMx2 {
+     fn fmt_op(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+         let ftz = if self.ftz { ".ftz" } else { "" };
++        let nan = if self.nan { ".nan" } else { "" };
++        let xorsign = if self.xorsign { ".xorsign" } else { "" };
+         write!(
+             f,
+-            "hmnmx2{ftz} {} {} {}",
++            "hmnmx2{ftz}{nan}{xorsign} {} {} {}",
+             self.srcs[0], self.srcs[1], self.min
+         )
+     }
+@@ -9176,6 +9234,32 @@ impl Instr {
+             | Op::Annotate(_) => false,
+         }
+     }
++
++    /// Returns true if the operations output depends on any pre modified
++    /// input.
++    ///
++    /// This indicates that e.g. merging a modifier with a constant source
++    /// could change the result of this instruction.
++    pub fn result_depends_on_pre_mod_srcs(&self) -> bool {
++        match &self.op {
++            // modifier overflowing the source is returned as an overflow
++            // through the carry/predicate out.
++            Op::IAdd2(op) => !op.carry_out.is_none(),
++            Op::IAdd2X(op) => !op.carry_out.is_none(),
++            Op::IAdd3(op) => {
++                !op.overflow[0].is_none() || !op.overflow[1].is_none()
++            }
++            Op::IAdd3X(op) => {
++                !op.overflow[0].is_none() || !op.overflow[1].is_none()
++            }
++            Op::Lea(op) => !op.overflow.is_none(),
++            Op::LeaX(op) => !op.overflow.is_none(),
++            // .xorsign takes the sign bit of the unmodified sources
++            Op::FMnMx(op) => op.xorsign,
++            Op::HMnMx2(op) => op.xorsign,
++            _ => false,
++        }
++    }
+ }
+ 
+ impl fmt::Display for Instr {
+@@ -9429,6 +9513,8 @@ pub struct FragmentShaderInfo {
+     pub post_depth_coverage: bool,
+     pub early_fragment_tests: bool,
+     pub uses_sample_shading: bool,
++    pub z_min_bounded: bool,
++    pub z_max_bounded: bool,
+ }
+ 
+ #[derive(Debug)]
+diff --git a/src/nouveau/compiler/nak/legalize.rs b/src/nouveau/compiler/nak/legalize.rs
+index 4526e22..3fd6414 100644
+--- a/src/nouveau/compiler/nak/legalize.rs
++++ b/src/nouveau/compiler/nak/legalize.rs
+@@ -59,10 +59,6 @@ pub fn swap_srcs_if_both_reg(
+     }
+ }
+ 
+-fn src_is_imm(src: &Src) -> bool {
+-    matches!(src.src_ref, SrcRef::Imm32(_))
+-}
+-
+ pub enum PadValue {
+     Zero,
+     #[allow(dead_code)]
+@@ -250,7 +246,7 @@ pub trait LegalizeBuildHelpers: SSABuilder {
+         reg_file: RegFile,
+         src_type: SrcType,
+     ) {
+-        if src_is_imm(src) {
++        if src.is_immediate() {
+             self.copy_alu_src(src, reg_file, src_type);
+         }
+     }
+@@ -262,7 +258,7 @@ pub trait LegalizeBuildHelpers: SSABuilder {
+         src_type: SrcType,
+     ) {
+         assert!(src_type == SrcType::I32);
+-        if src_is_imm(src) && src.src_mod.is_ineg() {
++        if src.is_immediate() && src.src_mod.is_ineg() {
+             self.copy_alu_src(src, reg_file, src_type);
+         }
+     }
+diff --git a/src/nouveau/compiler/nak/opt_copy_prop.rs b/src/nouveau/compiler/nak/opt_copy_prop.rs
+index f692228..af0ca90 100644
+--- a/src/nouveau/compiler/nak/opt_copy_prop.rs
++++ b/src/nouveau/compiler/nak/opt_copy_prop.rs
+@@ -419,7 +419,12 @@ impl<'a> CopyPropPass<'a> {
+         }
+     }
+ 
+-    fn prop_to_f64_src(&self, cbuf_rule: &CBufRule, src: &mut Src) {
++    fn prop_to_64_src(
++        &self,
++        cbuf_rule: &CBufRule,
++        src: &mut Src,
++        src_type: SrcType,
++    ) {
+         loop {
+             let src_ssa = match &mut src.src_ref {
+                 SrcRef::SSA(ssa) => ssa,
+@@ -444,8 +449,7 @@ impl<'a> CopyPropPass<'a> {
+ 
+             let hi_entry_or_none = self.get_copy(&src_ssa[1]);
+             if let Some(CopyPropEntry::Copy(hi_entry)) = hi_entry_or_none {
+-                if hi_entry.src.is_unmodified()
+-                    || hi_entry.src_type == SrcType::F64
++                if hi_entry.src.is_unmodified() || hi_entry.src_type == src_type
+                 {
+                     if let SrcRef::SSA(hi_entry_ssa) = &hi_entry.src.src_ref {
+                         src_ssa[1] = hi_entry_ssa[0];
+@@ -467,9 +471,7 @@ impl<'a> CopyPropPass<'a> {
+                 return;
+             }
+ 
+-            if !hi_entry.src.is_unmodified()
+-                && hi_entry.src_type != SrcType::F64
+-            {
++            if !hi_entry.src.is_unmodified() && hi_entry.src_type != src_type {
+                 return;
+             }
+ 
+@@ -487,8 +489,14 @@ impl<'a> CopyPropPass<'a> {
+                 SrcRef::Imm32(i) => {
+                     // 32-bit immediates for f64 srouces are the top 32 bits
+                     // with zero in the lower 32.
+-                    match lo_entry.src.src_ref {
+-                        SrcRef::Zero | SrcRef::Imm32(0) => SrcRef::Imm32(*i),
++                    match (
++                        &lo_entry.src.src_ref,
++                        &hi_entry.src.src_ref,
++                        src_type,
++                    ) {
++                        (SrcRef::Zero | SrcRef::Imm32(0), _, SrcType::F64) => {
++                            SrcRef::Imm32(*i)
++                        }
+                         _ => return,
+                     }
+                 }
+@@ -530,8 +538,18 @@ impl<'a> CopyPropPass<'a> {
+             SrcType::GPR => {
+                 self.prop_to_gpr_src(src);
+             }
+-            SrcType::ALU
+-            | SrcType::F16
++            SrcType::ALU => {
++                if let SrcRef::SSA(src_ssa) = &src.src_ref {
++                    if src_ssa.comps() == 1 {
++                        self.prop_to_scalar_src(
++                            src_type, cbuf_rule, src, instr_ftz,
++                        );
++                    } else {
++                        self.prop_to_64_src(cbuf_rule, src, SrcType::ALU);
++                    }
++                };
++            }
++            SrcType::F16
+             | SrcType::F16v2
+             | SrcType::F32
+             | SrcType::I32
+@@ -540,7 +558,7 @@ impl<'a> CopyPropPass<'a> {
+                 self.prop_to_scalar_src(src_type, cbuf_rule, src, instr_ftz);
+             }
+             SrcType::F64 => {
+-                self.prop_to_f64_src(cbuf_rule, src);
++                self.prop_to_64_src(cbuf_rule, src, SrcType::F64);
+             }
+             SrcType::Carry | SrcType::Bar => (),
+         }
+@@ -832,22 +850,11 @@ impl<'a> CopyPropPass<'a> {
+                     CBufRule::Yes
+                 };
+ 
+-                // Carry-out and overflow interact funny with SrcMod::INeg so we
+-                // can only propagate with modifiers if no carry/overflow is
+-                // written.
+-                let force_alu_src_type = match &instr.op {
+-                    Op::IAdd2(add) => !add.carry_out.is_none(),
+-                    Op::IAdd2X(add) => !add.carry_out.is_none(),
+-                    Op::IAdd3(add) => {
+-                        !add.overflow[0].is_none() || !add.overflow[1].is_none()
+-                    }
+-                    Op::IAdd3X(add) => {
+-                        !add.overflow[0].is_none() || !add.overflow[1].is_none()
+-                    }
+-                    Op::Lea(lea) => !lea.overflow.is_none(),
+-                    Op::LeaX(lea) => !lea.overflow.is_none(),
+-                    _ => false,
+-                };
++                // We disable modifier propagation for all instructions that
++                // operate visibly on pre modified source values, that means
++                // propagating a modifier can change the result of the
++                // instruction.
++                let force_alu_src_type = instr.result_depends_on_pre_mod_srcs();
+ 
+                 let src_types = instr.src_types();
+                 let ftz = instr.ftz();
+@@ -855,9 +862,13 @@ impl<'a> CopyPropPass<'a> {
+                     let mut src_type = src_types[i];
+                     if force_alu_src_type {
+                         src_type = match src_type {
+-                            SrcType::ALU | SrcType::B32 | SrcType::I32 => {
+-                                SrcType::ALU
+-                            }
++                            SrcType::ALU
++                            | SrcType::B32
++                            | SrcType::I32
++                            | SrcType::F16
++                            | SrcType::F16v2
++                            | SrcType::F32
++                            | SrcType::F64 => SrcType::ALU,
+                             SrcType::Carry | SrcType::Pred => src_type,
+                             _ => panic!("Unhandled src_type"),
+                         };
+diff --git a/src/nouveau/compiler/nak/sm70_encode.rs b/src/nouveau/compiler/nak/sm70_encode.rs
+index b144c2f..48ccd56 100644
+--- a/src/nouveau/compiler/nak/sm70_encode.rs
++++ b/src/nouveau/compiler/nak/sm70_encode.rs
+@@ -931,6 +931,9 @@ impl SM70Op for OpFMnMx {
+     }
+ 
+     fn encode(&self, e: &mut SM70Encoder<'_>) {
++        assert!(e.sm >= 80 || !self.nan);
++        assert!(e.sm >= 86 || !self.xorsign);
++
+         if self.is_uniform() {
+             assert!(e.sm >= 120);
+             e.encode_ualu(
+@@ -952,11 +955,12 @@ impl SM70Op for OpFMnMx {
+             e.set_pred_src(87..90, 90, &self.min);
+         }
+ 
+-        e.set_bit(80, self.ftz);
+-
+         // .IS_A (SM90+): Dst predicate will be set if the first source is picked.
+         e.set_bit(65, false);
+         // e.set_pred_dst(66..69, &Dst::None); // dst0
++        e.set_bit(80, self.ftz);
++        e.set_bit(81, self.nan);
++        e.set_bit(82, self.xorsign);
+     }
+ }
+ 
+@@ -1495,6 +1499,7 @@ impl SM70Op for OpHMnMx2 {
+ 
+     fn encode(&self, e: &mut SM70Encoder<'_>) {
+         assert!(e.sm >= 80);
++        assert!(e.sm >= 86 || !self.xorsign);
+ 
+         e.encode_fp16v2_alu(
+             0x040,
+@@ -1507,8 +1512,8 @@ impl SM70Op for OpHMnMx2 {
+         // This differentiate between integer and fp16 output
+         e.set_bit(78, false); // .F32 (SM86)
+         e.set_bit(80, self.ftz);
+-        e.set_bit(81, false); // .NAN
+-        e.set_bit(82, false); // .XORSIGN
++        e.set_bit(81, self.nan);
++        e.set_bit(82, self.xorsign);
+         e.set_bit(85, false); // .BF16_V2
+ 
+         e.set_pred_src(87..90, 90, &self.min);
+@@ -1786,10 +1791,13 @@ impl SM70Op for OpIMad64 {
+         let [src0, src1, src2] = &mut self.srcs;
+         swap_srcs_if_not_reg(src0, src1, gpr);
+         b.copy_alu_src_if_not_reg(src0, gpr, SrcType::ALU);
+-        b.copy_alu_src_if_both_not_reg(src1, src2, gpr, SrcType::ALU);
++        // We prefer copying src1, because src2 is 64 bit and more expensive to
++        // copy, so src1 needs to be the second source passed in.
++        b.copy_alu_src_if_both_not_reg(src2, src1, gpr, SrcType::ALU);
+     }
+ 
+     fn encode(&self, e: &mut SM70Encoder<'_>) {
++        assert!(!self.srcs[2].is_immediate());
+         if self.is_uniform() {
+             e.encode_ualu(
+                 0x0a5,
+diff --git a/src/nouveau/compiler/nak_nir.c b/src/nouveau/compiler/nak_nir.c
+index d66ff90..9e05948 100644
+--- a/src/nouveau/compiler/nak_nir.c
++++ b/src/nouveau/compiler/nak_nir.c
+@@ -3028,6 +3028,8 @@ nak_postprocess_nir(nir_shader *nir,
+       OPT(nir, nak_nir_opt_offset_shift_nv, nak);
+ 
+    OPT(nir, nir_lower_doubles, NULL, nak->nir_options.lower_doubles_options);
++   /* Create 64 bit imads first */
++   OPT(nir, nak_nir_opt_int64, nak);
+    OPT(nir, nir_lower_int64);
+ 
+    if (nak->sm >= 70)
+diff --git a/src/nouveau/compiler/nak_nir_algebraic.py b/src/nouveau/compiler/nak_nir_algebraic.py
+index a8af942..279e1b7 100644
+--- a/src/nouveau/compiler/nak_nir_algebraic.py
++++ b/src/nouveau/compiler/nak_nir_algebraic.py
+@@ -55,6 +55,11 @@ algebraic_lowering = [
+         ('lea_nv', a, b, s), 'nak->sm >= 70'),
+     (('iadd', 'a@64', ('ishl', 'b@64', '#s@32')),
+         ('lea_nv', a, b, s), 'nak->sm >= 70'),
++
++    (('fmin', ('fmax(is_used_once,nnan)', 'a(is_not_const)', '#b(is_a_number)'), '#c(fclamp_nv_neg_const)'),
++        ('fclamp_nv', a, c), 'nak->sm >= 86'),
++    (('fmax', ('fmin(is_used_once,nnan)', 'a(is_not_const)', '#b(is_a_number)'), '#c(fclamp_nv_neg_const)'),
++        ('fclamp_nv', a, b), 'nak->sm >= 86'),
+ ]
+ 
+ for f2f16 in ['f2f16', 'f2f16_rtz', 'f2f16_rtne']:
+@@ -97,6 +102,11 @@ for op in ['fcos_normalized_2_pi', 'fexp2', 'flog2', 'frcp', 'frsq', 'fsin_norma
+             (('f2f32(contract)', (op + '(is_used_once)', (f2f16, 'a@32'))), (op, a)),
+     ]
+ 
++# We have a dedicated imad_2x32_64
++int64_opts = [
++    (('iadd@64', ('imul(is_only_used_by_iadd)', a, b), c), ('imad', a, b, c), 'nak->sm >= 70'),
++]
++
+ def main():
+     parser = argparse.ArgumentParser()
+     parser.add_argument('--out', required=True, help='Output file.')
+@@ -115,6 +125,12 @@ def main():
+                 [
+                     ("const struct nak_compiler *", "nak"),
+                 ]).render())
++            f.write(nir_algebraic.AlgebraicPass(
++                "nak_nir_opt_int64",
++                int64_opts,
++                [
++                    ("const struct nak_compiler *", "nak"),
++                ]).render())
+     except Exception:
+         sys.exit(1)
+ 
+diff --git a/src/nouveau/compiler/nak_nir_lower_image_addrs.c b/src/nouveau/compiler/nak_nir_lower_image_addrs.c
+index 150c891..809bb2b 100644
+--- a/src/nouveau/compiler/nak_nir_lower_image_addrs.c
++++ b/src/nouveau/compiler/nak_nir_lower_image_addrs.c
+@@ -462,7 +462,16 @@ lower_image_access(nir_builder *b, nir_intrinsic_instr *intrin)
+    }
+    case nir_intrinsic_image_deref_store: {
+       nir_def *fmt = load_su_info(b, deref, format_info);
+-      nir_sustga_nv(b, addr, fmt, is_oob, intrin->src[3].ssa,
++      nir_def *data = intrin->src[3].ssa;
++
++      if (data->bit_size == 64) {
++         /* See also shrink_image_store in nak_nir_lower_tex.c */
++         assert(format == PIPE_FORMAT_R64_UINT ||
++                format == PIPE_FORMAT_R64_SINT);
++         data = nir_unpack_64_2x32(b, nir_channel(b, data, 0));
++      }
++
++      nir_sustga_nv(b, addr, fmt, is_oob, data,
+                     .access = nir_intrinsic_access(intrin),
+                     .flags = offset_mode);
+       break;
+diff --git a/src/nouveau/compiler/nak_private.h b/src/nouveau/compiler/nak_private.h
+index 33b8868..cac7f27 100644
+--- a/src/nouveau/compiler/nak_private.h
++++ b/src/nouveau/compiler/nak_private.h
+@@ -8,6 +8,7 @@
+ 
+ #include "nak.h"
+ #include "nir.h"
++#include "nir_search.h"
+ #include "nv_device_info.h"
+ 
+ #ifdef __cplusplus
+@@ -212,6 +213,7 @@ bool nak_nir_lower_algebraic_late(nir_shader *nir, const struct nak_compiler *na
+ bool nak_nir_lower_kepler_shared_atomics(nir_shader *shader);
+ bool nak_nir_lower_mesh_stages_shared_atomics(nir_shader *nir);
+ bool nak_nir_lower_f16vec2_shared_atomics(nir_shader *nir);
++bool nak_nir_opt_int64(nir_shader *nir, const struct nak_compiler *nak);
+ 
+ struct nak_nir_attr_io_flags {
+    bool output : 1;
+@@ -460,6 +462,42 @@ bool nak_block_is_divergent(const nir_block *block);
+ 
+ void nak_optimize_nir(nir_shader *nir, const struct nak_compiler *nak);
+ 
++/**
++ * Pattern matcher to find fmin/fmax patterns we can optimize to fclamp_nv.
++ *
++ * The selected source is the const value of the outer operation.
++ */
++static inline bool
++fclamp_nv_neg_const(UNUSED const nir_search_state *state, const nir_alu_instr *outer,
++                    unsigned src, unsigned num_components,
++                    const uint8_t *swizzle)
++{
++   assert(nir_src_is_const(outer->src[src].src));
++   assert(outer->op == nir_op_fmax || outer->op == nir_op_fmin);
++
++   nir_alu_src outer_alu_src = outer->src[src ^ 1];
++   nir_alu_instr *inner = nir_def_as_alu(outer_alu_src.src.ssa);
++   assert(inner->op == nir_op_fmax || inner->op == nir_op_fmin);
++   assert(outer->op != inner->op);
++
++   nir_alu_src inner_const_src =
++      nir_src_is_const(inner->src[0].src) ? inner->src[0] : inner->src[1];
++   assert(nir_src_is_const(inner_const_src.src));
++
++   for (unsigned c = 0; c < num_components; c++) {
++      double outer_val = nir_alu_src_comp_as_float(outer->src[src], c);
++      double inner_val = nir_alu_src_comp_as_float(inner_const_src, outer_alu_src.swizzle[c]);
++      if (outer_val != -inner_val)
++         return false;
++
++      /* Shouldn't really happen but let's be safe */
++      if ((outer_val < 0.0) == (outer->op == nir_op_fmin))
++         return false;
++   }
++
++   return true;
++}
++
+ #ifdef __cplusplus
+ }
+ #endif
+diff --git a/src/nouveau/vulkan/nvk_shader.c b/src/nouveau/vulkan/nvk_shader.c
+index 195dc27..609bdd0 100644
+--- a/src/nouveau/vulkan/nvk_shader.c
++++ b/src/nouveau/vulkan/nvk_shader.c
+@@ -1012,8 +1012,10 @@ nvk_shader_fill_push(struct nvk_device *dev,
+       }
+ 
+       P_IMMD(p, NV9097, SET_ZCULL_BOUNDS, {
+-         .z_min_unbounded_enable = shader->info.fs.writes_depth,
+-         .z_max_unbounded_enable = shader->info.fs.writes_depth,
++         .z_min_unbounded_enable =
++            shader->info.fs.writes_depth && !shader->info.fs.z_min_bounded,
++         .z_max_unbounded_enable =
++            shader->info.fs.writes_depth && !shader->info.fs.z_max_bounded,
+       });
+ 
+       if (pdev->info.cls_eng3d >= TURING_A) {
