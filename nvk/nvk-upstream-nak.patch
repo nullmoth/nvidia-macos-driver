@@ -1,12 +1,10 @@
-Upstream Mesa fixes (MIT) for NAK and NVK that postdate nvk/MESA_BASE, applied after the rest of the 2.9 chain:
-  716eb010 nak: Ignore texture_offset for input attachments
+Upstream Mesa fixes (MIT) for NAK and NVK that postdate nvk/MESA_BASE (rebased to fec8830e9c94;
+716eb010, 93746520, and 801952de are already included in MESA_BASE):
   61f3a1d0 nak: use correct src_type for OpBSSy bar_in
   77781ae8 nak: fix insert order when annotate is off
-  93746520 nak: never encode IDP.4A with an immediate source
   a79e3fc7 nak: Move FutureReadyInstr::new into postpass.rs
   b6b973d0 nak: Fix ready_cycle calculation in prepass sched
   5e4bcb1c nak,nvk: Increase nir_opt_peephole limit
-  801952de nak: Fix missing scoreboard for uniform Ldcg on SM120
   83a732aa nak: Increase sm120 imma/hmma latencies
   3b3084bf nak: Derive copy and clone in lat_rs_gen
   cb0e7868 nak: Always apply opt_fall_through
@@ -181,19 +179,6 @@ Upstream Mesa fixes (MIT) for NAK and NVK that postdate nvk/MESA_BASE, applied a
  
  // This contains the register scheduling information provided by NVIDIA.  This
  // file is for Blackwell only.
-@@ -254,11 +255,11 @@
-         Op::ALd(_)
-         | Op::ASt(_)
-         | Op::Ld(_)
--        | Op::Ldcg(_)
-         | Op::Ldsm(_)
-         | Op::St(_)
-         | Op::Atom(_) => decoupled,
-         Op::SuLd(_) | Op::SuSt(_) | Op::SuAtom(_) => decoupled,
-+        Op::Ldcg(_) => ToUr,
-         Op::Ldc(_) => {
-             if uniform_op {
-                 ToUr
 @@ -421,6 +422,20 @@
          }
      }
@@ -291,18 +276,6 @@ Upstream Mesa fixes (MIT) for NAK and NVK that postdate nvk/MESA_BASE, applied a
              RegFile::UGPR => {
                  let write1_latency = op_ureg_latency(a, false, a_dst_idx);
 
---- a/src/nouveau/compiler/nak/sm70_encode.rs
-+++ b/src/nouveau/compiler/nak/sm70_encode.rs
-@@ -1716,7 +1716,7 @@
-             std::mem::swap(src_type0, src_type1);
-         }
-         b.copy_alu_src_if_not_reg(src0, gpr, SrcType::ALU);
--        b.copy_alu_src_if_ineg_imm(src1, gpr, SrcType::I32);
-+        b.copy_alu_src_if_imm(src1, gpr, SrcType::I32);
-         b.copy_alu_src_if_not_reg(src2, gpr, SrcType::ALU);
-     }
- 
-
 --- a/src/nouveau/compiler/nak_nir.c
 +++ b/src/nouveau/compiler/nak_nir.c
 @@ -270,7 +270,7 @@
@@ -314,19 +287,6 @@ Upstream Mesa fixes (MIT) for NAK and NVK that postdate nvk/MESA_BASE, applied a
           .discard_ok = true,
        };
        LOOP_OPT_NOT_IDEMPOTENT(nir, nir_opt_peephole_select,
-
---- a/src/nouveau/compiler/nak_nir_lower_tex.c
-+++ b/src/nouveau/compiler/nak_nir_lower_tex.c
-@@ -358,6 +358,9 @@
-       case nir_tex_src_min_lod:        min_lod =   tex->src[i].src.ssa; break;
-       case nir_tex_src_ddx:            ddx =       tex->src[i].src.ssa; break;
-       case nir_tex_src_ddy:            ddy =       tex->src[i].src.ssa; break;
-+      case nir_tex_src_texture_offset:
-+         assert(tex->input_attachment_index);
-+         break;
-       default:
-          UNREACHABLE("Unsupported texture source");
-       }
 
 --- a/src/nouveau/vulkan/nvk_shader.c
 +++ b/src/nouveau/vulkan/nvk_shader.c
