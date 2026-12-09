@@ -325,7 +325,7 @@ diff --git a/src/nouveau/compiler/nak_nir.c b/src/nouveau/compiler/nak_nir.c
 index a406f80..3bd7013 100644
 --- a/src/nouveau/compiler/nak_nir.c
 +++ b/src/nouveau/compiler/nak_nir.c
-@@ -220,6 +220,192 @@ nak_cg_u2f_magic(nir_shader *nir)
+@@ -220,6 +220,193 @@ nak_cg_u2f_magic(nir_shader *nir)
     return nir_shader_instructions_pass(nir, nak_cg_u2f_magic_instr, nir_metadata_control_flow, NULL);
  }
  
@@ -439,7 +439,8 @@ index a406f80..3bd7013 100644
 +   if (alu->def.bit_size != 16 && alu->def.bit_size != 32)
 +      return false;
 +   if (nir_alu_instr_is_exact(alu) || nir_alu_instr_no_contract(alu) ||
-+       nir_alu_instr_no_reassoc(alu))
++       nir_alu_instr_no_reassoc(alu) ||
++       nir_alu_instr_is_signed_zero_inf_nan_preserve(alu))
 +      return false;
 +
 +   nir_alu_instr *base_alu = NULL;
