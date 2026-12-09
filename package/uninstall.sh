@@ -75,6 +75,8 @@ trap 'die "uninstaller interrupted (signal HUP)"' HUP
 trap 'die "uninstaller interrupted (signal INT)"' INT
 trap 'die "uninstaller interrupted (signal TERM)"' TERM
 [ "$(id -u)" -eq 0 ] || die "run with sudo"
+# which road led here, for the log the next report carries (the app and the boot-menu tool set NM_REMOVE_VIA)
+echo "removal path: ${NM_REMOVE_VIA:-nullmoth-uninstall.sh run directly, not through the app or the boot-menu tool}; $(date '+%F %T')"
 # SIP's filesystem protection makes the driver's files and the kernel collection read-only even for root: removal then
 # failed half-way ("Operation not permitted" on every bundle, then kmutil). The driver cannot load in that state either,
 # so stop before anything is touched and say how to get out of it.

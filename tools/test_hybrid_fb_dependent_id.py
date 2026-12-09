@@ -92,10 +92,9 @@ stop = ifb[ifb.index("void NMIntelFB::stop(IOService *provider)"):]
 stop = stop[:stop.index("\n}\n")]
 arm("NMIntelFB: stop() uses the same unwind, so the two cannot drift apart", "startUnwind();" in stop)
 # Negative control: the first fix's order (map check after the DMC target and tcStart) must be caught.
-first_fix = subprocess.run(["git", "-C", str(ROOT), "show", "13a9a0bc:kexts/NMIntelFB/intelfb.cpp"],
-                           capture_output=True, text=True)
+# (the commit before the fix is no longer in the history, so the control is today's source with the fix taken out: a publisher placed ahead of the map check)
 arm("negative control: the map-after-publish order of the first fix is caught",
-    first_fix.returncode == 0 and not map_before_publish(start_bodies(first_fix.stdout, "NMIntelFB")[-1]))
+    map_before_publish(panel) and not map_before_publish(PUBLISHERS[0] + ";\n" + panel))
 nvfb = (ROOT / "kexts/NVRMFB/fb/nvrm-fb.cpp").read_text(encoding="utf-8")
 arm("NVRMFB still sets its dependent ID before super::start (the reference order)",
     nvfb.index('setProperty("IOFBDependentID"') < nvfb.index("if (!super::start(provider)) {"))
@@ -107,6 +106,8 @@ old_tree = Path(sys.argv[2]) if len(sys.argv) > 2 else None
 def read_old(rel):
     if old_tree:
         return (old_tree / rel).read_text(encoding="utf-8")
+    # (the commit before the fix is no longer in the history, so the control is today's source with the fix taken out: the dependent ID no longer set before start)
+    return (ROOT / rel).read_text(encoding="utf-8").replace('setProperty("IOFBDependentID"', 'notSet("IOFBDependentID"')
     # the commit that moved the properties first, found by its comment text, so later commits do not move the base
     intro = subprocess.run(["git", "-C", str(ROOT), "log", "--format=%H", "-S", "Set before IOFramebuffer::start" if "gopfb" in rel
                             else "Before IOFramebuffer::start, so start() attaches", "--", rel],

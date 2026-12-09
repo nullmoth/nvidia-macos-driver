@@ -4,6 +4,8 @@
  * SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
  */
 
+#include <mach/mach.h>
+#include <mach/vm_map.h>
 #import <QuartzCore/QuartzCore.h>
 #include "nvmtl_format_twin.h"
 #import <Foundation/Foundation.h>
@@ -314,38 +316,29 @@ static inline void nvmtl_resref(id o, int d) {
 // Field diagnostic for the -[NVMTLResSet addObject:] crash (objc_msgSend under -[__NSSetM member:], 31 batches): the set
 // hashes the argument, so a freed or junk argument faults there. Before the first hash of an object this set has not seen
 // lately, the argument must look like a live object: aligned, a heap block (or an image's static object), and its class
-// pointer must be a registered class (or a metaclass). A failing argument is logged once per call site and NOT added (the
+// pointer must point at readable class memory. A failing argument is logged once per call site and NOT added (the
 // draw goes on without the extra retain). A live argument has its class name logged the first time that class is seen, so
 // uploads name the object. The checks cannot see a freed block whose memory is intact (malloc still reports it); they
 // catch the scribbled or unmapped ones. The caller is the return address, reported as the nearest symbol.
 // Takes the raw pointer: an id parameter would be retained by ARC before the checks run, which faults on the very
 // objects being tested for.
-// The class test is a pointer compare against the runtime's own class list (objc_getClassList, plus each class's metaclass),
-// never a dereference of the candidate and never dladdr: dladdr does not answer for every real class address (the oracle
-// on a Rosetta x86_64 build refused NSObject), and a guard that refuses live objects would break every draw. A class not
-// in the list is looked for again once (the list is rebuilt) before the argument is refused, so a class registered after
-// the first build is accepted.
-static os_unfair_lock gClsLk = OS_UNFAIR_LOCK_INIT;
-static uintptr_t *gClsList; static unsigned gClsN;
-static int nvmtl_cls_cmp(const void *a, const void *b) { uintptr_t x = *(const uintptr_t *)a, y = *(const uintptr_t *)b; return x < y ? -1 : x > y; }
-static BOOL nvmtl_cls_find(uintptr_t cp) {
-    os_unfair_lock_lock(&gClsLk);
-    BOOL f = gClsList && bsearch(&cp, gClsList, gClsN, sizeof(uintptr_t), nvmtl_cls_cmp) != NULL;
-    os_unfair_lock_unlock(&gClsLk); return f;
+// The class test never enumerates the runtime's class list: objc_getClassList realizes every class in the process, and in
+// Messages that runs a Swift class initializer (StickerKit) on the render-encoder queue, which crashed the app at launch.
+// The class pointer is instead checked to be aligned and to point at readable memory whose own class word (the
+// metaclass) is readable too. That is read with vm_read_overwrite, so a scribbled or unmapped pointer fails the test
+// instead of faulting, and nothing is dereferenced directly.
+static BOOL nvmtl_cls_known(uintptr_t cp) {
+    if (!cp || (cp & 7)) return NO;
+    uintptr_t isa = 0; vm_size_t got = 0;
+    if (vm_read_overwrite(mach_task_self(), (vm_address_t)cp, sizeof isa, (vm_address_t)&isa, &got) != KERN_SUCCESS || got != sizeof isa) return NO;
+    // a class's own isa may carry the runtime's flag bits (non-pointer isa): the metaclass is the masked address
+    // (x86_64 ISA_MASK). Refusing a flagged isa would refuse live objects, and a refused argument loses its retain.
+    isa &= 0x00007ffffffffff8ULL;
+    if (!isa) return NO;
+    uintptr_t meta = 0;
+    if (vm_read_overwrite(mach_task_self(), (vm_address_t)isa, sizeof meta, (vm_address_t)&meta, &got) != KERN_SUCCESS || got != sizeof meta) return NO;
+    return YES;
 }
-static void nvmtl_cls_rebuild(void) {
-    int n = objc_getClassList(NULL, 0); if (n <= 0) return;
-    int cap = n + 256;
-    uintptr_t *raw = malloc(sizeof(uintptr_t) * cap), *all = malloc(sizeof(uintptr_t) * cap * 2);
-    if (!raw || !all) { free(raw); free(all); return; }
-    n = objc_getClassList((__unsafe_unretained Class *)(void *)raw, cap); if (n > cap) n = cap;
-    unsigned m = 0;
-    for (int i = 0; i < n; i++) { all[m++] = raw[i]; all[m++] = (uintptr_t)(__bridge void *)object_getClass((__bridge id)(void *)raw[i]); }
-    qsort(all, m, sizeof(uintptr_t), nvmtl_cls_cmp);
-    os_unfair_lock_lock(&gClsLk); uintptr_t *old = gClsList; gClsList = all; gClsN = m; os_unfair_lock_unlock(&gClsLk);
-    free(old); free(raw);
-}
-static BOOL nvmtl_cls_known(uintptr_t cp) { if (nvmtl_cls_find(cp)) return YES; nvmtl_cls_rebuild(); return nvmtl_cls_find(cp); }
 static BOOL nvmtl_resset_arg_ok(const void *op, void *ret) {
     const uintptr_t p = (uintptr_t)op;
     const char *why = NULL; uintptr_t cp = 0;

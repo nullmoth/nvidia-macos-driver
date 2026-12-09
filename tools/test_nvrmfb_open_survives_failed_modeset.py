@@ -75,14 +75,9 @@ arm("  and says so in the log", "the boot mode set failed -- opening anyway" in 
 arm("  and does not announce a hot-plugged display it never lit", "bad_notified=0" in out and "good_notified=1" in out, out)
 arm("  nor publish its audio properties", "bad_audio=0" in out, out)
 
-# the base file can be named directly where the tree has no git history (a build host's copy)
-base_file = os.environ.get("NVRMFB_BASE_SRC")
-old = (subprocess.CompletedProcess([], 0, pathlib.Path(base_file).read_text(), "") if base_file else
-       subprocess.run(["git", "-C", str(ROOT), "show", f"v2.8.1:{SRC}"], capture_output=True, text=True))
-if old.returncode == 0:
-    o = run(old.stdout)
-    arm("negative control: 2.8.1's enableController fails the open on a failed mode set", "bad=0xe00002bc" in o, o)
-else:
-    arm("negative control: 2.8.1's nvrm-fb.cpp is readable", False, old.stderr)
+# (the commit before the fix is no longer in the history, so the control is today's source with the fix taken out: enableController returns an error again when the boot mode set failed)
+cur = (ROOT / SRC).read_text()
+o = run(cur.replace("    if (!ok) FBLOG(", "    if (!ok) return (IOReturn)0xe00002bc;\n    if (!ok) FBLOG(", 1))
+arm("negative control: an enableController that fails the open on a failed mode set is caught", "bad=0xe00002bc" in o, o)
 print(f"{fails} failed")
 sys.exit(1 if fails else 0)

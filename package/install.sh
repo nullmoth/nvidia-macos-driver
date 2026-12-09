@@ -206,7 +206,11 @@ CARD=""; for i in $NV_IDS; do case " $(echo $SUPPORTED_IDS) " in *" $i "*) CARD=
 # Every device id from 1E00 up is Turing or newer (TU102 is 1E02; Volta and older sit below it), which RM drives through GSP.
 # The list above names the GeForce/RTX ids measured so far; a Quadro T1200 laptop (1FBC) was refused as "older".
 [ -n "$CARD" ] || for i in $NV_IDS; do case $i in *[!0-9A-F]*|"") ;; *) [ $((16#$i)) -ge $((16#1E00)) ] && CARD=$i;; esac; done
-[ -n "$CARD" ] || die "this NVIDIA card (device $(echo $NV_IDS)) is not supported by the NullMoth driver: it needs a Turing, RTX 20, or newer card (GTX 16, RTX 20 and later). Kepler, Maxwell and Pascal cards (GTX 600 to 10 series, TITAN X/Xp/V) are not supported by this installer, see docs/CARD-SUPPORT.md (experimental separate paths: docs/KEPLER.md, docs/MAXWELL-PASCAL.md). macOS installs and runs on the firmware framebuffer: the desktop and apps work, with no graphics acceleration, and no changes were made"
+# A refused card is told which 1401 kit fits it (the same device ranges 1401 uses to offer the kit).
+kit_for_old() { local i n; for i in $NV_IDS; do case $i in *[!0-9A-F]*|"") continue;; esac; n=$((16#$i))
+  if [ $n -ge $((16#0FC0)) ] && [ $n -le $((16#103F)) ] || [ $n -ge $((16#1180)) ] && [ $n -le $((16#12FF)) ]; then echo "NVIDIA Kepler"; return; fi
+  if [ $n -ge $((16#1340)) ] && [ $n -le $((16#1D7F)) ]; then echo "NVIDIA Maxwell / Pascal"; return; fi; done; }
+[ -n "$CARD" ] || { k=$(kit_for_old); die "this NVIDIA card (device $(echo $NV_IDS)) is older than the driver supports: it needs a Turing card or newer (GTX 16, RTX 20 and later).${k:+ In 1401, use Older graphics card drivers > $k (test) instead.} macOS still runs on the firmware framebuffer without graphics acceleration; no changes were made"; }
 ok "macOS $v, x86_64, NVIDIA GPU present"
 fi
 

@@ -30,11 +30,10 @@ def held(src):
 new = held((R / SRC).read_text())
 arm("the unlocked wait is still in pageoff (the check looked at the right function)", new is not None)
 arm("the resource and the accelerator are held before the lock is released, until the function returns", new is True)
-old = subprocess.run(["git", "-C", str(R), "show", f"406d9824:{SRC}"], capture_output=True, text=True)
-if old.returncode == 0:
-    arm("control: the earlier source released the lock with nothing held", held(old.stdout) is False)
-else:
-    arm("control: the earlier source is readable", False, old.stderr)
+# (the commit before the fix is no longer in the history, so the control is today's source with the fix taken out: the resource is no longer retained before the unlock)
+cur = (R / SRC).read_text()
+arm("control: a page-off that unlocks with the resource not held is caught",
+    "retain(); holdRes.o = this;" in cur and held(cur.replace("retain(); holdRes.o = this;", "")) is False)
 src = (R / SRC).read_text()
 arm("the switch stays off by default and only root can turn it on", "&gPoUnlocked, 0," in src and "static int gPoUnlocked" in src or "gPoUnlocked = 0" in src)
 print("FAILED" if fails else "PASS"); sys.exit(1 if fails else 0)

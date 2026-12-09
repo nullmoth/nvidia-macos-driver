@@ -9,13 +9,19 @@ ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
 SRC = "kexts/NVRM/os-xnu.cpp"
 
 
+# every slot that is filled is filled through this call
+INSERT = r"nv_xnu_map_publish\(&nv_xnu_maps\[i\], [^;]*\);"
+
+
 def problems(text):
     out = []
     m = re.search(r"#define NV_XNU_MAX_MAPS (\d+)", text)
     if not m or int(m.group(1)) < 8192:
         out.append("table smaller than 8192 entries")
     # every insert into the table must raise the high-water mark
-    for ins in re.finditer(r"nv_xnu_maps\[i\] = \{ (?!NULL, NULL, NULL)[^}]*\};", text):
+    if not re.search(INSERT, text):
+        out.append("no insert into the table found (the check would pass on nothing)")
+    for ins in re.finditer(INSERT, text):
         after = text[ins.end():ins.end() + 200]
         if "nv_xnu_maps_high" not in after.split("return")[0]:
             out.append("an insert does not raise the high-water mark: " + ins.group(0)[:60])
@@ -41,8 +47,13 @@ class MapTable(unittest.TestCase):
             self.assertEqual(problems(f.read()), [])
 
     def test_negative_control_the_previous_source_fails(self):
-        old = subprocess.run(["git", "-C", ROOT, "show", "b6b25a9f^:" + SRC], capture_output=True, text=True, check=True).stdout
-        found = problems(old)
+        # (the commit before the fix is no longer in the history, so the control is today's source with the fix taken out: a 1024-entry table whose first insert does not raise the mark)
+        with open(os.path.join(ROOT, SRC)) as f:
+            text = f.read()
+        text = re.sub(r"#define NV_XNU_MAX_MAPS \d+", "#define NV_XNU_MAX_MAPS 1024", text)
+        ins = re.search(INSERT, text)
+        tail = text[ins.end():ins.end() + 200]
+        found = problems(text[:ins.end()] + tail.replace("nv_xnu_maps_high", "nv_xnu_maps_other") + text[ins.end() + 200:])
         self.assertIn("table smaller than 8192 entries", found)
         self.assertTrue(any("does not raise" in p for p in found), found)
 

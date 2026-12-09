@@ -22,9 +22,12 @@ while read -r sha name; do
   [ -n "$name" ] || continue
   dst="$OUT/$name"
   if [ ! -f "$dst" ]; then
-    # gitlab rate-limits bursts (HTTP 429); retry with back-off rather than give up on the first refusal
+    # NullMoth's mirror keeps each pinned file under its SHA-256; GitLab, which rate-limits bursts (HTTP 429),
+    # is the fallback, retried with back-off
     ok=0
-    for wait in 0 5 15 30; do
+    if curl -sS -f -L --connect-timeout 15 --max-time 120 -o "$dst.part" "https://nullmothsystems.com/mirror/$sha" 2>/dev/null \
+      && [ "$(shasum -a 256 "$dst.part" | awk '{print $1}')" = "$sha" ]; then ok=1; else rm -f "$dst.part"; fi
+    [ "$ok" = 1 ] || for wait in 0 5 15 30; do
       [ "$wait" -gt 0 ] && sleep "$wait"
       if curl -sS -f -L -A generic-client -o "$dst.part" "$BASE/$name"; then ok=1; break; fi
     done

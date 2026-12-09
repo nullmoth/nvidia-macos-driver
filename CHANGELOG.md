@@ -1,5 +1,16 @@
 # Changelog
 
+## 3.4
+
+### Fixed
+- Metal plugin: Messages and other apps that load many Objective-C classes no longer crash at launch. The plugin no longer lists every class in the process, and its class check reads the class pointer safely (#708).
+- A Kepler or Maxwell/Pascal card refused by the installer is told which 1401 kit fits it.
+- The uninstaller logs whether the app or the boot-menu tool started the removal.
+- The video encoder library is named @rpath/libnvencvt.dylib; the 3.3 build carried a build folder in it.
+- Legacy kits are archived as root:wheel.
+- Navi 22/24 kit: firmware comes from NullMoth's mirror first, checked by SHA-256, with GitLab as the fallback.
+- AMD's firmware licence ships with the driver (licenses/AMD-amdgpu-firmware-LICENSE.txt) for the kits that download amdgpu firmware.
+
 ## 3.3
 
 ### New

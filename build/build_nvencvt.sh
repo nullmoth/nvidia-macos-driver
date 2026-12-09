@@ -30,7 +30,7 @@ ssh "$H" "set -e; cd $HDR
     [ -s webkit-spi/\$f ] || curl -fsSL -o webkit-spi/\$f https://raw.githubusercontent.com/WebKit/WebKit/3bfbc200370710495ffa440abdd31b943c83ad7a/Source/ThirdParty/libwebrtc/Source/webrtc/webkit_sdk/WebKit/\$f
   done"
 ssh "$H" "cd $R/src && xcrun clang -arch x86_64 -mmacosx-version-min=15.0 -O2 -Wall -fvisibility=hidden -dynamiclib -DNVENC_VERSION='\"$VER\"' \
-  -o ../out/libnvencvt.dylib vt/nvencvt.c vt/nvencvt_dec.c src/*.c -I src -I $HDR/webkit-spi \
+  -install_name @rpath/libnvencvt.dylib -o ../out/libnvencvt.dylib vt/nvencvt.c vt/nvencvt_dec.c src/*.c -I src -I $HDR/webkit-spi \
   -I $HDR/ogkm/src/common/sdk/nvidia/inc -I $HDR/ogkm/src/nvidia/arch/nvalloc/unix/include -I $HDR/ogd/classes/video \
   -Werror=unguarded-availability-new \
   -framework IOKit -framework CoreFoundation -framework CoreMedia -framework CoreVideo -framework VideoToolbox \
@@ -39,6 +39,8 @@ ssh "$H" "cd $R/src && xcrun clang -arch x86_64 -mmacosx-version-min=15.0 -O2 -W
 mkdir -p "$OUT"
 scp -q "$H:$R/out/libnvencvt.dylib" "$H:$R/out/build.err" "$OUT/"
 bash "$HERE/build/warn_ceiling.sh" nvencvt "$(grep -c ': warning:' "$OUT/build.err" || true)" "$OUT/build.err" || exit 4
+# the library's own name: without -install_name it was the build Mac's output path (3.3 shipped one)
+[ "$(otool -D "$OUT/libnvencvt.dylib" | tail -1)" = @rpath/libnvencvt.dylib ] || { echo "STOP: install name is not @rpath/libnvencvt.dylib"; exit 1; }
 minos=$(vtool -show-build "$OUT/libnvencvt.dylib" | awk '/minos/{print $2; exit}')
 [ "$minos" = 15.0 ] || { echo "STOP: minos $minos, not 15.0"; exit 1; }
 # only the four entry points leave the library: the plugin looks up two, VideoToolbox is handed the other two
