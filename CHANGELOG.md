@@ -1,5 +1,10 @@
 # Changelog
 
+## 3.4.1
+
+### Fixed
+- The 1401 Mac app adds a missing experimental GPU driver to the EFI itself, and puts AMFIPass.kext after Lilu.kext, instead of stopping. The driver itself is unchanged from 3.4.
+
 ## 3.4
 
 ### Fixed
