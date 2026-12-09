@@ -147,6 +147,7 @@ jobs:
           strip -S "$D"
           install_name_tool -id @rpath/libnvmtl_translate.dylib "$D"
           codesign -f -s - "$D"
+          file "$D" | grep -q "x86_64"
           vtool -show-build "$D" | grep -q "minos 15.0"
           shasum -a 256 "$D"
       - uses: actions/upload-artifact@v4
@@ -154,21 +155,25 @@ jobs:
 
   nvk:
     if: ${{ !inputs.only_plugin && !inputs.fast_v8 && !inputs.fast_v9 && !inputs.only_nvrmfb && !inputs.fast_v13 }}
-    runs-on: macos-15-intel
-    timeout-minutes: 45
+    runs-on: macos-15
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
         with: { fetch-depth: 0 }
-      - name: Pick Xcode and install NVK build tools
+      - name: Pick Xcode and install NVK build tools (arm64 host -> x86_64 cross)
         run: |
           X=$(ls -d /Applications/Xcode_*.app | sort -V | tail -1); echo "using $X"
           sudo xcode-select -s "$X/Contents/Developer"
-          export PATH="/usr/local/bin:$HOME/.cargo/bin:$PATH"
-          HOMEBREW_NO_AUTO_UPDATE=1 brew install ninja glslang llvm spirv-llvm-translator cbindgen bindgen pkg-config
+          export PATH="/opt/homebrew/bin:/usr/local/bin:$HOME/.cargo/bin:$PATH"
+          HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK=1 HOMEBREW_NO_INSTALL_CLEANUP=1 brew install ninja glslang llvm spirv-llvm-translator cbindgen bindgen pkg-config
           python3 -m venv "$GITHUB_WORKSPACE/pyvenv"
           "$GITHUB_WORKSPACE/pyvenv/bin/pip" install --quiet --upgrade pip
           "$GITHUB_WORKSPACE/pyvenv/bin/pip" install --quiet meson mako pyyaml packaging
-          if command -v rustup >/dev/null 2>&1; then rustup target add x86_64-apple-darwin || true; fi
+          if ! command -v rustup >/dev/null 2>&1; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain stable
+            export PATH="$HOME/.cargo/bin:$PATH"
+          fi
+          rustup target add x86_64-apple-darwin
           mkdir -p "$GITHUB_WORKSPACE/sysroot/lib/pkgconfig"
           cat > "$GITHUB_WORKSPACE/sysroot/lib/pkgconfig/zlib.pc" <<'EOF'
           prefix=/usr
@@ -192,11 +197,11 @@ jobs:
             | tar --strip-components=1 -xz -C "$GITHUB_WORKSPACE/ogkm-610"
       - name: Build nitro-perf libvulkan_nouveau.dylib
         run: |
-          export PATH="/usr/local/bin:$HOME/.cargo/bin:$PATH"
+          export PATH="/opt/homebrew/bin:/usr/local/bin:$HOME/.cargo/bin:$PATH"
           LLVM_PREFIX=$(brew --prefix llvm)
           SPIRV_PREFIX=$(brew --prefix spirv-llvm-translator)
           SDK=$(xcrun --sdk macosx --show-sdk-path)
-          export NVK_PATH="$GITHUB_WORKSPACE/pyvenv/bin:$LLVM_PREFIX/bin:$SPIRV_PREFIX/bin:$HOME/.cargo/bin:/usr/local/bin"
+          export NVK_PATH="$GITHUB_WORKSPACE/pyvenv/bin:$LLVM_PREFIX/bin:$SPIRV_PREFIX/bin:$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin"
           export PKG_CONFIG_PATH="$SPIRV_PREFIX/lib/pkgconfig:$LLVM_PREFIX/lib/pkgconfig"
           export LIBCLANG_PATH="$LLVM_PREFIX/lib"
           export NVK_SYSROOT="$GITHUB_WORKSPACE/sysroot"
@@ -213,6 +218,7 @@ jobs:
           D="$GITHUB_WORKSPACE/out/libvulkan_nouveau.dylib"
           codesign -f -s - "$D"
           otool -L "$D" | grep -qE '/usr/local/|/opt/homebrew/' && { echo "STOP: Homebrew dep"; exit 5; } || true
+          file "$D" | grep -q "x86_64"
           vtool -show-build "$D" | grep -q "minos 15.0"
           shasum -a 256 "$D"
       - uses: actions/upload-artifact@v4
