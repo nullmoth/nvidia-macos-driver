@@ -1,0 +1,211 @@
+--- a/src/nouveau/vulkan/nvkmd/nvrm/nvkmd_nvrm.h
++++ b/src/nouveau/vulkan/nvkmd/nvrm/nvkmd_nvrm.h
+@@ -274,7 +274,9 @@
+ void nvkmd_nvrm_wait_block(int64_t waited_ns, unsigned n, const uint32_t *slot, const uint32_t *gen, const uint64_t *want);
+ int64_t nvrm_xnu_wait_event(int fd, uint32_t seen, uint32_t timeout_us);
+ bool nvkmd_nvrm_defer(struct nvkmd_dev *dev, void (*fn)(void *), void *arg);
++size_t nvkmd_nvrm_reap_deferred_count(void);
+ void nvkmd_nvrm_reap_deferred(void);
++bool nvkmd_nvrm_drain_deferred(struct nvkmd_dev *dev, struct vk_object_base *log_obj);
+ /* G-SUB (b79), nvkmd_nvrm_sync.c */
+ void nvkmd_nvrm_sync_add_pending(struct vk_sync *sync, uint64_t value,
+                                  uint32_t slot, uint32_t gen, uint64_t seq);   /* caller holds the mutex */
+--- a/src/nouveau/vulkan/nvkmd/nvrm/nvkmd_nvrm_ctx.c
++++ b/src/nouveau/vulkan/nvkmd/nvrm/nvkmd_nvrm_ctx.c
+@@ -463,11 +463,11 @@
+    return done;
+ }
+ 
+-void
+-nvkmd_nvrm_reap_deferred(void)
++size_t
++nvkmd_nvrm_reap_deferred_count(void)
+ {
+    if (__atomic_load_n(&nvrm_deferred_head, __ATOMIC_RELAXED) == NULL)
+-      return;
++      return 0;
+    struct nvrm_deferred *ready = NULL;
+    pthread_mutex_lock(&nvkmd_nvrm_gsub_mtx);
+    for (struct nvrm_deferred **pp = &nvrm_deferred_head; *pp != NULL;) {
+@@ -485,13 +485,93 @@
+       }
+    }
+    pthread_mutex_unlock(&nvkmd_nvrm_gsub_mtx);
+-   while (ready != NULL) {   // RM frees outside the lock
++   size_t count = 0;
++   while (ready != NULL) {
+       struct nvrm_deferred *d = ready;
+       ready = d->next;
+       d->fn(d->arg);
+       free(d);
+       nvkmd_nvrm_gsub_count(NVRM_GS_REAPED);
++      count++;
++   }
++   return count;
++}
++
++void
++nvkmd_nvrm_reap_deferred(void)
++{
++   (void)nvkmd_nvrm_reap_deferred_count();
++}
++
++bool
++nvkmd_nvrm_drain_deferred(struct nvkmd_dev *dev, struct vk_object_base *log_obj)
++{
++   if (nvkmd_nvrm_reap_deferred_count() > 0)
++      return true;
++   if (__atomic_load_n(&nvrm_deferred_head, __ATOMIC_RELAXED) == NULL)
++      return false;
++   uint32_t wslot[NVRM_CTX_MAX], wgen[NVRM_CTX_MAX];
++   uint64_t wseq[NVRM_CTX_MAX];
++   unsigned nw = 0;
++   uint64_t max_seq[NVRM_CTX_MAX] = { 0 };
++   uint32_t slot_gen[NVRM_CTX_MAX] = { 0 };
++   pthread_mutex_lock(&nvkmd_nvrm_gsub_mtx);
++   for (struct nvrm_deferred *d = nvrm_deferred_head; d != NULL; d = d->next) {
++      for (unsigned i = 0; i < NVRM_CTX_MAX; i++) {
++         if (d->seq[i] == 0)
++            continue;
++         const struct nvkmd_nvrm_slot *s = &nvkmd_nvrm_slots[i];
++         if (s->ctx == NULL || s->dev != dev || s->gen != d->gen[i])
++            continue;
++         if (__atomic_load_n(s->sem, __ATOMIC_ACQUIRE) >= d->seq[i])
++            continue;
++         if (d->seq[i] > max_seq[i]) {
++            max_seq[i] = d->seq[i];
++            slot_gen[i] = d->gen[i];
++         }
++      }
+    }
++   pthread_mutex_unlock(&nvkmd_nvrm_gsub_mtx);
++   for (unsigned i = 0; i < NVRM_CTX_MAX; i++) {
++      if (max_seq[i] != 0) {
++         wslot[nw] = i;
++         wgen[nw] = slot_gen[i];
++         wseq[nw] = max_seq[i];
++         nw++;
++      }
++   }
++   if (nw == 0)
++      return nvkmd_nvrm_reap_deferred_count() > 0;
++   const int64_t t0 = os_time_get_nano();
++   const long flush_ms = nvkmd_nvrm_flush_timeout_ms();
++   const int64_t limit_ns = (int64_t)(flush_ms > 2000 ? 2000 : flush_ms) * 1000000LL;
++   for (;;) {
++      bool all_done = true;
++      pthread_mutex_lock(&nvkmd_nvrm_gsub_mtx);
++      for (unsigned k = 0; k < nw; k++) {
++         if (!nvkmd_nvrm_seq_done(wslot[k], wgen[k], wseq[k])) {
++            all_done = false;
++            break;
++         }
++      }
++      pthread_mutex_unlock(&nvkmd_nvrm_gsub_mtx);
++      if (all_done)
++         break;
++      bool faulted = false;
++      for (unsigned k = 0; k < nw; k++) {
++         if (nvkmd_nvrm_slot_health(wslot[k], wgen[k], log_obj) != VK_SUCCESS) {
++            faulted = true;
++            break;
++         }
++      }
++      if (faulted)
++         break;
++      const int64_t waited = os_time_get_nano() - t0;
++      if (waited >= limit_ns)
++         break;
++      nvkmd_nvrm_wait_block(waited, nw, wslot, wgen, wseq);
++   }
++   return nvkmd_nvrm_reap_deferred_count() > 0;
+ }
+ 
+ /* Block until this channel's semaphore reaches seq: fault = fatal at once, no progress for NVRM_FLUSH_TIMEOUT_MS =
+--- a/src/nouveau/vulkan/nvkmd/nvrm/nvkmd_nvrm_mem.c
++++ b/src/nouveau/vulkan/nvkmd/nvrm/nvkmd_nvrm_mem.c
+@@ -48,6 +48,17 @@
+    return on;
+ }
+ 
++static bool
++nvrm_vram_spill_on(void)
++{
++   static int on = -1;
++   if (on < 0) {
++      const char *e = nvmtl_cfg_getenv("NVK_VRAM_SPILL");
++      on = (e && e[0] != '\0' && e[0] != '0') ? 1 : 0;
++   }
++   return on == 1;
++}
++
+ /* item 7 share: the import record, staged by the plugin on the thread that then calls vkAllocateMemory. */
+ static __thread struct nvmtl_nvk_share nvrm_import_staged;
+ static __thread bool nvrm_import_is_staged;
+@@ -193,6 +204,8 @@
+    enum nvkmd_va_flags va_flags = NVKMD_VA_GART;
+ 
+ 	bool isSystemMem = (flags & NVKMD_MEM_GART) != 0;
++	const uint64_t orig_size_B = size_B;
++	const uint64_t orig_va_align_B = va_align_B;
+ 	/* nvk-nvbig: a big-page VRAM allocation is a whole number of 64 KB pages, and the GPU mapping of the whole
+ 	 * allocation starts on a 64 KB VA boundary, as on NVIDIA's driver (NV610-MAP.md:249-255). */
+ 	uint64_t nvbig_va_align_B = va_align_B;
+@@ -286,6 +299,46 @@
+ 
+ 	NvHandle hMemoryPhys = 0;
++   const NV_MEMORY_ALLOCATION_PARAMS params_in = params;
+    NV_STATUS nvRes = nvRmApiAlloc(&rm, pdev->hDevice, &hMemoryPhys, hClass, &params);
++   if (nvRes == NV_ERR_NO_MEMORY && !isSystemMem && pte_kind != 0x8) {
++      if (nvkmd_nvrm_reap_deferred_count() > 0) {
++         hMemoryPhys = 0;
++         params = params_in;
++         nvRes = nvRmApiAlloc(&rm, pdev->hDevice, &hMemoryPhys, hClass, &params);
++      }
++      if (nvRes == NV_ERR_NO_MEMORY && nvkmd_nvrm_drain_deferred(_dev, log_obj)) {
++         hMemoryPhys = 0;
++         params = params_in;
++         nvRes = nvRmApiAlloc(&rm, pdev->hDevice, &hMemoryPhys, hClass, &params);
++      }
++      if (nvRes == NV_ERR_NO_MEMORY && pte_kind == 0 && !(flags & NVKMD_MEM_SHARED) && nvrm_vram_spill_on()) {
++         NV_MEMORY_ALLOCATION_PARAMS sys_params = {
++            .owner = pdev->hClient,
++            .type = NVOS32_TYPE_IMAGE,
++            .flags = (align_B != 0) ? NVOS32_ALLOC_FLAGS_ALIGNMENT_FORCE : 0,
++            .attr = DRF_DEF(OS32, _ATTR, _PAGE_SIZE, _4KB) |
++                    DRF_DEF(OS32, _ATTR, _LOCATION, _PCI) |
++                    DRF_DEF(OS32, _ATTR, _COHERENCY, _CACHED),
++            .size = orig_size_B,
++            .alignment = align_B,
++         };
++         if (flags & NVK69_MEM_GPU_CACHED)
++            sys_params.attr2 |= DRF_DEF(OS32, _ATTR2, _GPU_CACHEABLE, _YES);
++         hMemoryPhys = 0;
++         nvRes = nvRmApiAlloc(&rm, pdev->hDevice, &hMemoryPhys, NV01_MEMORY_SYSTEM, &sys_params);
++         if (nvRes == NV_OK) {
++            flags &= ~(NVKMD_MEM_LOCAL | NVKMD_MEM_VRAM | NVKMD_MEM_BAR);
++            flags |= NVKMD_MEM_GART;
++            size_B = orig_size_B;
++            nvbig_va_align_B = orig_va_align_B;
++            static uint64_t spilled_count;
++            uint64_t n = __atomic_add_fetch(&spilled_count, 1, __ATOMIC_RELAXED);
++            if (n == 1 || ((n & 0xffu) == 0 && nvkmd_nvrm_diag_on()))
++               fprintf(stderr, "nvrm: VRAM full, spilled alloc #%llu (%llu KB) to system memory\n",
++                       (unsigned long long)n, (unsigned long long)(orig_size_B >> 10));
++         }
++      }
++   }
+    if (nvRes != NV_OK) {
+       fprintf(stderr, "[!] nvRes: %#x\n", nvRes);
+       /* NVMTL apps-rmreason: the RM status rides back in the VkResult's message, not only on a stderr nobody reads */
+@@ -442,6 +495,10 @@
+     * Ampere and later (GA100 rule) already map these directly, so the flag only states what they do. */
+    const NvU32 map_flags_os33 = mem->isSystemMem ? (1u << 15) : 0;
+    NV_STATUS nvRes = nvRmApiMapMemory(&rm, pdev->hSubdevice, mem->hMemoryPhys, 0, mem->base.size_B, mem->isSystemMem, map_flags_os33, mapping);
++   if (nvRes == NV_ERR_NO_MEMORY && !mem->isSystemMem && nvkmd_nvrm_drain_deferred(_mem->dev, log_obj)) {
++      memset(mapping, 0, sizeof(*mapping));
++      nvRes = nvRmApiMapMemory(&rm, pdev->hSubdevice, mem->hMemoryPhys, 0, mem->base.size_B, mem->isSystemMem, map_flags_os33, mapping);
++   }
+    if (nvRes != NV_OK) {
+       fprintf(stderr, "[!] nvRes: %#x\n", nvRes);
+       free(mapping);
