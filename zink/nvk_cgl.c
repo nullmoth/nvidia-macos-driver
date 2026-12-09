@@ -70,6 +70,7 @@ static struct nvk_cgl_bridge *quarantined_bridges;
 static struct native_cleanup *native_cleanups;
 static struct native_cleanup *native_quarantine;
 static _Atomic unsigned generation;
+static _Atomic bool any_iosurfaces;
 static _Thread_local unsigned thread_generation;
 static _Thread_local struct nvk_cgl_bridge *thread_bridge;
 static _Thread_local const char *last_error;
@@ -166,7 +167,7 @@ static int native_viewport(void *engine, void *caller, GLint x, GLint y,
 
 static struct nvk_cgl_bridge *bridge_for_context(void *engine, CGLContextObj context)
 {
-   unsigned current_generation = atomic_load(&generation);
+   unsigned current_generation = atomic_load_explicit(&generation, memory_order_acquire);
    if (thread_generation != current_generation || !thread_bridge ||
        thread_bridge->context != context || thread_bridge->engine != engine) {
       pthread_mutex_lock(&bridges_lock);
@@ -198,6 +199,7 @@ static struct nvk_cgl_bridge *bridge_for_context(void *engine, CGLContextObj con
     * surface still exposes its backing dimensions through this public CGL
     * parameter, so check it at the frame boundary as a fallback. */
    if (thread_bridge->automatic && !pending &&
+       __builtin_expect(atomic_load_explicit(&thread_bridge->backing_check_due, memory_order_relaxed), 0) &&
        atomic_exchange_explicit(&thread_bridge->backing_check_due, false, memory_order_relaxed)) {
       GLint surface[2] = {0, 0};
       if (CGLGetParameter(thread_bridge->context, kCGLCPSurfaceBackingSize, surface) == kCGLNoError &&
@@ -271,13 +273,15 @@ static void flush_front_buffer(struct nvk_cgl_bridge *b)
    nvk_zink_end_front_flush(b->zink, presented);
 }
 
-static int prepare_iosurface_flush(struct nvk_cgl_bridge *b)
+static inline int prepare_iosurface_flush(struct nvk_cgl_bridge *b)
 {
+   if (__builtin_expect(!atomic_load_explicit(&any_iosurfaces, memory_order_relaxed), 1)) return 1;
    return nvk_zink_flush_iosurfaces(b->zink) || fail("IOSurface GPU publication failed");
 }
 
-static void refresh_iosurface_bindings(struct nvk_cgl_bridge *b, GLenum target, int framebuffer)
+static inline void refresh_iosurface_bindings(struct nvk_cgl_bridge *b, GLenum target, int framebuffer)
 {
+   if (__builtin_expect(!atomic_load_explicit(&any_iosurfaces, memory_order_relaxed), 1)) return;
    if (!nvk_zink_refresh_iosurfaces(b->zink,target,framebuffer))
       fail("IOSurface GPU refresh failed");
 }
@@ -468,6 +472,7 @@ static int iosurface_integer(void *engine, unsigned parameter, const int *values
    if (bridge_current(engine)) {
       IOSurfaceRef surface=IOSurfaceLookup((uint32_t)values[0]);
       if (surface) {
+         atomic_store_explicit(&any_iosurfaces, true, memory_order_release);
          result=nvk_zink_bind_iosurface(b->zink,(unsigned)values[1],(unsigned)values[2],
             values[3],values[4],(unsigned)values[5],(unsigned)values[6],surface,(unsigned)values[7]);
          CFRelease(surface);
@@ -958,10 +963,15 @@ static int present_drawable(CGLContextObj context)
    if (b->native_present) {
       uint32_t vendor = 0, device = 0;
       if (!nvk_zink_device_info(b->zink, &vendor, &device)) return fail("Native presentation requires an NVK device");
+      bool can_skip = b->double_buffer && !b->flushing_front;
+      GLint interval = 1;
+      CGLGetParameter(context, kCGLCPSwapInterval, &interval);
+      const char *mailbox = getenv("NULLMOTH_PRESENT_MAILBOX");
+      bool async_eligible = can_skip && interval == 0 && (!mailbox || strcmp(mailbox, "0") != 0);
       void *frame = NULL; IOSurfaceRef surface = NULL;
       int acquired = nvk_native_acquire(context, vendor, device, b->width, b->height, opaque_drawable(context),
-                                        b->double_buffer && !b->flushing_front, &frame, &surface);
-      if (acquired == NVK_NATIVE_SKIPPED) return nvk_zink_swap(b->zink);
+                                        can_skip, &frame, &surface);
+      if (acquired == NVK_NATIVE_SKIPPED) return nvk_zink_swap_deferred(b->zink, 0);
       if (acquired == 2) return 2; /* Main-thread setup/resize or minimized window. */
       if (acquired != 1) {
          if (acquired == NVK_NATIVE_NO_VIEW) {
@@ -980,7 +990,14 @@ static int present_drawable(CGLContextObj context)
          /* Early Cocoa swaps may precede setView/update. Keep auto eligible
           * for native presentation once that view is attached. */
       } else {
-      int copied = nvk_zink_present_native(b->zink, surface, opaque_drawable(context));
+      int opaque = opaque_drawable(context);
+      if (async_eligible) {
+         int queued = nvk_zink_present_native_async(b->zink, surface, opaque, frame,
+                                                    nvk_native_publish, nvk_native_release);
+         if (queued == 1) return nvk_zink_swap_deferred(b->zink, 1);
+         if (queued < 0) return fail("Native NVK completion uncertain; drawable quarantined");
+      }
+      int copied = nvk_zink_present_native(b->zink, surface, opaque);
       if (copied < 0) {
          /* The retained frame pins the drawable while uncertain GPU work can
           * still reference its pages. The Zink share group is quarantined. */

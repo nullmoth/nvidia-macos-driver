@@ -43,6 +43,19 @@ before a frame is published. Set `NULLMOTH_PRESENT_MAILBOX=0` to restore
 blocking drawable acquisition. For Finder launches, use
 `launchctl setenv NULLMOTH_PRESENT_MAILBOX 0`, then relaunch the app.
 
+With VSync off, a background thread waits for the GPU copy and publishes the
+frame while the application records the next one. The next presented frame
+waits for that copy, so a busy copy does not drop frames. Swaps that find no
+ready drawable submit their rendering in batches, every 16 skipped frames by
+default (`NVKZINK_SKIP_FLUSH_EVERY=<frames>`, `0` submits only with a
+presented frame). `NVKZINK_ASYNC_PRESENT=0` copies on the application thread.
+`NVKZINK_MAILBOX_MIN_US=<microseconds>` presents at most one VSync-off frame per
+interval; it is off by default because skipped frames are not shown later.
+Mesa's glthread is off by default. `mesa_glthread=1` or `NVKZINK_GLTHREAD=1`
+enables it for single-context games; it breaks Chromium and Electron shader
+compilation across shared contexts. `NVKZINK_NO_ERROR=1` creates Mesa
+no-error contexts.
+
 Window swaps also accept a non-current context, as Apple's `CGLFlushDrawable`
 and Cocoa `flushBuffer` do. The bridge locks and temporarily binds that context,
 presents its GPU-rendered image, and restores the caller's CGL and Mesa bindings.

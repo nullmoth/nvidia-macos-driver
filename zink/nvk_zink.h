@@ -27,6 +27,7 @@ struct nvk_zink_context *nvk_zink_create_drawable_profile(unsigned width, unsign
                                                           int double_buffer, int legacy,
                                                           int has_alpha);
 int nvk_zink_swap(struct nvk_zink_context *ctx);
+int nvk_zink_swap_deferred(struct nvk_zink_context *ctx, int already_flushed);
 /* Consume Mesa's dirty-front notification after glFlush/glFinish return.
  * While active, presentation copies FRONT without rotating double buffers.
  * End with presented=0 to retry a failed native handoff on the next flush.
@@ -69,6 +70,11 @@ void nvk_zink_set_present_observer(nvk_zink_present_observer);
  * the drawable, stop using this share group, and do not publish its contents. */
 int nvk_zink_device_info(struct nvk_zink_context *, uint32_t *vendor, uint32_t *device);
 int nvk_zink_present_native(struct nvk_zink_context *, IOSurfaceRef, int opaque);
+typedef int (*nvk_zink_publish_fn)(void *frame);
+typedef void (*nvk_zink_release_fn)(void *frame);
+int nvk_zink_present_native_async(struct nvk_zink_context *, IOSurfaceRef, int opaque,
+                                  void *frame, nvk_zink_publish_fn publish,
+                                  nvk_zink_release_fn release);
 /* Two reusable GPU presentation slots. Import maps IOSurface pages through
  * VK_EXT_external_memory_host; begin blits/copies on the GPU and submits a
  * fence. Wait must complete before another API reads the surface. The caller

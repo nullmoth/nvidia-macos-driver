@@ -13,11 +13,14 @@
 #include "zink/zink_public.h"
 #include "state_tracker/st_atom.h"
 #include "state_tracker/st_cb_bitmap.h"
+#include "state_tracker/st_cb_flush.h"
 #include "state_tracker/st_util.h"
 #include "main/state.h"
 #include "main/context.h"
+#include "main/glthread.h"
 #include <limits.h>
 #include <pthread.h>
+#include <pthread/qos.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -26,9 +29,111 @@ static uint32_t next_drawable_id;
 static pthread_mutex_t screen_lock = PTHREAD_MUTEX_INITIALIZER;
 static struct nvk_zink_screen *process_screen;
 
+static bool parse_bool_env(const char *value, bool fallback)
+{
+   if (!value || !*value) return fallback;
+   if (!strcmp(value, "1") || !strcmp(value, "true") || !strcmp(value, "TRUE") ||
+       !strcmp(value, "yes") || !strcmp(value, "on")) return true;
+   if (!strcmp(value, "0") || !strcmp(value, "false") || !strcmp(value, "FALSE") ||
+       !strcmp(value, "no") || !strcmp(value, "off")) return false;
+   return fallback;
+}
+
+static bool glthread_requested(void)
+{
+   const char *v = getenv("mesa_glthread");
+   if (v && *v) return parse_bool_env(v, false);
+   v = getenv("NVKZINK_GLTHREAD");
+   return parse_bool_env(v, false);
+}
+
+static bool async_present_enabled(void)
+{
+   return parse_bool_env(getenv("NVKZINK_ASYNC_PRESENT"), true);
+}
+
+static void set_background_context(struct st_context *st,
+                                   struct util_queue_monitoring *queue_info)
+{
+   (void)st;
+   (void)queue_info;
+}
+
+static unsigned skip_flush_interval(void)
+{
+   const char *v = getenv("NVKZINK_SKIP_FLUSH_EVERY");
+   if (!v || !*v) return 16;
+   char *end = NULL;
+   unsigned long n = strtoul(v, &end, 10);
+   return end != v ? (unsigned)n : 16;
+}
+
+static void *async_present_main(void *arg)
+{
+   struct nvk_zink_context *ctx = arg;
+   struct pipe_screen *screen = ctx->screen->fscreen.screen;
+   pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+   for (;;) {
+      struct nvk_async_present_job job = {0};
+      pthread_mutex_lock(&ctx->async_lock);
+      while (!ctx->async_job.pending && !ctx->async_stop)
+         pthread_cond_wait(&ctx->async_cond, &ctx->async_lock);
+      if (!ctx->async_job.pending && ctx->async_stop) {
+         pthread_mutex_unlock(&ctx->async_lock);
+         break;
+      }
+      job = ctx->async_job;
+      memset(&ctx->async_job, 0, sizeof(ctx->async_job));
+      pthread_mutex_unlock(&ctx->async_lock);
+
+      bool ok = !p_atomic_read(&ctx->screen->uncertain) && job.fence &&
+                screen->fence_finish(screen, NULL, job.fence, 5000000000ull);
+      if (job.fence) screen->fence_reference(screen, &job.fence, NULL);
+      if (!ok) {
+         p_atomic_set(&ctx->screen->uncertain, 1);
+         fprintf(stderr, "NVK Zink: asynchronous completion uncertain; share group quarantined\n");
+      } else {
+         int copied = nvk_zink_copy_vram(screen, job.image, job.surface);
+         if (copied < 0) {
+            p_atomic_set(&ctx->screen->uncertain, 1);
+         } else {
+            if (copied > 0 && job.publish) job.publish(job.frame);
+            if (job.release) job.release(job.frame);
+            CFRelease(job.surface);
+            pipe_resource_reference(&job.image, NULL);
+         }
+      }
+
+      pthread_mutex_lock(&ctx->async_lock);
+      p_atomic_set(&ctx->async_busy, 0);
+      pthread_cond_broadcast(&ctx->async_done);
+      pthread_mutex_unlock(&ctx->async_lock);
+   }
+   return NULL;
+}
+
+static void async_present_drain(struct nvk_zink_context *ctx, bool stop)
+{
+   if (!ctx || !ctx->async_started) return;
+   pthread_mutex_lock(&ctx->async_lock);
+   while (p_atomic_read(&ctx->async_busy) || ctx->async_job.pending)
+      pthread_cond_wait(&ctx->async_done, &ctx->async_lock);
+   if (stop) {
+      ctx->async_stop = true;
+      pthread_cond_signal(&ctx->async_cond);
+   }
+   pthread_mutex_unlock(&ctx->async_lock);
+   if (stop) {
+      pthread_join(ctx->async_thread, NULL);
+      ctx->async_started = false;
+      ctx->async_stop = false;
+   }
+}
+
 static bool finish(struct nvk_zink_context *ctx)
 {
    if (p_atomic_read(&ctx->screen->uncertain)) return false;
+   _mesa_glthread_finish(ctx->st->ctx);
    struct pipe_screen *screen = ctx->screen->fscreen.screen;
    struct pipe_fence_handle *fence = NULL;
    st_context_flush(ctx->st, 0, &fence, NULL, NULL);
@@ -47,7 +152,10 @@ static bool finish(struct nvk_zink_context *ctx)
  * own fence; waiting for the same frame again here serializes the CPU. */
 static void submit(struct nvk_zink_context *ctx)
 {
-   st_context_flush(ctx->st, 0, NULL, NULL, NULL);
+   _mesa_glthread_finish(ctx->st->ctx);
+   st_flush_bitmap_cache(ctx->st);
+   FLUSH_VERTICES(ctx->st->ctx, 0, 0);
+   st_flush(ctx->st, NULL, PIPE_FLUSH_ASYNC | PIPE_FLUSH_END_OF_FRAME);
 }
 
 static bool flush_front(struct st_context *st, struct pipe_frontend_drawable *drawable,
@@ -66,8 +174,9 @@ static bool flush_front(struct st_context *st, struct pipe_frontend_drawable *dr
 NVK_EXPORT int nvk_zink_begin_front_flush(struct nvk_zink_context *ctx)
 {
    if (!ctx || st_api_get_current() != ctx->st || !ctx->front_flush_pending ||
-       ctx->front_flush_active || p_atomic_read(&ctx->screen->uncertain) ||
-       _mesa_inside_begin_end(ctx->st->ctx)) return 0;
+       ctx->front_flush_active || p_atomic_read(&ctx->screen->uncertain)) return 0;
+   _mesa_glthread_finish(ctx->st->ctx);
+   if (_mesa_inside_begin_end(ctx->st->ctx)) return 0;
    ctx->front_flush_pending = false;
    ctx->front_flush_active = true;
    return 1;
@@ -151,6 +260,7 @@ nvk_zink_create_drawable_profile(unsigned width, unsigned height, struct nvk_zin
          struct nvk_zink_screen *screen = calloc(1,sizeof(*screen));
          if (screen) {
             screen->fscreen.screen = zink_create_screen(NULL,NULL);
+            screen->fscreen.set_background_context = set_background_context;
             if (!screen->fscreen.screen) { free(screen); screen = NULL; }
          }
          process_screen = screen;
@@ -179,13 +289,20 @@ nvk_zink_create_drawable_profile(unsigned width, unsigned height, struct nvk_zin
    attrs.major = legacy ? 2 : 4;
    attrs.minor = 1;
    attrs.visual = ctx->visual;
+   if (parse_bool_env(getenv("NVKZINK_NO_ERROR"), false))
+      attrs.flags |= ST_CONTEXT_FLAG_NO_ERROR;
    enum st_context_error error;
+   pthread_mutex_init(&ctx->async_lock, NULL);
+   pthread_cond_init(&ctx->async_cond, NULL);
+   pthread_cond_init(&ctx->async_done, NULL);
    pthread_mutex_lock(&screen_lock);
    ctx->st = st_api_create_context(&ctx->screen->fscreen, &attrs, &error, share ? share->st : NULL);
    pthread_mutex_unlock(&screen_lock);
    if (!ctx->st) { nvk_zink_destroy(ctx); return NULL; }
    ctx->st->frontend_context = ctx;
    if (!nvk_iosurface_group_init(ctx, share)) { nvk_zink_destroy(ctx); return NULL; }
+   if (glthread_requested())
+      _mesa_glthread_init(ctx->st->ctx);
    return ctx;
 }
 
@@ -202,7 +319,9 @@ NVK_EXPORT int nvk_zink_make_current(struct nvk_zink_context *ctx)
     * frontend on every call needlessly validates/refcounts its framebuffers.
     * Drawable stamp changes are still handled by Mesa's draw validation.
     */
-   if (ctx && st_api_get_current() == ctx->st) return 1;
+   struct st_context *prev = st_api_get_current();
+   if (ctx && prev == ctx->st) return 1;
+   if (prev) _mesa_glthread_finish(prev->ctx);
    return ctx ? st_api_make_current(ctx->st, &ctx->drawable, &ctx->drawable)
               : st_api_make_current(NULL, NULL, NULL);
 }
@@ -211,16 +330,23 @@ NVK_EXPORT void nvk_zink_destroy(struct nvk_zink_context *ctx)
 {
    if (!ctx || p_atomic_read(&ctx->screen->uncertain)) return;
    if (ctx->st) {
+      _mesa_glthread_finish(ctx->st->ctx);
       if (!nvk_iosurface_group_release(ctx)) return;
       nvk_zink_present_release(ctx);
+      async_present_drain(ctx, true);
       if (p_atomic_read(&ctx->screen->uncertain)) return;
       if (st_api_get_current() == ctx->st) nvk_zink_make_current(NULL);
       pipe_resource_reference(&ctx->iosurface_staging, NULL);
       st_destroy_context(ctx->st);
+   } else {
+      async_present_drain(ctx, true);
    }
    st_api_destroy_drawable(&ctx->drawable);
    for (unsigned i = 0; i < ST_ATTACHMENT_COUNT; ++i)
       pipe_resource_reference(&ctx->attachments[i], NULL);
+   pthread_cond_destroy(&ctx->async_done);
+   pthread_cond_destroy(&ctx->async_cond);
+   pthread_mutex_destroy(&ctx->async_lock);
    p_atomic_dec(&ctx->screen->refs);
    free(ctx);
 }
@@ -241,10 +367,8 @@ NVK_EXPORT int nvk_zink_resize(struct nvk_zink_context *ctx, unsigned width, uns
    return 1;
 }
 
-NVK_EXPORT int nvk_zink_swap(struct nvk_zink_context *ctx)
+static void rotate_attachments(struct nvk_zink_context *ctx)
 {
-   if (!ctx || st_api_get_current() != ctx->st) return 0;
-   submit(ctx);
    if (ctx->double_buffer && !ctx->front_flush_active) {
       struct pipe_resource *front = ctx->attachments[ST_ATTACHMENT_FRONT_LEFT];
       ctx->attachments[ST_ATTACHMENT_FRONT_LEFT] = ctx->attachments[ST_ATTACHMENT_BACK_LEFT];
@@ -256,6 +380,33 @@ NVK_EXPORT int nvk_zink_swap(struct nvk_zink_context *ctx)
       st_context_invalidate_state(ctx->st, ST_INVALIDATE_FB_STATE);
    }
    ctx->front_flush_pending = false;
+}
+
+NVK_EXPORT int nvk_zink_swap(struct nvk_zink_context *ctx)
+{
+   if (!ctx || st_api_get_current() != ctx->st) return 0;
+   submit(ctx);
+   ctx->skipped_since_flush = 0;
+   rotate_attachments(ctx);
+   return 1;
+}
+
+NVK_EXPORT int nvk_zink_swap_deferred(struct nvk_zink_context *ctx, int already_flushed)
+{
+   if (!ctx || st_api_get_current() != ctx->st) return 0;
+   _mesa_glthread_finish(ctx->st->ctx);
+   if (already_flushed) {
+      ctx->skipped_since_flush = 0;
+   } else {
+      unsigned interval = skip_flush_interval();
+      if (interval && ++ctx->skipped_since_flush >= interval) {
+         st_flush_bitmap_cache(ctx->st);
+         FLUSH_VERTICES(ctx->st->ctx, 0, 0);
+         st_flush(ctx->st, NULL, PIPE_FLUSH_ASYNC | PIPE_FLUSH_END_OF_FRAME);
+         ctx->skipped_since_flush = 0;
+      }
+   }
+   rotate_attachments(ctx);
    return 1;
 }
 
@@ -275,6 +426,7 @@ NVK_EXPORT int nvk_zink_present_wait(struct nvk_zink_context *ctx, unsigned slot
 NVK_EXPORT void nvk_zink_present_release(struct nvk_zink_context *ctx)
 {
    if (!ctx) return;
+   async_present_drain(ctx, false);
    /* Drain even when this Mesa context is not current (GLD teardown). The
     * imports retain the surface while NVK can still access its pinned pages. */
    if (!finish(ctx)) return;
@@ -334,28 +486,44 @@ NVK_EXPORT int nvk_zink_present_import(struct nvk_zink_context *ctx, unsigned sl
    return 1;
 }
 
+static pthread_once_t blit_procs_once = PTHREAD_ONCE_INIT;
+static void (*blit_get_iv)(GLenum, GLint *);
+static void (*blit_bind_fb)(GLenum, GLuint);
+static void (*blit_read_buf)(GLenum);
+
+static void init_blit_procs(void)
+{
+   blit_get_iv = (void *)_mesa_glapi_get_proc_address("glGetIntegerv");
+   blit_bind_fb = (void *)_mesa_glapi_get_proc_address("glBindFramebuffer");
+   blit_read_buf = (void *)_mesa_glapi_get_proc_address("glReadBuffer");
+}
+
 static int blit_default(struct nvk_zink_context *ctx, struct pipe_resource *image,
                          int bottom_up, int opaque)
 {
+   _mesa_glthread_finish(ctx->st->ctx);
    /* Validate the default drawable, including a newly resized or rotated
     * attachment, even if a shaderpack leaves its own read FBO bound. */
-   void (*get)(GLenum, GLint *) = (void *)_mesa_glapi_get_proc_address("glGetIntegerv");
-   void (*bindfb)(GLenum, GLuint) = (void *)_mesa_glapi_get_proc_address("glBindFramebuffer");
-   void (*readbuf)(GLenum) = (void *)_mesa_glapi_get_proc_address("glReadBuffer");
-   void (*flush)(void) = (void *)_mesa_glapi_get_proc_address("glFlush");
-   flush();
-   GLint saved_fb, saved_read;
-   get(GL_READ_FRAMEBUFFER_BINDING, &saved_fb);
-   bindfb(GL_READ_FRAMEBUFFER, 0);
-   get(GL_READ_BUFFER, &saved_read);
+   pthread_once(&blit_procs_once, init_blit_procs);
+   st_flush_bitmap_cache(ctx->st);
+   FLUSH_VERTICES(ctx->st->ctx, 0, 0);
+   GLint saved_fb = 0, saved_read = 0;
+   blit_get_iv(GL_READ_FRAMEBUFFER_BINDING, &saved_fb);
+   bool changed_fb = saved_fb != 0;
+   if (changed_fb) blit_bind_fb(GL_READ_FRAMEBUFFER, 0);
+   blit_get_iv(GL_READ_BUFFER, &saved_read);
    bool back = ctx->double_buffer && !ctx->front_flush_active;
-   readbuf(back ? GL_BACK : GL_FRONT);
+   GLenum want_read = back ? GL_BACK : GL_FRONT;
+   bool changed_read = (GLenum)saved_read != want_read;
+   if (changed_read) blit_read_buf(want_read);
+   if (changed_fb || changed_read) _mesa_glthread_finish(ctx->st->ctx);
    _mesa_update_state(ctx->st->ctx);
    ST_PIPELINE_UPDATE_FB_STATE_MASK(mask);
    st_validate_state(ctx->st, mask);
    st_flush_bitmap_cache(ctx->st);
-   readbuf(saved_read);
-   bindfb(GL_READ_FRAMEBUFFER, saved_fb);
+   if (changed_read) blit_read_buf(saved_read);
+   if (changed_fb) blit_bind_fb(GL_READ_FRAMEBUFFER, saved_fb);
+   if (changed_fb || changed_read) _mesa_glthread_finish(ctx->st->ctx);
    struct pipe_resource *src = ctx->attachments[back ?
       ST_ATTACHMENT_BACK_LEFT : ST_ATTACHMENT_FRONT_LEFT];
    if (!src) return 0;
@@ -459,10 +627,61 @@ NVK_EXPORT int nvk_zink_device_info(struct nvk_zink_context *ctx, uint32_t *vend
    return 1;
 }
 
+NVK_EXPORT int nvk_zink_present_native_async(struct nvk_zink_context *ctx, IOSurfaceRef surface,
+                                             int opaque, void *frame,
+                                             nvk_zink_publish_fn publish,
+                                             nvk_zink_release_fn release)
+{
+   if (!ctx || !surface || !frame || st_api_get_current() != ctx->st ||
+       IOSurfaceGetWidth(surface) != ctx->width || IOSurfaceGetHeight(surface) != ctx->height)
+      return 0;
+   if (p_atomic_read(&ctx->screen->uncertain)) return -1;
+   if (!async_present_enabled() || nvk_zink_has_present_observer()) return 0;
+   async_present_drain(ctx, false);
+   if (p_atomic_read(&ctx->screen->uncertain)) return -1;
+
+   if (!ctx->async_started) {
+      if (pthread_create(&ctx->async_thread, NULL, async_present_main, ctx) != 0)
+         return 0;
+      ctx->async_started = true;
+   }
+   struct pipe_resource templ = {.target = PIPE_TEXTURE_2D, .format = PIPE_FORMAT_B8G8R8A8_UNORM,
+      .width0 = ctx->width, .height0 = ctx->height, .depth0 = 1, .array_size = 1,
+      .bind = PIPE_BIND_RENDER_TARGET | PIPE_BIND_SAMPLER_VIEW};
+   if (!ctx->native_image)
+      ctx->native_image = ctx->screen->fscreen.screen->resource_create(ctx->screen->fscreen.screen, &templ);
+   struct pipe_resource *image = ctx->native_image;
+   if (!image) return 0;
+   if (!blit_default(ctx, image, 0, opaque)) return 0;
+
+   struct pipe_fence_handle *fence = NULL;
+   st_context_flush(ctx->st, ST_FLUSH_END_OF_FRAME, &fence, NULL, NULL);
+   if (!fence) {
+      p_atomic_set(&ctx->screen->uncertain, 1);
+      return -1;
+   }
+   struct pipe_resource *retained_image = NULL;
+   pipe_resource_reference(&retained_image, image);
+   pthread_mutex_lock(&ctx->async_lock);
+   ctx->async_job.pending = true;
+   ctx->async_job.image = retained_image;
+   ctx->async_job.fence = fence;
+   ctx->async_job.surface = (IOSurfaceRef)CFRetain(surface);
+   ctx->async_job.frame = frame;
+   ctx->async_job.publish = publish;
+   ctx->async_job.release = release;
+   p_atomic_set(&ctx->async_busy, 1);
+   pthread_cond_signal(&ctx->async_cond);
+   pthread_mutex_unlock(&ctx->async_lock);
+   return 1;
+}
+
 NVK_EXPORT int nvk_zink_present_native(struct nvk_zink_context *ctx, IOSurfaceRef surface, int opaque)
 {
    if (!ctx || !surface || st_api_get_current() != ctx->st || p_atomic_read(&ctx->screen->uncertain) ||
        IOSurfaceGetWidth(surface) != ctx->width || IOSurfaceGetHeight(surface) != ctx->height) return 0;
+   async_present_drain(ctx, false);
+   if (p_atomic_read(&ctx->screen->uncertain)) return -1;
    struct pipe_resource templ = {.target = PIPE_TEXTURE_2D, .format = PIPE_FORMAT_B8G8R8A8_UNORM,
       .width0 = ctx->width, .height0 = ctx->height, .depth0 = 1, .array_size = 1,
       .bind = PIPE_BIND_RENDER_TARGET | PIPE_BIND_SAMPLER_VIEW};
@@ -491,6 +710,7 @@ static int readback(struct nvk_zink_context *ctx, void *pixels,
        stride < (size_t)ctx->width * 4 || stride > SIZE_MAX / ctx->height ||
        size < stride * ctx->height ||
        (!top_first && (stride % 4 || stride / 4 > INT_MAX))) return 0;
+   _mesa_glthread_finish(ctx->st->ctx);
    /* Mesa's readback path validates drawable state and synchronizes Zink's
     * transfer. Raw texture_map on this frontend returned stale data on NVK.
     * Preserve the application's pack state and read framebuffer binding. */
