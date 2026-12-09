@@ -165,7 +165,12 @@ static void fake_properties2(VkPhysicalDevice physical,VkPhysicalDevicePropertie
    assert(out->pNext && ((VkBaseOutStructure *)out->pNext)->sType==VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_MEMORY_HOST_PROPERTIES_EXT);
    ((VkPhysicalDeviceExternalMemoryHostPropertiesEXT *)out->pNext)->minImportedHostPointerAlignment=host_import_alignment;
 }
-static VkResult fake_create_device(VkPhysicalDevice,const VkDeviceCreateInfo *,const VkAllocationCallbacks *,VkDevice *out) {
+static int fake_create_calls{};
+static VkResult fake_create_multi_queue_result=VK_SUCCESS;
+static VkResult fake_create_device(VkPhysicalDevice,const VkDeviceCreateInfo *info,const VkAllocationCallbacks *,VkDevice *out) {
+   fake_create_calls++;
+   if (fake_create_multi_queue_result!=VK_SUCCESS && info && info->queueCreateInfoCount && info->pQueueCreateInfos[0].queueCount>1)
+      return fake_create_multi_queue_result;
    *out=(VkDevice)(uintptr_t)0x100;return VK_SUCCESS;
 }
 static void fake_families(VkPhysicalDevice,uint32_t *count,VkQueueFamilyProperties *out) {
@@ -271,11 +276,11 @@ int main() { @autoreleasepool {
       std::vector<const char *> extensions{VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME};
       advertise_host_memory=true;const int before=host_property_queries;
       assert(!limited_bar_memory(m));enable_host_present(topology,extensions);
-      assert(!topology->host_present_alignment && host_property_queries==before && extensions.size()==1);
-      // Wine's headless device needs system pages even when BAR1 covers VRAM.
+      assert(topology->host_present_alignment==4096 && host_property_queries==before+1 && extensions.size()==2);
+      topology->host_present_alignment=0;extensions.resize(1);
       topology->present_from_host=true;
       enable_host_present(topology,extensions);
-      assert(topology->host_present_alignment==4096 && host_property_queries==before+1 && extensions.size()==2);
+      assert(topology->host_present_alignment==4096 && host_property_queries==before+2 && extensions.size()==2);
       topology->present_from_host=false;topology->host_present_alignment=0;extensions.resize(1);
       // The old limited-BAR layout has a small visible heap; the new one has
       // no visible VRAM type. Both permit the same presentation recovery.
@@ -322,6 +327,35 @@ int main() { @autoreleasepool {
       check_options(true,false,true);
       unsetenv(reuse_var);unsetenv(profile_var);unsetenv("NULLMOTH_MAILBOX_SYNC");
       puts("PASS device creation defaults, reuse opt-out, profiling and async mailbox opt-out");
+      float two_priorities[2]{1,1};
+      VkDeviceQueueCreateInfo expandedQueue=queueInfo;
+      expandedQueue.queueCount=2;expandedQueue.pQueuePriorities=two_priorities;
+      VkDeviceCreateInfo expandedInfo=deviceInfo;
+      expandedInfo.pQueueCreateInfos=&expandedQueue;
+      for (VkResult failure : {VK_ERROR_UNKNOWN,VK_ERROR_OUT_OF_DEVICE_MEMORY,VK_ERROR_TOO_MANY_OBJECTS}) {
+         auto retry_state=std::make_shared<Device>();
+         retry_state->swapchain=true;retry_state->private_copy_queue=true;retry_state->copy_index=1;
+         VkDevice created{};fake_create_calls=0;fake_create_multi_queue_result=failure;
+         assert(create_backend_device(p,i,&deviceInfo,expandedInfo,retry_state,true,nullptr,&created)==VK_SUCCESS);
+         assert(fake_create_calls==2 && created==(VkDevice)(uintptr_t)0x100);
+         assert(!retry_state->private_copy_queue && retry_state->copy_index==0);
+      }
+      {
+         auto retry_state=std::make_shared<Device>();
+         retry_state->swapchain=true;retry_state->private_copy_queue=true;retry_state->copy_index=1;
+         VkDevice created{};fake_create_calls=0;fake_create_multi_queue_result=VK_ERROR_EXTENSION_NOT_PRESENT;
+         assert(create_backend_device(p,i,&deviceInfo,expandedInfo,retry_state,true,nullptr,&created)==VK_ERROR_EXTENSION_NOT_PRESENT);
+         assert(fake_create_calls==1 && retry_state->private_copy_queue && retry_state->copy_index==1);
+      }
+      {
+         auto retry_state=std::make_shared<Device>();
+         retry_state->swapchain=true;retry_state->private_copy_queue=true;retry_state->copy_index=1;
+         VkDevice created{};fake_create_calls=0;fake_create_multi_queue_result=VK_ERROR_UNKNOWN;
+         assert(create_backend_device(p,i,&deviceInfo,expandedInfo,retry_state,false,nullptr,&created)==VK_ERROR_UNKNOWN);
+         assert(fake_create_calls==1 && retry_state->private_copy_queue && retry_state->copy_index==1);
+      }
+      fake_create_multi_queue_result=VK_SUCCESS;
+      puts("PASS private copy queue falls back to shared queue 0 on queue allocation failure");
    }
    VkPhysicalDeviceSurfaceInfo2KHR info{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SURFACE_INFO_2_KHR};info.surface=surface;
    VkSurfaceFormat2KHR format{VK_STRUCTURE_TYPE_SURFACE_FORMAT_2_KHR};format.surfaceFormat.format=VK_FORMAT_UNDEFINED;
@@ -438,6 +472,14 @@ int main() { @autoreleasepool {
       // Full BAR, unsupported host import and unrelated allocation errors
       // keep the original failure; only the precise limited-BAR refusal retries.
       assert(copy_frame(c,0,VK_NULL_HANDLE,consumed)==VK_ERROR_INVALID_EXTERNAL_HANDLE);
+      assert(wsi_present_error(VK_ERROR_INVALID_EXTERNAL_HANDLE)==VK_ERROR_OUT_OF_DATE_KHR);
+      assert(wsi_present_error(VK_ERROR_FORMAT_NOT_SUPPORTED)==VK_ERROR_OUT_OF_DATE_KHR);
+      assert(wsi_present_error(VK_ERROR_OUT_OF_DEVICE_MEMORY)==VK_ERROR_OUT_OF_DEVICE_MEMORY);
+      assert(wsi_present_error(VK_ERROR_DEVICE_LOST)==VK_ERROR_DEVICE_LOST);
+      c->present_error=VK_ERROR_INVALID_EXTERNAL_HANDLE;
+      uint32_t mapped_idx=0;
+      assert(acquire_image(d->raw,c->handle,0,semaphore,VK_NULL_HANDLE,&mapped_idx)==VK_ERROR_OUT_OF_DATE_KHR);
+      c->present_error=VK_SUCCESS;
       assert(host_imports==imports_before && surface_locks==locks_before);
       d->host_present_alignment=64;fd_import_result=VK_ERROR_OUT_OF_DEVICE_MEMORY;
       assert(copy_frame(c,0,VK_NULL_HANDLE,consumed)==VK_ERROR_OUT_OF_DEVICE_MEMORY);
