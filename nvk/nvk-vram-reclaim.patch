@@ -151,17 +151,20 @@
  	/* nvk-nvbig: a big-page VRAM allocation is a whole number of 64 KB pages, and the GPU mapping of the whole
  	 * allocation starts on a 64 KB VA boundary, as on NVIDIA's driver (NV610-MAP.md:249-255). */
  	uint64_t nvbig_va_align_B = va_align_B;
-@@ -286,6 +299,43 @@
+@@ -286,6 +299,46 @@
  
  	NvHandle hMemoryPhys = 0;
++   const NV_MEMORY_ALLOCATION_PARAMS params_in = params;
     NV_STATUS nvRes = nvRmApiAlloc(&rm, pdev->hDevice, &hMemoryPhys, hClass, &params);
 +   if (nvRes == NV_ERR_NO_MEMORY && !isSystemMem && pte_kind != 0x8) {
 +      if (nvkmd_nvrm_reap_deferred_count() > 0) {
 +         hMemoryPhys = 0;
++         params = params_in;
 +         nvRes = nvRmApiAlloc(&rm, pdev->hDevice, &hMemoryPhys, hClass, &params);
 +      }
 +      if (nvRes == NV_ERR_NO_MEMORY && nvkmd_nvrm_drain_deferred(_dev, log_obj)) {
 +         hMemoryPhys = 0;
++         params = params_in;
 +         nvRes = nvRmApiAlloc(&rm, pdev->hDevice, &hMemoryPhys, hClass, &params);
 +      }
 +      if (nvRes == NV_ERR_NO_MEMORY && pte_kind == 0 && !(flags & NVKMD_MEM_SHARED) && nvrm_vram_spill_on()) {
@@ -195,7 +198,7 @@
     if (nvRes != NV_OK) {
        fprintf(stderr, "[!] nvRes: %#x\n", nvRes);
        /* NVMTL apps-rmreason: the RM status rides back in the VkResult's message, not only on a stderr nobody reads */
-@@ -442,6 +492,10 @@
+@@ -442,6 +495,10 @@
      * Ampere and later (GA100 rule) already map these directly, so the flag only states what they do. */
     const NvU32 map_flags_os33 = mem->isSystemMem ? (1u << 15) : 0;
     NV_STATUS nvRes = nvRmApiMapMemory(&rm, pdev->hSubdevice, mem->hMemoryPhys, 0, mem->base.size_B, mem->isSystemMem, map_flags_os33, mapping);
