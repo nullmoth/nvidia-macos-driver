@@ -1,0 +1,238 @@
+--- a/src/nouveau/vulkan/nvkmd/nvrm/nvkmd_nvrm.h
++++ b/src/nouveau/vulkan/nvkmd/nvrm/nvkmd_nvrm.h
+@@ -7,6 +7,7 @@
+ 
+ #include <string.h>
+ #include "nvkmd/nvkmd.h"
++#include "util/simple_mtx.h"
+ #include "util/vma.h"
+ #include "vk_sync.h"
+ #include "nv_push.h"
+@@ -116,10 +117,21 @@
+                                      enum nvkmd_mem_flags flags,
+                                      struct nvkmd_mem **mem_out);
+ 
++struct nvkmd_nvrm_va_map {
++   uint64_t va_offset_B;
++   uint64_t range_B;
++   uint64_t mem_offset_B;
++   NvHandle hMemoryPhys;
++   NvU32 gpuMapFlags;
++};
++
+ struct nvkmd_nvrm_va {
+    struct nvkmd_va base;
+-   NvHandle hMemoryPhys;
+    NvHandle hMemoryVirt;
++   simple_mtx_t maps_lock;
++   struct nvkmd_nvrm_va_map *maps;
++   uint32_t map_count;
++   uint32_t map_cap;
+ };
+ 
+ NVKMD_DECL_SUBCLASS(va, nvrm);
+--- a/src/nouveau/vulkan/nvkmd/nvrm/nvkmd_nvrm_va.c
++++ b/src/nouveau/vulkan/nvkmd/nvrm/nvkmd_nvrm_va.c
+@@ -6,6 +6,7 @@
+ #include "nvkmd_nvrm.h"
+ 
+ #include "util/bitscan.h"
++#include "util/macros.h"
+ #include "util/u_memory.h"
+ #include "vk_log.h"
+ 
+@@ -42,6 +43,7 @@
+ 
+    assert((fixed_addr == 0) == !(flags & NVKMD_VA_ALLOC_FIXED));
+ 
++   simple_mtx_init(&va->maps_lock, mtx_plain);
+    va->base.ops = &nvkmd_nvrm_va_ops;
+    va->base.dev = &dev->base;
+    va->base.flags = flags;
+@@ -149,7 +151,119 @@
+ 
+    nvRmApiFree(&rm, va->hMemoryVirt);
+ 
++   simple_mtx_destroy(&va->maps_lock);
++   FREE(va->maps);
+    FREE(va);
++}
++
++static uint32_t
++nvkmd_nvrm_va_first_map_ending_after(const struct nvkmd_nvrm_va *va,
++                                     uint64_t va_offset_B)
++{
++   uint32_t lo = 0, hi = va->map_count;
++   while (lo < hi) {
++      const uint32_t mid = lo + (hi - lo) / 2;
++      const struct nvkmd_nvrm_va_map *m = &va->maps[mid];
++      if (m->va_offset_B + m->range_B <= va_offset_B)
++         lo = mid + 1;
++      else
++         hi = mid;
++   }
++   return lo;
++}
++
++static bool
++nvkmd_nvrm_va_reserve_maps(struct nvkmd_nvrm_va *va, uint32_t extra)
++{
++   if (va->map_count + extra <= va->map_cap)
++      return true;
++
++   uint32_t cap = MAX2(va->map_cap * 2, 8);
++   while (cap < va->map_count + extra)
++      cap *= 2;
++
++   struct nvkmd_nvrm_va_map *maps = realloc(va->maps, cap * sizeof(*maps));
++   if (maps == NULL)
++      return false;
++
++   va->maps = maps;
++   va->map_cap = cap;
++   return true;
++}
++
++static NV_STATUS
++nvkmd_nvrm_va_map_range(struct NvRmApi *rm, struct nvkmd_nvrm_pdev *pdev,
++                        struct nvkmd_nvrm_va *va,
++                        const struct nvkmd_nvrm_va_map *map)
++{
++   NvU64 dmaOffset = map->va_offset_B;
++   return nvRmApiMapMemoryDma(rm, pdev->hDevice, va->hMemoryVirt,
++                              map->hMemoryPhys, map->mem_offset_B,
++                              map->range_B, map->gpuMapFlags, &dmaOffset);
++}
++
++static VkResult
++nvkmd_nvrm_va_clear_range(struct NvRmApi *rm, struct nvkmd_nvrm_pdev *pdev,
++                          struct nvkmd_nvrm_va *va,
++                          struct vk_object_base *log_obj,
++                          uint64_t va_offset_B, uint64_t range_B)
++{
++   const uint64_t end_B = va_offset_B + range_B;
++   uint32_t i = nvkmd_nvrm_va_first_map_ending_after(va, va_offset_B);
++
++   while (i < va->map_count && va->maps[i].va_offset_B < end_B) {
++      const struct nvkmd_nvrm_va_map old = va->maps[i];
++      const uint64_t old_end_B = old.va_offset_B + old.range_B;
++
++      const bool has_head = old.va_offset_B < va_offset_B;
++      const bool has_tail = old_end_B > end_B;
++      if (!nvkmd_nvrm_va_reserve_maps(va, has_head && has_tail ? 1 : 0))
++         return vk_error(log_obj, VK_ERROR_OUT_OF_HOST_MEMORY);
++
++      const NV_STATUS nvRes =
++         nvRmApiUnmapMemoryDma(rm, pdev->hDevice, va->hMemoryVirt,
++                               old.hMemoryPhys, 0,
++                               va->base.addr + old.va_offset_B);
++
++      uint32_t keep = 0;
++      struct nvkmd_nvrm_va_map kept[2];
++      if (nvRes == NV_OK) {
++         if (has_head) {
++            kept[keep] = old;
++            kept[keep].range_B = va_offset_B - old.va_offset_B;
++            keep++;
++         }
++         if (has_tail) {
++            kept[keep] = old;
++            kept[keep].va_offset_B = end_B;
++            kept[keep].mem_offset_B = old.mem_offset_B + (end_B - old.va_offset_B);
++            kept[keep].range_B = old_end_B - end_B;
++            keep++;
++         }
++      }
++
++      memmove(&va->maps[i + keep], &va->maps[i + 1],
++              (va->map_count - i - 1) * sizeof(va->maps[0]));
++      va->map_count = va->map_count - 1 + keep;
++
++      for (uint32_t k = 0; k < keep; k++) {
++         const NV_STATUS remap = nvkmd_nvrm_va_map_range(rm, pdev, va, &kept[k]);
++         if (remap != NV_OK) {
++            va->map_count -= keep - k;
++            memmove(&va->maps[i + k], &va->maps[i + keep],
++                    (va->map_count - i - k) * sizeof(va->maps[0]));
++            return vk_errorf(log_obj, VK_ERROR_UNKNOWN,
++                             "nvRmApiMapMemoryDma(re-map %llu B at VA +%llu) -> NV_STATUS %#x",
++                             (unsigned long long)kept[k].range_B,
++                             (unsigned long long)kept[k].va_offset_B, remap);
++         }
++         va->maps[i + k] = kept[k];
++      }
++
++      i += keep;
++   }
++
++   return VK_SUCCESS;
+ }
+ 
+ static VkResult
+@@ -175,16 +289,41 @@
+    } else {
+       gpuMapFlags |= DRF_DEF(OS46, _FLAGS, _CACHE_SNOOP, _DISABLE);
+    }
+-   NvU64 dmaOffset = va_offset_B;
+-   NV_STATUS nvRes = nvRmApiMapMemoryDma(&rm, pdev->hDevice, va->hMemoryVirt, mem->hMemoryPhys, mem_offset_B, range_B, gpuMapFlags, &dmaOffset);
++
++   simple_mtx_lock(&va->maps_lock);
++
++   VkResult result = nvkmd_nvrm_va_clear_range(&rm, pdev, va, log_obj,
++                                               va_offset_B, range_B);
++   if (result == VK_SUCCESS && !nvkmd_nvrm_va_reserve_maps(va, 1))
++      result = vk_error(log_obj, VK_ERROR_OUT_OF_HOST_MEMORY);
++   if (result != VK_SUCCESS) {
++      simple_mtx_unlock(&va->maps_lock);
++      return result;
++   }
++
++   const struct nvkmd_nvrm_va_map map = {
++      .va_offset_B = va_offset_B,
++      .range_B = range_B,
++      .mem_offset_B = mem_offset_B,
++      .hMemoryPhys = mem->hMemoryPhys,
++      .gpuMapFlags = gpuMapFlags,
++   };
++   NV_STATUS nvRes = nvkmd_nvrm_va_map_range(&rm, pdev, va, &map);
+    if (nvRes != NV_OK) {
++      simple_mtx_unlock(&va->maps_lock);
+       fprintf(stderr, "[!] nvRes: %#x\n", nvRes);
+       /* NVMTL apps-rmreason: the RM status rides back in the VkResult's message, not only on a stderr nobody reads */
+       return vk_errorf(log_obj, VK_ERROR_UNKNOWN, "nvRmApiMapMemoryDma(%llu B at +%llu) -> NV_STATUS %#x",
+                        (unsigned long long)range_B, (unsigned long long)mem_offset_B, nvRes);
+    }
+ 
+-   va->hMemoryPhys = mem->hMemoryPhys;
++   const uint32_t at = nvkmd_nvrm_va_first_map_ending_after(va, va_offset_B);
++   memmove(&va->maps[at + 1], &va->maps[at],
++           (va->map_count - at) * sizeof(va->maps[0]));
++   va->maps[at] = map;
++   va->map_count++;
++
++   simple_mtx_unlock(&va->maps_lock);
+ 
+    return VK_SUCCESS;
+ }
+@@ -202,15 +341,12 @@
+    struct NvRmApi rm;
+    nvkmd_nvrm_dev_api_ctl(pdev, &rm);
+ 
+-   /* res3: RM unmaps by the mapping's ABSOLUTE GPU VA (WAS the relative va_offset_B, which named no mapping). */
+-   NV_STATUS nvRes = nvRmApiUnmapMemoryDma(&rm, pdev->hDevice, va->hMemoryVirt, va->hMemoryPhys, 0, va->base.addr + va_offset_B);
+-   if (nvRes != NV_OK)
+-      return vk_errorf(log_obj, VK_ERROR_UNKNOWN, "nvRmApiUnmapMemoryDma(VA %#llx) -> NV_STATUS %#x",
+-                       (unsigned long long)(va->base.addr + va_offset_B), nvRes);
+-
+-   va->hMemoryPhys = 0;
+-
+-   return VK_SUCCESS;
++   simple_mtx_lock(&va->maps_lock);
++   VkResult result = nvkmd_nvrm_va_clear_range(&rm, pdev, va, log_obj,
++                                               va_offset_B, range_B);
++   simple_mtx_unlock(&va->maps_lock);
++
++   return result;
+ }
+ 
+ const struct nvkmd_va_ops nvkmd_nvrm_va_ops = {

@@ -46,7 +46,7 @@ jobs:
             test_nv_rtd3_policy.py test_bar1_console_move.py test_hybrid_dmc.c \
             test_hybrid_resume.c test_hybrid_resume14.c test_hybrid_resume20.c \
             test_hybrid_tc.c test_hybrid_extmode.c test_hybrid_heads.c \
-            test_scanout_caps.py test_stream_uncached.py test_ws_mark_once.py \
+            test_scanout_caps.py test_stream_uncached.py test_ws_mark_once.py test_nvrm_va_rebind.py \
             test_yuv422_default.py test_yuv422.c test_copy_null_image.py test_utilization_hang.py \
             test_security_hardening.py test_submission_copies.py \
             test_air_analysis_cache.py test_windowserver_caches.py \

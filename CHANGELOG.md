@@ -11,6 +11,11 @@
   pinned copy. See [Local AI setup](docs/LOCAL-AI.md).
 - Programs started from the login window no longer inherit root's Mesa shader cache folder. Command-line Vulkan
   and CUDA tools had their shader disk cache disabled with "Permission denied".
+- Sparse (tiled) texture binding no longer ends in a GPU error. NVK's NVRM back end now records what is mapped
+  where in each virtual address range: a bind over an existing mapping unmaps it first, and an unbind unmaps
+  the memory that was actually mapped there. Games that stream textures through tiled resources, such as CONTROL
+  Resonant through vkd3d-proton, failed with `nvRes: 0x1f` and "device lost" before. New patch
+  `nvk/nvk-sparse-rebind.patch`.
 
 ## Fork integration of upstream 3.1 and 3.2 (unreleased)
 
