@@ -1,3 +1,32 @@
+## Fork changes after 3.3 (unreleased)
+
+- Zink's `GL_VERSION` carries a build identifier, so Chromium and CEF apps discard GPU caches from an earlier
+  driver build instead of showing a white window after an update, by GeekAudio
+  ([#22](https://github.com/HighDelay/nvidia-macos-driver-nvk/pull/22)).
+- The optional `nvk-upstream-nak.patch` applies again on Mesa 26.3.1, and NVK patches apply non-interactively
+  ([#23](https://github.com/HighDelay/nvidia-macos-driver-nvk/pull/23)).
+- The shader translator specializes `pow`/`powr` with constant exponents and routes more float math to native
+  instructions ([#24](https://github.com/HighDelay/nvidia-macos-driver-nvk/pull/24)).
+- Sparse (tiled) texture binding no longer ends in a GPU error. NVK's NVRM back end now records what is mapped
+  where in each virtual address range: a bind over an existing mapping unmaps it first, and an unbind unmaps
+  the memory that was actually mapped there. Games that stream textures through tiled resources, such as CONTROL
+  Resonant through vkd3d-proton, failed with `nvRes: 0x1f` and "device lost" before. New patch
+  `nvk/nvk-sparse-rebind.patch` ([#25](https://github.com/HighDelay/nvidia-macos-driver-nvk/pull/25)).
+- Zink copies VSync-off frames to the window on a background thread and submits skipped frames in batches.
+  Mesa glthread is available as an opt-in (`mesa_glthread=1`). See
+  [Zink OpenGL](docs/ZINK-OPENGL.md) ([#26](https://github.com/HighDelay/nvidia-macos-driver-nvk/pull/26)).
+- NVK carries upstream Mesa NAK fixes and NIR optimizations from November 2026 plus constant-exponent `pow`
+  and matrix-product reassociation (`nvk/nvk-upstream-nak-nov2026.patch`, `nvk/nvk-nir-nak-opt.patch`;
+  `NAK_NO_OPT_FPOW=1` disables the `pow` lowering)
+  ([#27](https://github.com/HighDelay/nvidia-macos-driver-nvk/pull/27)).
+- When VRAM is full, NVK first reclaims memory freed behind in-flight GPU work. Native Minecraft, Wine and Zink
+  then place further allocations in system memory instead of failing (`NVK_VRAM_SPILL=0` opts out), and their
+  swapchains recover from low-VRAM presentation errors (`nvk/nvk-vram-reclaim.patch`)
+  ([#28](https://github.com/HighDelay/nvidia-macos-driver-nvk/pull/28)).
+- NVRM frees a channel group on the GSP when its construction fails after the allocation call, so later
+  Metal, Vulkan and OpenGL devices are no longer refused with `NV_ERR_STATE_IN_USE`, backporting NVIDIA
+  open-gpu-kernel-modules#1398 ([#29](https://github.com/HighDelay/nvidia-macos-driver-nvk/pull/29)).
+
 ## Fork integration of upstream 3.3 (unreleased)
 
 - Integrate upstream 3.3's CUDA-over-NVK fixes, kernel security limits, SIP preflight, HDMI audio pin and NVRM
@@ -11,11 +40,6 @@
   pinned copy. See [Local AI setup](docs/LOCAL-AI.md).
 - Programs started from the login window no longer inherit root's Mesa shader cache folder. Command-line Vulkan
   and CUDA tools had their shader disk cache disabled with "Permission denied".
-- Sparse (tiled) texture binding no longer ends in a GPU error. NVK's NVRM back end now records what is mapped
-  where in each virtual address range: a bind over an existing mapping unmaps it first, and an unbind unmaps
-  the memory that was actually mapped there. Games that stream textures through tiled resources, such as CONTROL
-  Resonant through vkd3d-proton, failed with `nvRes: 0x1f` and "device lost" before. New patch
-  `nvk/nvk-sparse-rebind.patch`.
 
 ## Fork integration of upstream 3.1 and 3.2 (unreleased)
 
