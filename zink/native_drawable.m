@@ -18,7 +18,7 @@
 @property BOOL pending, opaque, displaySync, secondaryWindow;
 @property BOOL prefetchActive, prefetchPending;
 @property uint64_t generation;
-@property uint64_t lastAcquireNs;
+@property uint64_t nextAcquireNs;
 @property uint64_t minIntervalNs;
 @property(strong) id<CAMetalDrawable> readyDrawable;
 @end
@@ -31,19 +31,13 @@
 @implementation NVKZinkFrame
 @end
 
-static uint64_t mailbox_min_interval_ns(NSView *view)
+static uint64_t mailbox_min_interval_ns(void)
 {
-   const char *override = getenv("NVKZINK_MAILBOX_MIN_US");
-   if (override && *override) {
-      char *end = NULL;
-      unsigned long long us = strtoull(override, &end, 10);
-      if (end != override) return us * 1000ull;
-   }
-   NSInteger hz = view.window.screen.maximumFramesPerSecond;
-   if (hz <= 0) hz = NSScreen.mainScreen.maximumFramesPerSecond;
-   if (hz <= 0) hz = 120;
-   if (hz > 1000) hz = 1000;
-   return 1000000000ull / (uint64_t)hz;
+   const char *value = getenv("NVKZINK_MAILBOX_MIN_US");
+   if (!value || !*value) return 0;
+   char *end = NULL;
+   unsigned long long us = strtoull(value, &end, 10);
+   return end != value && us <= UINT64_MAX / 1000ull ? us * 1000ull : 0;
 }
 
 // Called under the target lock. Any running acquisition discards its result.
@@ -51,7 +45,7 @@ static void reset_prefetch(NVKZinkTarget *target)
 {
    ++target.generation;
    target.prefetchActive = NO;
-   target.lastAcquireNs = 0;
+   target.nextAcquireNs = 0;
    target.readyDrawable = nil;
 }
 
@@ -227,7 +221,7 @@ static void configure(NVKZinkTarget *target, uint32_t vendor, uint32_t deviceID,
       target.layer.frame = view.bounds;
       target.layer.contentsScale = view.wantsBestResolutionOpenGLSurface ? view.window.backingScaleFactor : 1;
       target.layer.drawableSize = CGSizeMake(width, height);
-      target.minIntervalNs = mailbox_min_interval_ns(view);
+      target.minIntervalNs = mailbox_min_interval_ns();
       target.deviceID = deviceID; target.width = width; target.height = height;
    }
 }
@@ -295,20 +289,23 @@ int nvk_native_acquire(CGLContextObj context, uint32_t vendor, uint32_t deviceID
                synchronous = NO;
                uint64_t minInterval = target.minIntervalNs;
                uint64_t now = minInterval ? clock_gettime_nsec_np(CLOCK_UPTIME_RAW) : 0;
-               if (minInterval && target.lastAcquireNs && now - target.lastAcquireNs < minInterval) {
+               if (minInterval && now < target.nextAcquireNs) {
                   if (!target.readyDrawable) prefetch_drawable(target, layer);
                   drawable = nil;
                } else {
                   drawable = target.readyDrawable;
                   target.readyDrawable = nil;
-                  if (drawable && minInterval) target.lastAcquireNs = now;
+                  if (drawable && minInterval) {
+                     uint64_t scheduled = target.nextAcquireNs + minInterval;
+                     target.nextAcquireNs = scheduled > now ? scheduled : now + minInterval;
+                  }
                   prefetch_drawable(target, layer);
                }
             } else if (prefetch) {
                // Qualify the first drawable synchronously after configuration.
                target.prefetchActive = YES;
                if (target.minIntervalNs)
-                  target.lastAcquireNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+                  target.nextAcquireNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) + target.minIntervalNs;
             } else if (target.prefetchActive) {
                reset_prefetch(target);
             }

@@ -148,6 +148,8 @@ static bool finish(struct nvk_zink_context *ctx)
    return true;
 }
 
+/* Submit rendering before rotating drawable attachments. Presentation has its
+ * own fence; waiting for the same frame again here serializes the CPU. */
 static void submit(struct nvk_zink_context *ctx)
 {
    _mesa_glthread_finish(ctx->st->ctx);
@@ -625,11 +627,6 @@ NVK_EXPORT int nvk_zink_device_info(struct nvk_zink_context *ctx, uint32_t *vend
    return 1;
 }
 
-NVK_EXPORT int nvk_zink_present_native_busy(struct nvk_zink_context *ctx)
-{
-   return ctx && p_atomic_read(&ctx->async_busy) != 0;
-}
-
 NVK_EXPORT int nvk_zink_present_native_async(struct nvk_zink_context *ctx, IOSurfaceRef surface,
                                              int opaque, void *frame,
                                              nvk_zink_publish_fn publish,
@@ -640,7 +637,8 @@ NVK_EXPORT int nvk_zink_present_native_async(struct nvk_zink_context *ctx, IOSur
       return 0;
    if (p_atomic_read(&ctx->screen->uncertain)) return -1;
    if (!async_present_enabled() || nvk_zink_has_present_observer()) return 0;
-   if (p_atomic_read(&ctx->async_busy)) return 2;
+   async_present_drain(ctx, false);
+   if (p_atomic_read(&ctx->screen->uncertain)) return -1;
 
    if (!ctx->async_started) {
       if (pthread_create(&ctx->async_thread, NULL, async_present_main, ctx) != 0)

@@ -968,8 +968,6 @@ static int present_drawable(CGLContextObj context)
       CGLGetParameter(context, kCGLCPSwapInterval, &interval);
       const char *mailbox = getenv("NULLMOTH_PRESENT_MAILBOX");
       bool async_eligible = can_skip && interval == 0 && (!mailbox || strcmp(mailbox, "0") != 0);
-      if (async_eligible && nvk_zink_present_native_busy(b->zink))
-         return nvk_zink_swap_deferred(b->zink, 0);
       void *frame = NULL; IOSurfaceRef surface = NULL;
       int acquired = nvk_native_acquire(context, vendor, device, b->width, b->height, opaque_drawable(context),
                                         can_skip, &frame, &surface);
@@ -997,7 +995,6 @@ static int present_drawable(CGLContextObj context)
          int queued = nvk_zink_present_native_async(b->zink, surface, opaque, frame,
                                                     nvk_native_publish, nvk_native_release);
          if (queued == 1) return nvk_zink_swap_deferred(b->zink, 1);
-         if (queued == 2) { nvk_native_release(frame); return nvk_zink_swap_deferred(b->zink, 0); }
          if (queued < 0) return fail("Native NVK completion uncertain; drawable quarantined");
       }
       int copied = nvk_zink_present_native(b->zink, surface, opaque);

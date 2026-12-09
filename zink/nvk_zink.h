@@ -75,7 +75,6 @@ typedef void (*nvk_zink_release_fn)(void *frame);
 int nvk_zink_present_native_async(struct nvk_zink_context *, IOSurfaceRef, int opaque,
                                   void *frame, nvk_zink_publish_fn publish,
                                   nvk_zink_release_fn release);
-int nvk_zink_present_native_busy(struct nvk_zink_context *);
 /* Two reusable GPU presentation slots. Import maps IOSurface pages through
  * VK_EXT_external_memory_host; begin blits/copies on the GPU and submits a
  * fence. Wait must complete before another API reads the surface. The caller
