@@ -1,0 +1,566 @@
+diff --git a/src/compiler/nir/nir_opt_algebraic.py b/src/compiler/nir/nir_opt_algebraic.py
+index 7736b87..d1e735d 100644
+--- a/src/compiler/nir/nir_opt_algebraic.py
++++ b/src/compiler/nir/nir_opt_algebraic.py
+@@ -688,6 +688,8 @@ optimizations.extend([
+     # Collapse non-zero right-shift into bitfield extract.
+     (('ushr@32', ('ubfe', a, '#b', '#c'), '#d(is_5lsb_not_zero)'),
+      ubfe_ubfe(a, b, c, d, 31)),
++    (('ishr@32', ('ubfe', a, '#b', '#c'), '#d(is_5lsb_not_zero)'),
++     ubfe_ubfe(a, b, c, d, 31)),
+ ])
+ 
+ for log2 in range(1, 7): # powers of two from 2 to 64
+@@ -768,6 +770,18 @@ optimizations.extend([
+    (('iand', ('ilt', a, b), ('ilt', b, a)), False),
+    (('iand', ('ult', a, b), ('ult', b, a)), False),
+ 
++   (('ixor', ('feq', a, b), ('fneu', a, b)), True),
++   (('ixor', ('flt', 'a(is_a_number)', 'b(is_a_number)'), ('fge', a, b)), True),
++   (('ixor', ('ieq', a, b), ('ine', a, b)), True),
++   (('ixor', ('ilt', a, b), ('ige', a, b)), True),
++   (('ixor', ('ult', a, b), ('uge', a, b)), True),
++
++   (('ior', ('feq', a, b), ('fneu', a, b)), True),
++   (('ior', ('flt', 'a(is_a_number)', 'b(is_a_number)'), ('fge', a, b)), True),
++   (('ior', ('ieq', a, b), ('ine', a, b)), True),
++   (('ior', ('ilt', a, b), ('ige', a, b)), True),
++   (('ior', ('ult', a, b), ('uge', a, b)), True),
++
+    (('ieq', 'a', ('inot', 'a')), False),
+    (('ine', 'a', ('inot', 'a')), True),
+ 
+@@ -997,6 +1011,7 @@ optimizations.extend([
+    (('bcsel', a, b, a), ('iand', a, b)),
+    (('bcsel', a, b, True), ('ior', ('inot', a), b)),
+    (('bcsel', a, False, b), ('iand', ('inot', a), b)),
++   (('bcsel', a, ('inot', 'b@1'), b), ('ixor', a, b)),
+    (('fmin', a, a), ('fcanonicalize', a)),
+    (('fmax', a, a), ('fcanonicalize', a)),
+    (('imin', a, a), a),
+@@ -2672,14 +2687,14 @@ optimizations.extend([
+    (('ubfe', a, b, 0), 0),
+    (('ibfe', a, b, 0), 0),
+ 
+-   (('ubfe', a, 0, '#b'), ('iand', a, ('ushr', 0xffffffff, ('ineg', b))), 'true', TestStatus.XFAIL),
++   (('ubfe', a, 0, '#b'), ('iand', a, ('bfm', b, 0))),
+ 
+    (('b2i32', ('ine', ('ubfe', a, b, 1), 0)), ('ubfe', a, b, 1)),
+    (('b2i32', ('ine', ('ibfe', a, b, 1), 0)), ('ubfe', a, b, 1)), # ubfe in the replacement is correct
+-   (('ine', ('ibfe(is_used_once)', a, '#b', '#c'), 0), ('ine', ('iand', a, ('ishl', ('ushr', 0xffffffff, ('ineg', c)), b)), 0), 'true', TestStatus.XFAIL),
+-   (('ieq', ('ibfe(is_used_once)', a, '#b', '#c'), 0), ('ieq', ('iand', a, ('ishl', ('ushr', 0xffffffff, ('ineg', c)), b)), 0), 'true', TestStatus.XFAIL),
+-   (('ine', ('ubfe(is_used_once)', a, '#b', '#c'), 0), ('ine', ('iand', a, ('ishl', ('ushr', 0xffffffff, ('ineg', c)), b)), 0), 'true', TestStatus.XFAIL),
+-   (('ieq', ('ubfe(is_used_once)', a, '#b', '#c'), 0), ('ieq', ('iand', a, ('ishl', ('ushr', 0xffffffff, ('ineg', c)), b)), 0), 'true', TestStatus.XFAIL),
++   (('ine', ('ibfe(is_used_once)', a, '#b', '#c'), 0), ('ine', ('iand', a, ('bfm', c, b)), 0)),
++   (('ieq', ('ibfe(is_used_once)', a, '#b', '#c'), 0), ('ieq', ('iand', a, ('bfm', c, b)), 0)),
++   (('ine', ('ubfe(is_used_once)', a, '#b', '#c'), 0), ('ine', ('iand', a, ('bfm', c, b)), 0)),
++   (('ieq', ('ubfe(is_used_once)', a, '#b', '#c'), 0), ('ieq', ('iand', a, ('bfm', c, b)), 0)),
+ 
+    (('ine', ('iand(is_used_once)', ('ushr', a, '#b'), '#c'), 0), ('ine', ('iand', a, ('ishl', c, b)), 0)),
+    (('ine', ('iand(is_used_once)', ('ishl', a, '#b'), '#c'), 0), ('ine', ('iand', a, ('ushr', c, b)), 0)),
+@@ -3728,6 +3743,8 @@ late_optimizations = [
+    (('ior', ('flt', a, b), ('flt', b, a)), ('fneo', a, b), 'options->has_fneo_fcmpu'),
+    (('flt', 0.0, ('fabs', a)), ('fneo', 0.0, a), 'options->has_fneo_fcmpu'),
+ 
++   (('iand', ('fneo', 0.0, a), ('flt', '#b(is_a_number)', ('fabs', a))), ('flt', ('fmax', 0.0, b), ('fabs', a))),
++
+ 
+    # These don't interfere with the previous optimizations which include this
+    # in the search expression, because nir_algebraic_impl visits instructions
+@@ -3865,6 +3882,9 @@ late_optimizations.extend([
+    (('iadd', a, ('ineg', 'b')), ('isub', 'a', 'b'), 'options->has_isub || options->lower_ineg'),
+    (('ineg', a), ('isub', 0, a), 'options->lower_ineg'),
+    (('iabs', a), ('imax', a, ('ineg', a)), 'options->lower_iabs'),
++
++   (('~fsub(is_only_used_as_float)', ('fadd', a, b), a), b),
++   (('~fadd(is_only_used_as_float)', a, ('fsub', b, a)), b),
+ ])
+ 
+ for s in [8, 16, 32, 64]:
+@@ -4063,7 +4083,7 @@ late_optimizations.extend([
+    # result, it is very easy for 3-source instruction combined with either
+    # loads of immediate values or copies from weird register strides to be
+    # more expensive than the primitive instructions it represents.
+-   (('ubfe', a, '#b', '#c'), ('iand', ('ushr', 0xffffffff, ('ineg', c)), ('ushr', a, b)), 'options->avoid_ternary_with_two_constants', TestStatus.XFAIL), # XFAIL is that ubfe(1,0,0) produces 1 instead of 0
++   (('ubfe', a, '#b', '#c'), ('iand', ('bfm', c, 0), ('ushr', a, b)), 'options->avoid_ternary_with_two_constants'),
+ 
+    # b is the lowest order bit to be extracted and c is the number of bits to
+    # extract.  The inner shift removes the bits above b + c by shifting left
+@@ -4161,7 +4181,7 @@ for s in [16, 32, 64]:
+        (('~fadd@{}'.format(s), 1.0, ('fmul(is_used_once)', c , ('fadd', b, -1.0 ))), ('fadd', ('fadd', 1.0, ('fneg', c)), ('fmul', b, c)), 'options->lower_flrp{}'.format(s)),
+     ])
+ 
+-for op in ['fadd']:
++for op in ['fadd', 'fmul', 'fmulz']:
+     late_optimizations += [
+         (('bcsel', a, (op + '(is_used_once)', b, c), (op, b, d)), (op, b, ('bcsel', a, c, d))),
+         (('bcsel', a, (op, b, c), (op + '(is_used_once)', b, d)), (op, b, ('bcsel', a, c, d))),
+@@ -4291,10 +4311,11 @@ distribute_src_mods = [
+ 
+ # Reassociate multiplication of mat*mat*vec. The typical case of
+ # mat4*mat4*vec4 is 80 scalar multiplications, but mat4*(mat4*vec4) is only 32.
++# Float-only: GLSL/SPIR-V have no integer matrices; keeps online Zink compile fast.
+ mat_mul_optimizations = []
+-for t in ['f', 'i']:
++for t in ['f']:
+    add_first = '~{}add(many-comm-expr)'.format(t)
+-   add_used_once = '~{}add(is_used_once)'.format(t)
++   add_used_once = '~{}add(is_used_once_same_block)'.format(t)
+    add = '~{}add'.format(t)
+    mul = '~{}mul'.format(t)
+ 
+@@ -4337,6 +4358,34 @@ for t in ['f', 'i']:
+ 
+    mat_mul_optimizations += [((add_first, (add, (mul, step1, 'gg'), step4), (mul, step2, 'hh')), (add, (add, (add, (mul, step5_zero_z_no_w_mul, 'a'), (mul, step6_zero_z_no_w_mul, 'b')), (mul, step7_zero_z_no_w_mul, 'c')), (mul, step8_zero_z_no_w_mul, 'd')))]
+ 
++   # Right-associated form emitted by spirv_to_nir (vtn_alu matrix_multiply -> ffma_weak -> fadd(fmul, acc)).
++   # NIR_SEARCH_MAX_COMM_OPS=8 prevents commuting step2..step4 from the left-associated patterns above.
++   step1_r = (add_used_once, (mul, 'a', 'q'), (add, (mul, 'b', 'u'), (add, (mul, 'c', 'y'), (mul, 'd', 'cc'))))
++   step2_r = (add_used_once, (mul, 'a', 'r'), (add, (mul, 'b', 'v'), (add, (mul, 'c', 'z'), (mul, 'd', 'dd'))))
++   step3_r = (add_used_once, (mul, 'a', 's'), (add, (mul, 'b', 'w'), (add, (mul, 'c', 'aa'), (mul, 'd', 'ee'))))
++   step4_r = (add_used_once, (mul, 'a', 't'), (add, (mul, 'b', 'x'), (add, (mul, 'c', 'bb'), (mul, 'd', 'ff'))))
++
++   step5_r = (add, (mul, 'q', 'gg'), (add, (mul, 'r', 'hh'), (add, (mul, 's', 'ii'), (mul, 't', 'jj'))))
++   step6_r = (add, (mul, 'u', 'gg'), (add, (mul, 'v', 'hh'), (add, (mul, 'w', 'ii'), (mul, 'x', 'jj'))))
++   step7_r = (add, (mul, 'y', 'gg'), (add, (mul, 'z', 'hh'), (add, (mul, 'aa', 'ii'), (mul, 'bb', 'jj'))))
++   step8_r = (add, (mul, 'cc', 'gg'), (add, (mul, 'dd', 'hh'), (add, (mul, 'ee', 'ii'), (mul, 'ff', 'jj'))))
++
++   mat_mul_optimizations += [((add_first, (mul, step1_r, 'gg'), (add, (mul, step2_r, 'hh'), (add, (mul, step3_r, 'ii'), (mul, step4_r, 'jj')))), (add, (mul, 'a', step5_r), (add, (mul, 'b', step6_r), (add, (mul, 'c', step7_r), (mul, 'd', step8_r)))))]
++
++   step5_r_no_w = (add, (mul, 'q', 'gg'), (add, (mul, 'r', 'hh'), (add, (mul, 's', 'ii'), 't')))
++   step6_r_no_w = (add, (mul, 'u', 'gg'), (add, (mul, 'v', 'hh'), (add, (mul, 'w', 'ii'), 'x')))
++   step7_r_no_w = (add, (mul, 'y', 'gg'), (add, (mul, 'z', 'hh'), (add, (mul, 'aa', 'ii'), 'bb')))
++   step8_r_no_w = (add, (mul, 'cc', 'gg'), (add, (mul, 'dd', 'hh'), (add, (mul, 'ee', 'ii'), 'ff')))
++
++   mat_mul_optimizations += [((add_first, (mul, step1_r, 'gg'), (add, (mul, step2_r, 'hh'), (add, (mul, step3_r, 'ii'), step4_r))), (add, (mul, 'a', step5_r_no_w), (add, (mul, 'b', step6_r_no_w), (add, (mul, 'c', step7_r_no_w), (mul, 'd', step8_r_no_w)))))]
++
++   step5_r_z0_w1 = (add, (mul, 'q', 'gg'), (add, (mul, 'r', 'hh'), 't'))
++   step6_r_z0_w1 = (add, (mul, 'u', 'gg'), (add, (mul, 'v', 'hh'), 'x'))
++   step7_r_z0_w1 = (add, (mul, 'y', 'gg'), (add, (mul, 'z', 'hh'), 'bb'))
++   step8_r_z0_w1 = (add, (mul, 'cc', 'gg'), (add, (mul, 'dd', 'hh'), 'ff'))
++
++   mat_mul_optimizations += [((add_first, (mul, step1_r, 'gg'), (add, (mul, step2_r, 'hh'), step4_r)), (add, (mul, 'a', step5_r_z0_w1), (add, (mul, 'b', step6_r_z0_w1), (add, (mul, 'c', step7_r_z0_w1), (mul, 'd', step8_r_z0_w1)))))]
++
+ before_lower_int64_optimizations = [
+     # The i2i64(a) implies that 'a' has at most 32-bits of data.
+     (('ishl', ('i2i64', a), b),
+diff --git a/src/compiler/nir/nir_search_helpers.h b/src/compiler/nir/nir_search_helpers.h
+index d1fd6de..ce3e9a7 100644
+--- a/src/compiler/nir/nir_search_helpers.h
++++ b/src/compiler/nir/nir_search_helpers.h
+@@ -455,6 +455,18 @@ is_used_once(const nir_alu_instr *instr)
+    return list_is_singular(&instr->def.uses);
+ }
+ 
++static inline bool
++is_used_once_same_block(const nir_alu_instr *instr)
++{
++   if (nir_def_used_by_if(&instr->def) || !list_is_singular(&instr->def.uses))
++      return false;
++
++   nir_foreach_use(src, &instr->def) {
++      return nir_src_use_instr(src)->block == instr->instr.block;
++   }
++   return false;
++}
++
+ static inline bool
+ is_used_by_if(const nir_alu_instr *instr)
+ {
+diff --git a/src/nouveau/compiler/nak/ir.rs b/src/nouveau/compiler/nak/ir.rs
+index 74e0728..eacebbe 100644
+--- a/src/nouveau/compiler/nak/ir.rs
++++ b/src/nouveau/compiler/nak/ir.rs
+@@ -7183,7 +7183,7 @@ pub struct OpBSSy {
+     #[dst_type(Bar)]
+     pub bar_out: Dst,
+ 
+-    #[src_type(Pred)]
++    #[src_type(Bar)]
+     pub bar_in: Src,
+ 
+     #[src_type(Pred)]
+diff --git a/src/nouveau/compiler/nak/opt_bar_prop.rs b/src/nouveau/compiler/nak/opt_bar_prop.rs
+index 27eb552..5b0f882 100644
+--- a/src/nouveau/compiler/nak/opt_bar_prop.rs
++++ b/src/nouveau/compiler/nak/opt_bar_prop.rs
+@@ -242,8 +242,10 @@ impl BarPropPass {
+                                         .into(),
+                                 }),
+                             );
++                            bmovs.insert(1, instr);
++                        } else {
++                            bmovs.insert(0, instr);
+                         }
+-                        bmovs.insert(1, instr);
+                         bmovs.into()
+                     }
+                 }
+diff --git a/src/nouveau/compiler/nak/opt_instr_sched_common.rs b/src/nouveau/compiler/nak/opt_instr_sched_common.rs
+index 152c6e4..b151975 100644
+--- a/src/nouveau/compiler/nak/opt_instr_sched_common.rs
++++ b/src/nouveau/compiler/nak/opt_instr_sched_common.rs
+@@ -418,19 +418,6 @@ pub struct FutureReadyInstr {
+     pub index: usize,
+ }
+ 
+-impl FutureReadyInstr {
+-    pub fn new<E>(g: &graph::Graph<NodeLabel, E>, i: usize) -> Self {
+-        let label = &g.nodes[i].label;
+-        // NodeLabel::ready_cycle is the earliest beginning cycle for the
+-        // instruction, but we need the earliest end cycle for the instruction.
+-        let ready_cycle = label.ready_cycle.saturating_sub(label.exec_latency);
+-        FutureReadyInstr {
+-            ready_cycle: Reverse(ready_cycle),
+-            index: i,
+-        }
+-    }
+-}
+-
+ #[allow(dead_code)]
+ pub fn save_graphviz(
+     instrs: &[Box<Instr>],
+diff --git a/src/nouveau/compiler/nak/opt_instr_sched_postpass.rs b/src/nouveau/compiler/nak/opt_instr_sched_postpass.rs
+index 8f5ce6b..c7736ed 100644
+--- a/src/nouveau/compiler/nak/opt_instr_sched_postpass.rs
++++ b/src/nouveau/compiler/nak/opt_instr_sched_postpass.rs
+@@ -137,6 +137,20 @@ fn generate_dep_graph(sm: &ShaderModelInfo, instrs: &[Instr]) -> DepGraph {
+     g
+ }
+ 
++fn new_future_ready_instr<E>(
++    g: &graph::Graph<NodeLabel, E>,
++    i: usize,
++) -> FutureReadyInstr {
++    let label = &g.nodes[i].label;
++    // NodeLabel::ready_cycle is the earliest beginning cycle for the
++    // instruction, but we need the earliest end cycle for the instruction.
++    let ready_cycle = label.ready_cycle.saturating_sub(label.exec_latency);
++    FutureReadyInstr {
++        ready_cycle: Reverse(ready_cycle),
++        index: i,
++    }
++}
++
+ fn generate_order(
+     g: &mut DepGraph,
+     init_ready_list: Vec<usize>,
+@@ -144,7 +158,7 @@ fn generate_order(
+     let mut ready_instrs: BinaryHeap<ReadyInstr> = BinaryHeap::new();
+     let mut future_ready_instrs: BinaryHeap<FutureReadyInstr> = init_ready_list
+         .into_iter()
+-        .map(|i| FutureReadyInstr::new(g, i))
++        .map(|i| new_future_ready_instr(g, i))
+         .collect();
+ 
+     let mut current_cycle = 0u32;
+@@ -192,7 +206,7 @@ fn generate_order(
+             dep_instr.num_uses -= 1;
+             if dep_instr.num_uses == 0 {
+                 future_ready_instrs
+-                    .push(FutureReadyInstr::new(g, edge.head_idx));
++                    .push(new_future_ready_instr(g, edge.head_idx));
+             }
+         }
+     }
+diff --git a/src/nouveau/compiler/nak/opt_instr_sched_prepass.rs b/src/nouveau/compiler/nak/opt_instr_sched_prepass.rs
+index e4fd451..689d772 100644
+--- a/src/nouveau/compiler/nak/opt_instr_sched_prepass.rs
++++ b/src/nouveau/compiler/nak/opt_instr_sched_prepass.rs
+@@ -579,8 +579,17 @@ impl<'a> GenerateOrder<'a> {
+                 );
+                 dep_instr.num_uses -= 1;
+                 if dep_instr.num_uses <= 0 {
+-                    future_ready_instrs
+-                        .insert(FutureReadyInstr::new(g, edge.head_idx));
++                    let label = &g.nodes[edge.head_idx].label;
++                    // dep_instr.ready_cycle is the earliest beginning cycle for the
++                    // instruction, but we need the earliest end cycle for the instruction.
++                    let ready_cycle = dep_instr
++                        .ready_cycle
++                        .saturating_sub(label.exec_latency);
++
++                    future_ready_instrs.insert(FutureReadyInstr {
++                        ready_cycle: Reverse(ready_cycle),
++                        index: edge.head_idx,
++                    });
+                 }
+             }
+ 
+diff --git a/src/nouveau/compiler/nak/opt_jump_thread.rs b/src/nouveau/compiler/nak/opt_jump_thread.rs
+index b484fde..522e990 100644
+--- a/src/nouveau/compiler/nak/opt_jump_thread.rs
++++ b/src/nouveau/compiler/nak/opt_jump_thread.rs
+@@ -17,7 +17,7 @@ fn clone_branch(op: &Op) -> Op {
+     }
+ }
+ 
+-fn jump_thread(func: &mut Function) -> bool {
++fn jump_thread(func: &mut Function) {
+     // Let's call a basic block "trivial" if its only instruction is an
+     // unconditional branch. If a block is trivial, we can update all of its
+     // predecessors to jump to its sucessor.
+@@ -105,8 +105,6 @@ fn jump_thread(func: &mut Function) -> bool {
+         // We don't update the CFG above, so rewrite it if we made progress
+         rewrite_cfg(func);
+     }
+-
+-    progress
+ }
+ 
+ fn rewrite_cfg(func: &mut Function) {
+@@ -157,9 +155,8 @@ fn opt_fall_through(func: &mut Function) {
+ 
+ impl Function {
+     pub fn opt_jump_thread(&mut self) {
+-        if jump_thread(self) {
+-            opt_fall_through(self);
+-        }
++        jump_thread(self);
++        opt_fall_through(self);
+     }
+ }
+ 
+diff --git a/src/nouveau/compiler/nak_nir.c b/src/nouveau/compiler/nak_nir.c
+index a406f80..3bd7013 100644
+--- a/src/nouveau/compiler/nak_nir.c
++++ b/src/nouveau/compiler/nak_nir.c
+@@ -220,6 +220,193 @@ nak_cg_u2f_magic(nir_shader *nir)
+    return nir_shader_instructions_pass(nir, nak_cg_u2f_magic_instr, nir_metadata_control_flow, NULL);
+ }
+ 
++/* Custom NAK fpow / exp2(log2(a) * c) strength reduction:
++ * Avoids 1/8-rate MUFU.LOG2 + MUFU.EXP2 for common constant exponents in PBR,
++ * specular, and attenuation shaders, replacing them with full-rate FMUL chains
++ * (shared by CSE across e.g. pow(x,16/32/64)) or a single MUFU.RSQ/RCP/SQRT.
++ * NAK_NO_OPT_FPOW=1 disables this pass for A/B benchmarking. */
++static nir_def *
++nak_emit_fpow_uint(nir_builder *b, nir_def *base, unsigned n)
++{
++   nir_def *res = NULL;
++   nir_def *cur = base;
++   while (n > 0) {
++      if (n & 1u)
++         res = res ? nir_fmul(b, res, cur) : cur;
++      n >>= 1;
++      if (n > 0)
++         cur = nir_fmul(b, cur, cur);
++   }
++   return res;
++}
++
++static bool
++nak_fpow_exp_supported(double exp)
++{
++   if (exp == 0.5 || exp == -0.5 || exp == -1.0 || exp == 1.5 || exp == 2.5)
++      return true;
++   if (!isfinite(exp) || floor(exp) != exp)
++      return false;
++
++   if (exp >= 2.0 && exp <= 64.0) {
++      unsigned n = (unsigned)exp;
++      unsigned muls = (util_last_bit(n) - 1u) + (util_bitcount(n) - 1u);
++      return muls <= 6u;
++   }
++   if (exp <= -2.0 && exp >= -8.0) {
++      unsigned n = (unsigned)(-exp);
++      unsigned muls = (util_last_bit(n) - 1u) + (util_bitcount(n) - 1u);
++      return muls <= 3u;
++   }
++   return false;
++}
++
++static nir_def *
++nak_build_const_fpow(nir_builder *b, nir_def *a, double exp)
++{
++   if (exp == 0.5)
++      return nir_fsqrt(b, a);
++   if (exp == -0.5)
++      return nir_frsq(b, a);
++   if (exp == -1.0)
++      return nir_frcp(b, a);
++   if (exp == 1.5)
++      return nir_fmul(b, a, nir_fsqrt(b, a));
++   if (exp == 2.5) {
++      nir_def *a2 = nir_fmul(b, a, a);
++      return nir_fmul(b, a2, nir_fsqrt(b, a));
++   }
++   if (!isfinite(exp) || floor(exp) != exp)
++      return NULL;
++
++   if (exp >= 2.0 && exp <= 64.0) {
++      unsigned n = (unsigned)exp;
++      unsigned muls = (util_last_bit(n) - 1u) + (util_bitcount(n) - 1u);
++      if (muls <= 6u)
++         return nak_emit_fpow_uint(b, a, n);
++   } else if (exp <= -2.0 && exp >= -8.0) {
++      unsigned n = (unsigned)(-exp);
++      unsigned muls = (util_last_bit(n) - 1u) + (util_bitcount(n) - 1u);
++      if (muls <= 3u) {
++         nir_def *r = nir_frcp(b, a);
++         return nak_emit_fpow_uint(b, r, n);
++      }
++   }
++   return NULL;
++}
++
++static bool
++nak_match_flog2_src(nir_alu_src *src, nir_alu_instr **flog2_out, bool *neg_out)
++{
++   nir_alu_instr *alu = nir_def_as_alu_or_null(src->src.ssa);
++   if (!alu || alu->def.num_components != 1)
++      return false;
++
++   bool neg = false;
++   if (alu->op == nir_op_fneg) {
++      if (nir_alu_instr_is_exact(alu) || nir_alu_instr_no_contract(alu) ||
++          nir_alu_instr_no_reassoc(alu))
++         return false;
++      neg = true;
++      alu = nir_def_as_alu_or_null(alu->src[0].src.ssa);
++      if (!alu || alu->def.num_components != 1)
++         return false;
++   }
++
++   if (alu->op != nir_op_flog2 || nir_alu_instr_is_exact(alu) ||
++       nir_alu_instr_no_contract(alu) || nir_alu_instr_no_reassoc(alu))
++      return false;
++
++   *flog2_out = alu;
++   *neg_out = neg;
++   return true;
++}
++
++static bool
++nak_nir_opt_fpow_instr(nir_builder *b, nir_alu_instr *alu, UNUSED void *data)
++{
++   if (alu->def.num_components != 1)
++      return false;
++   if (alu->def.bit_size != 16 && alu->def.bit_size != 32)
++      return false;
++   if (nir_alu_instr_is_exact(alu) || nir_alu_instr_no_contract(alu) ||
++       nir_alu_instr_no_reassoc(alu) ||
++       nir_alu_instr_is_signed_zero_inf_nan_preserve(alu))
++      return false;
++
++   nir_alu_instr *base_alu = NULL;
++   double exp = 0.0;
++
++   if (alu->op == nir_op_fpow) {
++      if (!nir_src_is_const(alu->src[1].src))
++         return false;
++      exp = nir_src_comp_as_float(alu->src[1].src, alu->src[1].swizzle[0]);
++      base_alu = alu;
++   } else if (alu->op == nir_op_fexp2) {
++      nir_alu_instr *inner = nir_def_as_alu_or_null(alu->src[0].src.ssa);
++      if (!inner || inner->def.num_components != 1)
++         return false;
++      if (nir_alu_instr_is_exact(inner) || nir_alu_instr_no_contract(inner) ||
++          nir_alu_instr_no_reassoc(inner))
++         return false;
++
++      if (inner->op == nir_op_fneg) {
++         bool neg = false;
++         if (!nak_match_flog2_src(&inner->src[0], &base_alu, &neg))
++            return false;
++         exp = neg ? 1.0 : -1.0;
++      } else if (inner->op == nir_op_fmul || inner->op == nir_op_fmulz) {
++         bool neg = false;
++         if (nir_src_is_const(inner->src[1].src) &&
++             nak_match_flog2_src(&inner->src[0], &base_alu, &neg)) {
++            exp = nir_src_comp_as_float(inner->src[1].src, inner->src[1].swizzle[0]);
++         } else if (nir_src_is_const(inner->src[0].src) &&
++                    nak_match_flog2_src(&inner->src[1], &base_alu, &neg)) {
++            exp = nir_src_comp_as_float(inner->src[0].src, inner->src[0].swizzle[0]);
++         } else {
++            return false;
++         }
++         if (neg)
++            exp = -exp;
++      } else {
++         return false;
++      }
++   } else {
++      return false;
++   }
++
++   if (!base_alu || !nak_fpow_exp_supported(exp))
++      return false;
++   if (base_alu->src[0].src.ssa->bit_size != alu->def.bit_size)
++      return false;
++
++   b->cursor = nir_before_instr(&alu->instr);
++   uint32_t old_ctrl = b->fp_math_ctrl;
++   b->fp_math_ctrl = alu->fp_math_ctrl;
++   nir_def *base = nir_ssa_for_alu_src(b, base_alu, 0);
++   nir_def *res = nak_build_const_fpow(b, base, exp);
++   b->fp_math_ctrl = old_ctrl;
++
++   if (!res)
++      return false;
++
++   nir_def_replace(&alu->def, res);
++   return true;
++}
++
++static bool
++nak_nir_opt_fpow(nir_shader *nir)
++{
++   static int enabled = -1;
++   if (enabled < 0) {
++      const char *e = getenv("NAK_NO_OPT_FPOW");
++      enabled = !(e != NULL && e[0] == '1');
++   }
++   if (!enabled)
++      return false;
++   return nir_shader_alu_pass(nir, nak_nir_opt_fpow_instr, nir_metadata_control_flow, NULL);
++}
++
+ void
+ nak_optimize_nir(nir_shader *nir, const struct nak_compiler *nak)
+ {
+@@ -270,7 +456,7 @@ nak_optimize_nir(nir_shader *nir, const struct nak_compiler *nak)
+       LOOP_OPT(nir, nir_opt_cse);
+ 
+       nir_opt_peephole_select_options peephole_select_options = {
+-         .limit = 0,
++         .limit = nak_cg_peep_enabled() ? 8 : 0,
+          .discard_ok = true,
+       };
+       LOOP_OPT_NOT_IDEMPOTENT(nir, nir_opt_peephole_select,
+@@ -288,6 +474,8 @@ nak_optimize_nir(nir_shader *nir, const struct nak_compiler *nak)
+       }
+       LOOP_OPT(nir, nir_opt_intrinsics);
+       LOOP_OPT(nir, nir_opt_idiv_const, 32);
++      LOOP_OPT(nir, nir_opt_uub, &(nir_opt_uub_options){0});
++      LOOP_OPT(nir, nak_nir_opt_fpow);
+       LOOP_OPT_NOT_IDEMPOTENT(nir, nir_opt_algebraic);
+       LOOP_OPT(nir, nir_lower_constant_convert_alu_types);
+       LOOP_OPT(nir, nir_opt_constant_folding);
+@@ -3048,6 +3236,13 @@ nak_postprocess_nir(nir_shader *nir,
+          nak_optimize_nir(nir, nak);
+    }
+ 
++   /* Reassociate (mat4 * mat4) * vec4 -> mat4 * (mat4 * vec4) and dot + bias
++    * before nir_opt_algebraic_late fuses fmul + fadd into ffma. */
++   for (int i = 0; i < 2 && OPT(nir, nir_opt_reassociate_matrix_mul); i++)
++      nak_optimize_nir(nir, nak);
++   if (nir->info.stage != MESA_SHADER_VERTEX || nir->info.next_stage == MESA_SHADER_FRAGMENT)
++      OPT(nir, nir_opt_reassociate_for_fma);
++
+    do {
+       progress = false;
+       OPT(nir, nir_opt_algebraic_late);
+diff --git a/src/nouveau/vulkan/nvk_shader.c b/src/nouveau/vulkan/nvk_shader.c
+index a6a48b2..609bdd0 100644
+--- a/src/nouveau/vulkan/nvk_shader.c
++++ b/src/nouveau/vulkan/nvk_shader.c
+@@ -1306,7 +1306,7 @@ nir_opts(nir_shader *nir, void *data)
+ 
+       NIR_PASS(progress, nir, nir_opt_peephole_select,
+                &(nir_opt_peephole_select_options){
+-                  .limit = 0,
++                  .limit = 8,
+                   .discard_ok = true,
+                });
+ 
