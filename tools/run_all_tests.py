@@ -37,6 +37,7 @@ NEEDS_INPUT = {
     "test_native_host_present.py": "needs --runtime, --sdl and --output: a built native Minecraft runtime and SDL",
     "test_native_mapped_memory.py": "needs --runtime, --lwjgl and --output: a built native Minecraft runtime and LWJGL",
     "test_nvk_small_bar_memory.py": "needs --mesa and --output, a patched Mesa source tree",
+    "test_nvk_vram_pressure.py": "needs --runtime and --output, a built NVK renderer and the GPU; fills the whole VRAM heap",
     "test_raster_rate_caps.py": "needs a built libnvmtl_translate.dylib (build step)",
     "test_translator_readback.py": "needs --plugin, --translator, --tools and --out from a build",
     "test_video_codec_policy.py": "needs the codec source tree as its argument",

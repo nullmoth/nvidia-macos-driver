@@ -22,7 +22,8 @@
 - When VRAM is full, NVK first reclaims memory freed behind in-flight GPU work. Native Minecraft, Wine and Zink
   then place further allocations in system memory instead of failing (`NVK_VRAM_SPILL=0` opts out), and their
   swapchains recover from low-VRAM presentation errors (`nvk/nvk-vram-reclaim.patch`)
-  ([#28](https://github.com/HighDelay/nvidia-macos-driver-nvk/pull/28)).
+  ([#28](https://github.com/HighDelay/nvidia-macos-driver-nvk/pull/28)). `tools/test_nvk_vram_pressure.py` fills
+  the VRAM heap through a built renderer and checks the refusal, reclaim and spill paths on the GPU.
 - NVRM frees a channel group on the GSP when its construction fails after the allocation call, so later
   Metal, Vulkan and OpenGL devices are no longer refused with `NV_ERR_STATE_IN_USE`, backporting NVIDIA
   open-gpu-kernel-modules#1398 ([#29](https://github.com/HighDelay/nvidia-macos-driver-nvk/pull/29)).
