@@ -25,6 +25,19 @@ reports this interrupt method unsupported and retains its timer fallback.
 Hardware interrupt restoration, mixed-refresh and remote playback validation
 are still pending.
 
+## Channel-group cleanup after a failed construction
+
+`620-kchangrp-rpc-free-on-fail.patch` backports NVIDIA
+[open-gpu-kernel-modules#1398](https://github.com/NVIDIA/open-gpu-kernel-modules/pull/1398)
+(issues #1379 and #1408). When `kchangrpapiConstruct_IMPL` fails after its
+allocation RPC, for example when `ctxBufPoolReserve` finds no free VRAM, the
+constructor's cleanup returned the channel-group ID on the CPU while GSP-RM
+kept the TSG. A later client given the same ID was refused with
+`NV_ERR_STATE_IN_USE`, so new Metal, Vulkan and OpenGL devices failed until the
+leaking client exited or the Mac restarted. The failure path now frees the
+object on GSP-RM first, as `kchannelConstruct_IMPL` already does. NVIDIA has
+not merged the upstream change yet.
+
 ## Archived display and RM repairs
 
 The framebuffer and accelerator allocation interface changes must be built and installed together. Use the NVRMFB framebuffer source and the matching NVRM headers from this revision.
