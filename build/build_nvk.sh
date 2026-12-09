@@ -72,12 +72,12 @@ git -C "$MESA_GIT" archive "$BASE" | tar -x -C "$S"
 
 # Headers: NVK compiles against the 610 open kernel module headers with the 620 nvos.h change applied.
 cp -R "$OGKM" "$OUT/ogkm"
-patch -p1 -s --fuzz=0 --no-backup-if-mismatch -d "$OUT/ogkm" < "$NVK/ogkm-nvos-620.patch"
-patch -p1 -s --fuzz=0 --no-backup-if-mismatch -d "$OUT/ogkm" < "$NVK/ogkm-warnings.patch"   # DRF_MASK, also defined by Mesa's drf.h
+patch -p1 -s --batch -N --fuzz=0 --no-backup-if-mismatch -d "$OUT/ogkm" < "$NVK/ogkm-nvos-620.patch"
+patch -p1 -s --batch -N --fuzz=0 --no-backup-if-mismatch -d "$OUT/ogkm" < "$NVK/ogkm-warnings.patch"   # DRF_MASK, also defined by Mesa's drf.h
 
 for p in $CHAIN; do
   f=$NVK/$p.patch; [ "$p" = "@FIXES" ] && f=$FIXES
-  patch -p1 -s --fuzz=0 --no-backup-if-mismatch -d "$S" < "$f" || { echo "STOP: $f does not apply"; exit 3; }
+  patch -p1 -s --batch -N --fuzz=0 --no-backup-if-mismatch -d "$S" < "$f" || { echo "STOP: $f does not apply"; exit 3; }
   echo "applied $(basename "$f")"
 done
 # the shared layout headers of the hardware ray-traversal part live in nvk/hwrt (the host tests include them too)
