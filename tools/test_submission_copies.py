@@ -20,7 +20,7 @@ objects = (root / 'plugin/NVMTLObjects.m').read_text()
 shared_copy_start = objects.index('static inline BOOL nvmtl_shared_host_copy(')
 tracked_start = objects.index('static inline BOOL nvmtl_shared_tracked_copy(', shared_copy_start)
 shared_copy = objects[shared_copy_start:objects.index('\n}', tracked_start) + 2]
-start = objects.index('typedef struct {\n    __unsafe_unretained NVMTLBuffer *buf;')
+start = objects.index('static os_unfair_lock gSwcLock = OS_UNFAIR_LOCK_INIT;')   # the shared-VRAM working copy and the sync routines that use it
 sync = objects[start:]
 vk_header = (root / 'plugin/nvmtl_vk.h').read_text()
 access = vk_header[vk_header.index('enum { NVMTL_HOST_COPY_TRACK_LIMIT'):
@@ -68,21 +68,6 @@ static int nvmtl_vk_copy_buffer_batch(void *q, const nvmtl_copy_op *ops, unsigne
     if (count) managedCopies++;
     return 0;
 }
-typedef struct nvmtl_swc_pending_batch {
-    NSMutableArray<NVMTLBuffer *> *inputs;
-    NSMutableArray<NVMTLBuffer *> *uploaded;
-    int flushed;
-} nvmtl_swc_pending_batch;
-static void (*nvmtl_pre_submit_hook)(void);
-static void (*nvmtl_pre_release_hook)(void *);
-static void nvmtl_swc_pre_flush(void);
-static void nvmtl_presubmit(void) { nvmtl_swc_pre_flush(); }
-static void nvmtl_pre_release(void *p) { if (p) CFRelease(p); }
-static int nvmtl_vk_pre_open(void) { return 1; }
-static int nvmtl_vk_pre_copy(Buffer *src, size_t srcOff, Buffer *dst, size_t dstOff, size_t size) {
-    memcpy((char *)dst->map + dstOff, (char *)src->map + srcOff, size); managedCopies++; return 0;
-}
-static void nvmtl_vk_pre_hold(void *retained) { if (nvmtl_pre_release_hook && retained) nvmtl_pre_release_hook(retained); }
 static void nvmtl_buffer_sync_in(NVMTLBuffer *b);
 static void nvmtl_buffer_sync_out(NVMTLBuffer *b);
 #define nvlog(...) ((void)0)
@@ -207,7 +192,7 @@ static void fakeGPU(void) {
     assert(testGPU[0]==expectedPixel); // Submission must see the latest CPU bytes.
     if (!submitResult) memset(testGPU,writtenPixel,16);
 }
-static int nvmtl_vk_submit_begin(Commands *cmd, nvmtl_inflight *f) { if (nvmtl_pre_submit_hook) nvmtl_pre_submit_hook(); begins++; fakeGPU(); return submitResult; }
+static int nvmtl_vk_submit_begin(Commands *cmd, nvmtl_inflight *f) { begins++; fakeGPU(); return submitResult; }
 static int nvmtl_vk_submit_wait(Commands *cmd) { waits++; fakeGPU(); return submitResult; }
 // the part-advance path finishes a begun submission; the ahead lane is off in these fixtures
 // finishing waits for the work begin submitted: it counts as the wait and the GPU's write lands

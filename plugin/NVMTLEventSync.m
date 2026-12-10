@@ -724,11 +724,9 @@ static void nvmtl_prepare_submission_copies(NVMTLSubmissionPart *part) {
         }
         nvmtl_inflight *f = nvmtl_vk_inflight_new();
         if (!f) return NO;
-        nvmtl_swc_pending_batch swcBatch;
-        nvmtl_swc_sync_in_prepare(part->copyInputs, &swcBatch);
+        nvmtl_buffers_sync_in(part->copyInputs);
         if (!_legacyKernelStart) _legacyKernelStart = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1e9;
         const int r = nvmtl_vk_submit_begin(&part->commands, f);
-        nvmtl_swc_sync_in_finish(&swcBatch, r);
         _nextSubmit++;
         if (r) {
             nvmtl_vk_inflight_free(f);
@@ -797,11 +795,9 @@ static void nvmtl_gsub_ahead_pass1(void) {
         else if (part->aheadFailed) result = part->aheadFailed;
         else {
             nvmtl_prepare_submission_copies(part);
-            nvmtl_swc_pending_batch swcBatch;
-            nvmtl_swc_sync_in_prepare(part->copyInputs, &swcBatch);
+            nvmtl_buffers_sync_in(part->copyInputs);
             nvmtl_inflight *f = nvmtl_vk_inflight_new();
             result = f ? nvmtl_vk_submit_begin(&part->commands, f) : -1;
-            nvmtl_swc_sync_in_finish(&swcBatch, result);
             if (result) nvmtl_vk_inflight_free(f);
             else {
                 part->inflight = f;
