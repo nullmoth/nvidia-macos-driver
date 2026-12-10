@@ -21,6 +21,7 @@ leaves the driver installed and can be retried with the same command.
 For Wine applications using the 310.9.16 Windows models, `--dlss=wine` also
 downloads the 56 MiB Windows super-resolution DLL for kernel compilation.
 The installer keeps the compiled kernels and discards the downloaded DLL.
+Later installs and updates keep building them until `/Library/NullMoth/dlss` is removed.
 
 Files live under `/Library/NullMoth/dlss/`; compiled kernels are in `kernels/`.
 Relaunch the game after setup. `NVMTL_DLSS=0` in `nvrm610.conf` disables the

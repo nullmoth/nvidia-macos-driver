@@ -99,6 +99,7 @@ fi
 case "$SM" in 75|80|86|87|89|90|100|120) ;; *) die "unsupported SM '$SM'";; esac
 
 # ---- already done? ---------------------------------------------------------------------------------------------
+if [ "$WINE_KERNELS" = 0 ] && [ -f "$DLSS_ROOT/manifest.txt" ] && grep -q '^wine-sr: ' "$DLSS_ROOT/manifest.txt"; then WINE_KERNELS=1; fi
 WANT="dlss=$SHA_DLSS dlssd=$SHA_DLSSD dlssg=$SHA_DLSSG ngx=$SHA_NGX jitlink=$SHA_JITLINK sm=$SM"
 have_manifest() { [ -f "$DLSS_ROOT/manifest.txt" ] && [ "$(sed -n 's/^pins: //p' "$DLSS_ROOT/manifest.txt")" = "$WANT" ]; }
 have_wine_kernels() { [ "$WINE_KERNELS" = 0 ] || grep -Fxq "wine-sr: $SHA_WINE_SR sm=$SM" "$DLSS_ROOT/manifest.txt"; }

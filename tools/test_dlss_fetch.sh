@@ -88,6 +88,9 @@ out=$(run "$W/p1" --yes --wine --sm 120); rc=$?
 arm "repeating Wine setup keeps the existing manifest" "$(t again)"
 out=$(run "$W/p1" --yes --sm 120); rc=$?
 arm "native setup keeps an existing Wine install" "$(t again)"
+out=$(run "$W/p1" --yes --force --sm 120); rc=$?
+kept_wine() { [ "$rc" = 0 ] && grep -q "^wine-sr: $(sha "$F/wine-sr.dll") sm=120$" "$R1/manifest.txt" && [ -e "$R1/kernels/wine.sm120.cubin" ]; }
+arm "a native rebuild keeps the Wine opt-in" "$(t kept_wine)"
 out=$(run "$W/p1" --yes --sm 89); rc=$?
 other() { [ $rc = 0 ] && [ -f "$R1/kernels/0123abcd.sm89.cubin" ] && [ -f "$R1/kernels/0123abcd.sm120.cubin" ]; }
 arm "another card's SM rebuilds and keeps the earlier SM's kernels" "$(t other)" "$rc"

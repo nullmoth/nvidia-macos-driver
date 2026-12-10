@@ -32,6 +32,7 @@ NEEDS_INPUT = {
     "test_resource_phi_fold.py": "needs a built libnvmtl_translate.dylib (build step)",
     "test_patch_chain.sh": "needs a pristine NVIDIA open-gpu-kernel-modules 620.70.06 tree (build_nvrm.sh runs it)",
     "test_kapi_dvi_rgb.py": "needs --ogkm, a pristine NVIDIA open-gpu-kernel-modules 620.70.06 tree",
+    "test_nvk_queue_finish.py": "needs the Mesa source tree of an NVK build with the patch chain applied (<out>/mesa)",
     "test_kapi_yuv420.py": "needs --ogkm, a pristine NVIDIA open-gpu-kernel-modules 620.70.06 tree",
     "test_modeset_vblank_restore.py": "needs --ogkm, a pristine NVIDIA open-gpu-kernel-modules 620.70.06 tree",
     "test_native_host_present.py": "needs --runtime, --sdl and --output: a built native Minecraft runtime and SDL",
