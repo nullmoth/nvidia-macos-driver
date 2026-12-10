@@ -9282,6 +9282,7 @@ static void nvmtl_swc_sync_in(NVMTLBuffer *b)
     nvmtl_buf_settle(b);
     nvmtl_swc_range r[16];
     os_unfair_lock_lock(&gSwcLock);
+    // the host side is the caller's pages when there are any (then _shadow is staging for the transfer), else _shadow itself
     const uint8_t *host = b->_hostPtr ? (const uint8_t *)b->_hostPtr : (const uint8_t *)b->_shadow.map;
     const int n = nvmtl_swc_before_submit((nvmtl_swc *)b->_swc, host, r, 16);
     if (b->_hostPtr) for (int i = 0; i < n; i++) memcpy((uint8_t *)b->_shadow.map + r[i].lo, host + r[i].lo, r[i].hi - r[i].lo);
@@ -9291,6 +9292,7 @@ static void nvmtl_swc_sync_in(NVMTLBuffer *b)
         for (int i = 0; i < n; i++)
             ops[i] = (nvmtl_copy_op){ &b->_shadow, r[i].lo, &b->_b, r[i].lo, r[i].hi - r[i].lo };
         if (nvmtl_vk_copy_buffer_batch(nvmtl_device_queue(), ops, (unsigned)n)) {
+            // the GPU keeps the old bytes: force a full upload at the next submit rather than trust the hashes
             os_unfair_lock_lock(&gSwcLock);
             ((nvmtl_swc *)b->_swc)->vram_valid = 0;
             os_unfair_lock_unlock(&gSwcLock);

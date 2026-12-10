@@ -36,6 +36,9 @@ typedef struct nvmtl_swc_range { size_t lo, hi; } nvmtl_swc_range;
 
 static inline uint64_t nvmtl_swc_hash(const void *p, size_t n)
 {
+    /* 64-bit multiply-xorshift over four interleaved 8-byte lanes, folded, then the remaining 8-byte lanes and the
+       zero-padded tail: not cryptographic, but a changed page leaves the hash unchanged only with probability about
+       2^-64 for data that is not adversarial to this function */
     const uint8_t *b = (const uint8_t *)p;
     uint64_t h0 = 0x9E3779B97F4A7C15ull ^ (uint64_t)n;
     uint64_t h1 = 0xBF58476D1CE4E5B9ull ^ (uint64_t)n;
