@@ -493,16 +493,41 @@ bool valid_format(VkFormat f) { return f == VK_FORMAT_B8G8R8A8_UNORM || f == VK_
 uint64_t elapsed(std::chrono::steady_clock::time_point start) {
    return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start).count();
 }
-int transfer_family(VkPhysicalDevice physical, const std::shared_ptr<Instance> &instance) {
+std::vector<VkQueueFamilyProperties> queue_families(VkPhysicalDevice physical, const std::shared_ptr<Instance> &instance) {
    uint32_t count = 0; IP(instance, GetPhysicalDeviceQueueFamilyProperties)(physical, &count, nullptr);
    std::vector<VkQueueFamilyProperties> props(count);
    IP(instance, GetPhysicalDeviceQueueFamilyProperties)(physical, &count, props.data());
-   for (uint32_t i = 0; i < count; i++)
+   props.resize(count);
+   return props;
+}
+int transfer_family(const std::vector<VkQueueFamilyProperties> &props) {
+   for (uint32_t i = 0; i < props.size(); i++)
       if (props[i].queueCount && (props[i].queueFlags & VK_QUEUE_TRANSFER_BIT) &&
           !(props[i].queueFlags & (VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT))) return static_cast<int>(i);
-   for (uint32_t i = 0; i < count; i++)
+   for (uint32_t i = 0; i < props.size(); i++)
       if (props[i].queueCount && (props[i].queueFlags & VK_QUEUE_TRANSFER_BIT)) return static_cast<int>(i);
    return -1;
+}
+int transfer_family(VkPhysicalDevice physical, const std::shared_ptr<Instance> &instance) {
+   return transfer_family(queue_families(physical, instance));
+}
+int presentation_family(const std::vector<VkQueueFamilyProperties> &props,
+                        const std::vector<VkDeviceQueueCreateInfo> &queues, bool asynchronous) {
+   const int preferred = transfer_family(props);
+   if (preferred < 0 || !asynchronous) return preferred;
+   uint64_t preferred_requested = 0;
+   for (const auto &q : queues)
+      if (q.queueFamilyIndex == static_cast<uint32_t>(preferred)) preferred_requested += q.queueCount;
+   if (preferred_requested < props[preferred].queueCount) return preferred;
+   for (const auto &q : queues) {
+      const uint32_t i = q.queueFamilyIndex;
+      if (i >= props.size() || q.flags || !(props[i].queueFlags & VK_QUEUE_TRANSFER_BIT) ||
+          q.queueCount >= props[i].queueCount) continue;
+      if (std::count_if(queues.begin(), queues.end(), [i](const auto &other) {
+         return other.queueFamilyIndex == i;
+      }) == 1) return static_cast<int>(i);
+   }
+   return preferred;
 }
 id<MTLDevice> metal_device(const VkPhysicalDeviceProperties &props) {
    if (props.vendorID != 0x10de) return nil;
@@ -727,15 +752,14 @@ VkResult VKAPI_CALL create_device(VkPhysicalDevice physical, const VkDeviceCreat
    std::vector<float> expanded_priorities;
    bool shared_copy_present=false;
    if (state->swapchain) {
-      int family=transfer_family(physical,instance);
+      const auto props=queue_families(physical,instance);
+      int family=presentation_family(props,queue_info,async_present_requested());
       if (family<0 || !(state->metal=metal_device(state->properties))) {
          fprintf(stderr,"NVK Bridge: a matching NVIDIA Metal device and transfer-capable queue are required\n");
          return VK_ERROR_FEATURE_NOT_PRESENT;
       }
       state->copy_family=static_cast<uint32_t>(family);
       for (auto &q:queue_info) if (q.queueFamilyIndex==state->copy_family) {
-         uint32_t n=0; IP(instance,GetPhysicalDeviceQueueFamilyProperties)(physical,&n,nullptr);
-         std::vector<VkQueueFamilyProperties> props(n); IP(instance,GetPhysicalDeviceQueueFamilyProperties)(physical,&n,props.data());
          state->copy_index=q.queueCount<props[family].queueCount?q.queueCount:0;
          if (state->copy_index) {
             state->private_copy_queue=true;

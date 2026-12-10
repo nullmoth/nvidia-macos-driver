@@ -199,6 +199,27 @@ static VkResult throw_oom() { throw std::bad_alloc(); }
 static VkResult throw_error() { throw std::runtime_error("injected"); }
 
 int main() { @autoreleasepool {
+   {
+      std::vector<VkQueueFamilyProperties> families(2);
+      families[0].queueFlags=VK_QUEUE_TRANSFER_BIT|VK_QUEUE_GRAPHICS_BIT;
+      families[0].queueCount=8;
+      families[1].queueFlags=VK_QUEUE_TRANSFER_BIT;
+      families[1].queueCount=2;
+      VkDeviceQueueCreateInfo gfx{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
+      gfx.queueFamilyIndex=0; gfx.queueCount=2;
+      auto transfer=gfx; transfer.queueFamilyIndex=1;
+      assert(presentation_family(families,{gfx,transfer},true)==0);
+      assert(presentation_family(families,{gfx,transfer},false)==1);
+      assert(presentation_family(families,{gfx},true)==1);
+      transfer.queueCount=1;
+      assert(presentation_family(families,{gfx,transfer},true)==1);
+      transfer.queueCount=2; gfx.queueCount=8;
+      assert(presentation_family(families,{gfx,transfer},true)==1);
+      gfx.queueCount=2; auto protected_queue=gfx;
+      protected_queue.flags=VK_DEVICE_QUEUE_CREATE_PROTECTED_BIT;
+      assert(presentation_family(families,{gfx,protected_queue,transfer},true)==1);
+      assert(presentation_family({}, {}, true)==-1);
+   }
    unsetenv("WINE_NVK_ASYNC_PRESENT");
    unsetenv("NULLMOTH_PRESENT_MAILBOX");
    assert(mailbox_requested());
