@@ -60,7 +60,7 @@ static id<MTLRenderPipelineState> make_pipeline(Context *c, NSString *fragment, 
     pd.fragmentFunction = [c->library newFunctionWithName:fragment];
     pd.colorAttachments[0].pixelFormat = color;
     pd.depthAttachmentPixelFormat = depth;
-    if (depth == MTLPixelFormatDepth32Float_Stencil8)
+    if (depth == MTLPixelFormatDepth32Float_Stencil8 || depth == MTLPixelFormatDepth24Unorm_Stencil8)
         pd.stencilAttachmentPixelFormat = depth;
     pd.rasterSampleCount = samples;
     id<MTLRenderPipelineState> pipeline = [c->device newRenderPipelineStateWithDescriptor:pd error:&error];
@@ -199,10 +199,38 @@ static int run_msaa(Context *c)
     return 0;
 }
 
-static int run_depth(Context *c, BOOL stencil)
+typedef struct {
+    const char *mode;
+    const char *name;
+    MTLPixelFormat format;
+    BOOL stencil;
+    NSUInteger readback_bytes;
+} DepthCase;
+
+static const DepthCase depth_cases[] = {
+    {"depth", "Depth32Float", MTLPixelFormatDepth32Float, NO, 4},
+    {"depthstencil", "Depth32Float_Stencil8", MTLPixelFormatDepth32Float_Stencil8, YES, 4},
+    {"depth16", "Depth16Unorm", MTLPixelFormatDepth16Unorm, NO, 2},
+    {"depth24stencil", "Depth24Unorm_Stencil8", MTLPixelFormatDepth24Unorm_Stencil8, YES, 0},
+};
+
+static float stored_depth(const DepthCase *dc, const uint8_t *row, NSUInteger x)
+{
+    if (dc->readback_bytes == 2) {
+        uint16_t value;
+        memcpy(&value, row + x * 2, sizeof value);
+        return value / 65535.0f;
+    }
+    float value;
+    memcpy(&value, row + x * 4, sizeof value);
+    return value;
+}
+
+static int run_depth(Context *c, const DepthCase *dc)
 {
     const MTLPixelFormat color_format = MTLPixelFormatRGBA8Unorm;
-    const MTLPixelFormat depth_format = stencil ? MTLPixelFormatDepth32Float_Stencil8 : MTLPixelFormatDepth32Float;
+    const MTLPixelFormat depth_format = dc->format;
+    const BOOL stencil = dc->stencil;
     id<MTLTexture> color = make_target(c, color_format, 1, 0);
     id<MTLTexture> depth = make_target(c, depth_format, 1, 0);
     id<MTLBuffer> color_readback = [c->device newBufferWithLength:c->row_bytes * c->height
@@ -256,8 +284,9 @@ static int run_depth(Context *c, BOOL stencil)
     draw(render, near, 0.0f, YES);
     [render endEncoding];
     copy_to_buffer(cmd, color, color_readback, c->row_bytes, c->width, c->height, MTLBlitOptionNone);
-    copy_to_buffer(cmd, depth, depth_readback, c->row_bytes, c->width, c->height,
-                   stencil ? MTLBlitOptionDepthFromDepthStencil : MTLBlitOptionNone);
+    if (dc->readback_bytes)
+        copy_to_buffer(cmd, depth, depth_readback, c->row_bytes, c->width, c->height,
+                       stencil ? MTLBlitOptionDepthFromDepthStencil : MTLBlitOptionNone);
     finish(cmd);
 
     const uint8_t *pixels = color_readback.contents;
@@ -272,19 +301,19 @@ static int run_depth(Context *c, BOOL stencil)
             const float ramp = (float)(center / c->width);
             const float want_depth = near_side ? ramp : 0.5f;
             const uint8_t *pixel = pixels + y * c->row_bytes + x * 4;
-            float got_depth;
-            memcpy(&got_depth, depths + y * c->row_bytes + x * 4, sizeof got_depth);
+            const float got_depth = dc->readback_bytes ? stored_depth(dc, depths + y * c->row_bytes, x) : want_depth;
+            const float tolerance = dc->readback_bytes == 2 ? 2.0f / 65535.0f : 1e-4f;
             const BOOL color_ok = near_side ? (pixel[0] == 0 && pixel[1] == 255 && pixel[2] == 0)
                                             : (pixel[0] == 255 && pixel[1] == 0 && pixel[2] == 0);
-            if (!color_ok || pixel[3] != 255 || fabsf(got_depth - want_depth) > 1e-4f) {
+            if (!color_ok || pixel[3] != 255 || fabsf(got_depth - want_depth) > tolerance) {
                 fprintf(stderr, "Pixel (%lu,%lu) differed: color %u %u %u %u depth %.6f (want %.6f)\n",
                         x, y, pixel[0], pixel[1], pixel[2], pixel[3], got_depth, want_depth);
                 return 1;
             }
         }
     }
-    printf("%s: %s depth test across two passes, color and depth matched\n", c->device.name.UTF8String,
-           stencil ? "Depth32Float_Stencil8" : "Depth32Float");
+    printf("%s: %s depth test across two passes, color%s matched\n", c->device.name.UTF8String, dc->name,
+           dc->readback_bytes ? " and depth" : "");
     return 0;
 }
 
@@ -294,9 +323,9 @@ int main(int argc, char **argv)
         alarm(45);
         require(argc == 2 || argc == 3 || argc == 5,
                 @"Usage: test_color_compression_gpu NVMTLDriver|--system "
-                 "[rgba|bgra|storage|msaa|depth|depthstencil [width height]]");
+                 "[rgba|bgra|storage|msaa|depth|depthstencil|depth16|depth24stencil [width height]]");
         const char *mode = argc >= 3 ? argv[2] : "rgba";
-        const char *modes[] = {"rgba", "bgra", "storage", "msaa", "depth", "depthstencil"};
+        const char *modes[] = {"rgba", "bgra", "storage", "msaa", "depth", "depthstencil", "depth16", "depth24stencil"};
         BOOL known = NO;
         for (size_t i = 0; i < sizeof modes / sizeof *modes; i++)
             known |= !strcmp(mode, modes[i]);
@@ -334,10 +363,9 @@ int main(int argc, char **argv)
 
         if (!strcmp(mode, "msaa"))
             return run_msaa(&c);
-        if (!strcmp(mode, "depth"))
-            return run_depth(&c, NO);
-        if (!strcmp(mode, "depthstencil"))
-            return run_depth(&c, YES);
+        for (size_t i = 0; i < sizeof depth_cases / sizeof *depth_cases; i++)
+            if (!strcmp(mode, depth_cases[i].mode))
+                return run_depth(&c, &depth_cases[i]);
         return run_color(&c, !strcmp(mode, "bgra"), !strcmp(mode, "storage"));
     }
 }
