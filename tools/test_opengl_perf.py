@@ -43,6 +43,7 @@ static uint64_t copied_bindings[NVMTL_BINDING_WORDS];
 static int nvmtl_enc78_on(int flag) { return enabled; }
 static int nvmtl_table_ubo(void) { return dynamic; }
 static int nvmtl_dirty_only_on(void) { return 1; }
+static nvmtl_bindtable *nvmtl_bindtable_alloc(void) { return (nvmtl_bindtable *)calloc(1, sizeof(nvmtl_bindtable)); }
 static void nvmtl_enc78_count(int key, int count) {}
 static int nvmtl_address_snapshot(nvk_cmdbuf *c, uint32_t which, VkDescriptorBufferInfo *out) {
     snapshots++;

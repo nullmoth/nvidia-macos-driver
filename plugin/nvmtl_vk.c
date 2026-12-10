@@ -3370,6 +3370,50 @@ typedef struct { nvmtl_slot s[2][NVMTL_NBIND];
                  uint32_t hzseen[2][NVMTL_NBIND];   /* region<<1|write the slot was last collected in */
                  uint32_t hzany;   /* some dirty bit is set */
                  nvmtl_host_copy_bindings host_copies; } nvmtl_bindtable;
+#define NVMTL_BINDTABLE_POOL_CAP 32u
+static pthread_mutex_t g_btab_lock = PTHREAD_MUTEX_INITIALIZER;
+static nvmtl_bindtable *g_btab_pool[NVMTL_BINDTABLE_POOL_CAP];
+static unsigned g_btab_npool;
+static int nvmtl_bindtable_pool_on(void)
+{
+    static int on = -1;
+    int v = __atomic_load_n(&on, __ATOMIC_ACQUIRE);
+    if (v < 0) {
+        const char *e = getenv("NVMTL_BINDTABLE_POOL");
+        v = !(e && e[0] == '0');
+        __atomic_store_n(&on, v, __ATOMIC_RELEASE);
+    }
+    return v;
+}
+static nvmtl_bindtable *nvmtl_bindtable_alloc(void)
+{
+    if (nvmtl_bindtable_pool_on()) {
+        nvmtl_bindtable *t = NULL;
+        pthread_mutex_lock(&g_btab_lock);
+        if (g_btab_npool)
+            t = g_btab_pool[--g_btab_npool];
+        pthread_mutex_unlock(&g_btab_lock);
+        if (t) {
+            memset(t, 0, sizeof(*t));
+            return t;
+        }
+    }
+    return (nvmtl_bindtable *)calloc(1, sizeof(nvmtl_bindtable));
+}
+static void nvmtl_bindtable_free(nvmtl_bindtable *t)
+{
+    if (!t)
+        return;
+    if (nvmtl_bindtable_pool_on()) {
+        pthread_mutex_lock(&g_btab_lock);
+        if (g_btab_npool < NVMTL_BINDTABLE_POOL_CAP) {
+            g_btab_pool[g_btab_npool++] = t;
+            t = NULL;
+        }
+        pthread_mutex_unlock(&g_btab_lock);
+    }
+    free(t);
+}
 // The model asks for the reads a barrier's destination must cover and for an image's access layout; this layer keeps
 // the whole read mask and the optimized layouts.
 static inline VkAccessFlags nvmtl_dst_reads(void) { return VK_ACCESS_MEMORY_READ_BIT; }
@@ -4117,7 +4161,7 @@ static int nvmtl_bind_slot(nvk_cmdbuf *c, uint32_t set, uint32_t binding, uint8_
         kind = NVMTL_SLOT_NONE; h = NULL; off = 0;
     }
     if (!c->table) {
-        c->table = calloc(1, sizeof(nvmtl_bindtable));
+        c->table = nvmtl_bindtable_alloc();
         if (!c->table) { nvlog("vk: out of memory for the binding table"); return -1; }
     }
     nvmtl_bindtable *t = (nvmtl_bindtable *)c->table;
@@ -4880,7 +4924,7 @@ static VkDescriptorSet nvmtl_snapshot_set_c(nvk_cmdbuf *c, uint32_t which, const
     // A command buffer that has bound nothing yet still gets a (zeroed, all-empty) table: without one no set could be
     // reused, and every draw of a resource-free pipeline made and wrote a whole set. An empty slot and a missing table
     // write the same dummies.
-    if (!c->table && nvmtl_enc78_on(NVMTL_E78_H3)) c->table = calloc(1, sizeof(nvmtl_bindtable));
+    if (!c->table && nvmtl_enc78_on(NVMTL_E78_H3)) c->table = nvmtl_bindtable_alloc();
     nvmtl_bindtable *t = (nvmtl_bindtable *)c->table;
     VkDescriptorBufferInfo uniformInfo, *uniform = NULL;
     if (p->gl_uniform_layout) {
@@ -9369,7 +9413,7 @@ static void nvmtl_cmd_retire(nvk_cmdbuf *c)
     }
     c->render_shadows = c->active_render_shadows = NULL;
     c->fetch_last_set = NULL;   // freed with the sets above
-    free(c->table); c->table = NULL;
+    nvmtl_bindtable_free((nvmtl_bindtable *)c->table); c->table = NULL;
     nvmtl_address_page *page = c->address_pages;
     const int keep = nvmtl_keep_verdict(c->wseq);
     // A page is reused or destroyed only once the queue has completed the highest submit that referenced it
