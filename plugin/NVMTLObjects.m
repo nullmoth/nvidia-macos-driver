@@ -4369,6 +4369,29 @@ static BOOL nvmtl_pixel_sampler_update(NSMutableDictionary *states, NSString *in
     if (state) states[index] = state; else [states removeObjectForKey:index];
     return YES;
 }
+static os_unfair_lock gSamplerKeyLock = OS_UNFAIR_LOCK_INIT;
+static NSMutableArray *gSamplerKeyCache;
+static NSData *nvmtl_sampler_key_cached(NSDictionary *vertex, NSDictionary *fragment) {
+    NSData *hit = nil;
+    os_unfair_lock_lock(&gSamplerKeyLock);
+    for (NSArray *entry in gSamplerKeyCache) {
+        if ([entry[0] isEqual:vertex] && [entry[1] isEqual:fragment]) { hit = entry[2]; break; }
+    }
+    os_unfair_lock_unlock(&gSamplerKeyLock);
+    return hit;
+}
+static void nvmtl_sampler_key_store(NSDictionary *vertex, NSDictionary *fragment, NSData *key) {
+    if (!key) return;
+    NSArray *rec = @[[vertex copy], [fragment copy], key];
+    os_unfair_lock_lock(&gSamplerKeyLock);
+    if (!gSamplerKeyCache) gSamplerKeyCache = [NSMutableArray arrayWithCapacity:32];
+    for (NSArray *entry in gSamplerKeyCache) {
+        if ([entry[0] isEqual:vertex] && [entry[1] isEqual:fragment]) { os_unfair_lock_unlock(&gSamplerKeyLock); return; }
+    }
+    if (gSamplerKeyCache.count >= 32) [gSamplerKeyCache removeObjectAtIndex:0];
+    [gSamplerKeyCache addObject:rec];
+    os_unfair_lock_unlock(&gSamplerKeyLock);
+}
 - (NVMTLRenderPipelineState *)nvmtlSamplerPipeline {
     NVMTLRenderPipelineState *selected=_ps;
     {
@@ -4379,11 +4402,17 @@ static BOOL nvmtl_pixel_sampler_update(NSMutableDictionary *states, NSString *in
                 if ([entry[0] isEqual:vertex] && [entry[1] isEqual:fragment]) { _pixelSamplerKey=entry[2]; break; }
             }
             if (!_pixelSamplerKey) {
-                vS=nvmtl_pixel_sampler_norm(vertex); fS=nvmtl_pixel_sampler_norm(fragment);
-                _pixelSamplerKey=[NSJSONSerialization dataWithJSONObject:@[vS,fS] options:NSJSONWritingSortedKeys error:NULL];
-                if (!_pixelSamplerKeys) _pixelSamplerKeys=[NSMutableArray new];
-                if (_pixelSamplerKeys.count == 8) [_pixelSamplerKeys removeObjectAtIndex:0];
-                [_pixelSamplerKeys addObject:@[[vertex copy],[fragment copy],_pixelSamplerKey]];
+                _pixelSamplerKey = nvmtl_sampler_key_cached(vertex, fragment);
+                if (!_pixelSamplerKey) {
+                    vS=nvmtl_pixel_sampler_norm(vertex); fS=nvmtl_pixel_sampler_norm(fragment);
+                    _pixelSamplerKey=[NSJSONSerialization dataWithJSONObject:@[vS,fS] options:NSJSONWritingSortedKeys error:NULL];
+                    nvmtl_sampler_key_store(vertex, fragment, _pixelSamplerKey);
+                }
+                if (_pixelSamplerKey) {
+                    if (!_pixelSamplerKeys) _pixelSamplerKeys=[NSMutableArray new];
+                    if (_pixelSamplerKeys.count == 8) [_pixelSamplerKeys removeObjectAtIndex:0];
+                    [_pixelSamplerKeys addObject:@[[vertex copy],[fragment copy],_pixelSamplerKey]];
+                }
             }
         }
         NSData *key=_pixelSamplerKey;
