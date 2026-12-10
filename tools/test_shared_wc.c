@@ -131,6 +131,31 @@ int main(void)
       for (int b = 0; b < (int)sizeof pg * 8; b++) { pg[b / 8] ^= (unsigned char)(1 << (b % 8)); if (nvmtl_swc_hash(pg, sizeof pg) == h0) miss++; pg[b / 8] ^= (unsigned char)(1 << (b % 8)); }
       ARM("all 32768 single-bit changes of a zero page change its hash", miss == 0); }
 
+    { int miss = 0;
+      for (size_t len = 1; len <= 65; len++) {
+          unsigned char buf[65] = {0};
+          const uint64_t h0 = nvmtl_swc_hash(buf, len);
+          for (size_t i = 0; i < len; i++) {
+              buf[i] ^= 0x80;
+              if (nvmtl_swc_hash(buf, len) == h0) miss++;
+              buf[i] ^= 0x80;
+          }
+      }
+      ARM("short unaligned lengths 1..65 detect every byte flip", miss == 0); }
+
+    { nvmtl_swc ro; nvmtl_swc_range rr[8];
+      nvmtl_swc_init(&ro, N);
+      for (size_t i = 0; i < N; i++) host[i] = (unsigned char)(i * 13 + 5);
+      int n1 = nvmtl_swc_before_submit(&ro, host, rr, 8);
+      upload(rr, n1);
+      int n2 = nvmtl_swc_before_submit(&ro, host, rr, 8);
+      host[4 * NVMTL_SWC_PAGE + 77] ^= 0x42;
+      int n3 = nvmtl_swc_before_submit(&ro, host, rr, 8);
+      upload(rr, n3);
+      ARM("skipping sync_out on read-only submit preserves clean submits and detects subsequent CPU edits",
+          n1 == 1 && n2 == 0 && n3 == 1 && rr[0].lo == 4 * NVMTL_SWC_PAGE && rr[0].hi == 5 * NVMTL_SWC_PAGE && memcmp(host, vram, N) == 0);
+      nvmtl_swc_free(&ro); }
+
     nvmtl_swc_free(&s);
     printf("%s\n", fails ? "FAILED" : "all arms passed");
     return fails != 0;

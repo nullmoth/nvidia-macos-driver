@@ -9450,7 +9450,7 @@ int nvmtl_vk_cmd_abandon(nvk_cmdbuf *c)
 static pthread_mutex_t nvmtl_submit_mutex = PTHREAD_RECURSIVE_MUTEX_INITIALIZER;
 void (*nvmtl_pre_submit_hook)(void);
 void (*nvmtl_pre_release_hook)(void *);
-typedef struct { nvk_cmdbuf cb; unsigned begun, n, fills, copies, nhold; unsigned long long bytes; void *hold[4]; } nvmtl_prologue;
+typedef struct { nvk_cmdbuf cb; unsigned begun, n, fills, copies, nhold; unsigned long long bytes; void *hold[8]; } nvmtl_prologue;
 static __thread nvmtl_prologue *g_pre_cur;
 static _Atomic unsigned long long g_pre_subs, g_pre_copies, g_pre_fills, g_pre_bytes, g_pre_fail;
 static int nvmtl_prologue_on(void)
@@ -10508,6 +10508,44 @@ int nvmtl_vk_image_write(nvk_queue *q, nvk_image *img, const void *src, size_t r
     const int rc = nvmtl_vk_submit_wait_at(c, "surface upload");
     if (sl->buf.size > NVMTL_UPSTAGE_KEEP) { nvmtl_vk_buffer_destroy(&sl->buf); memset(&sl->buf, 0, sizeof sl->buf); }
     return rc;
+}
+
+int nvmtl_vk_copy_buffer_batch(nvk_queue *q, const nvmtl_copy_op *ops, unsigned count)
+{
+    if (!count) return 0;
+    const uint64_t t0 = nvmtl_perf_now();
+    size_t total = 0;
+    for (unsigned i = 0; i < count; i++) {
+        const nvmtl_copy_op *o = &ops[i];
+        if (!o->size) continue;
+        if (!o->src || !o->dst || !o->src->buf || !o->dst->buf) return -1;
+        if (o->src_off > o->src->size || o->size > o->src->size - o->src_off ||
+            o->dst_off > o->dst->size || o->size > o->dst->size - o->dst_off) return -1;
+        total += o->size;
+    }
+    if (!total) return 0;
+    nvk_cmdbuf c; if (nvmtl_vk_cmd_begin(q, &c)) return -1;
+    nvmtl_vk_cmd_barrier(&c);
+    for (unsigned i = 0; i < count; i++) {
+        const nvmtl_copy_op *o = &ops[i];
+        if (!o->size) continue;
+        VkBufferCopy bc = { o->src_off, o->dst_off, o->size };
+        pvkCmdCopyBuffer(c.cb, (VkBuffer)o->src->buf, (VkBuffer)o->dst->buf, 1, &bc);
+        if (nvmtl_fx_records_on()) {
+            const uint64_t da = nvmtl_vk_buffer_address(o->dst), sa = nvmtl_vk_buffer_address(o->src);
+            pthread_mutex_lock(&g_fx_lock);
+            nvmtl_fx_copy_note(&g_fx, da ? da + o->dst_off : 0, o->size, sa ? sa + o->src_off : 0,
+                               o->src->map ? (const uint8_t *)o->src->map + o->src_off : NULL,
+                               g_cmd_submitted, c.cb, c.fx.total);
+            pthread_mutex_unlock(&g_fx_lock);
+        }
+    }
+    nvmtl_vk_cmd_barrier(&c);
+    const int k0 = g_perf_kind; g_perf_kind |= 2;
+    const int r = nvmtl_vk_submit_wait(&c);
+    g_perf_kind = k0;
+    nvmtl_perf_note(NVP_COPY, t0, total);
+    return r;
 }
 
 int nvmtl_vk_copy_buffer(nvk_queue *q, nvk_buffer *src, size_t srcOff, nvk_buffer *dst, size_t dstOff, size_t size)

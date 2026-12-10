@@ -18,8 +18,9 @@ removed_start = events.index('static NSError *nvmtl_device_removed_error(void)')
 removed_error = events[removed_start:events.index('\n}\n', removed_start) + 3]
 objects = (root / 'plugin/NVMTLObjects.m').read_text()
 shared_copy_start = objects.index('static inline BOOL nvmtl_shared_host_copy(')
-shared_copy = objects[shared_copy_start:objects.index('\n}', shared_copy_start) + 2]
-start = objects.index('static os_unfair_lock gSwcLock = OS_UNFAIR_LOCK_INIT;')   # the shared-VRAM working copy and the sync routines that use it
+tracked_start = objects.index('static inline BOOL nvmtl_shared_tracked_copy(', shared_copy_start)
+shared_copy = objects[shared_copy_start:objects.index('\n}', tracked_start) + 2]
+start = objects.index('typedef struct {\n    __unsafe_unretained NVMTLBuffer *buf;')
 sync = objects[start:]
 vk_header = (root / 'plugin/nvmtl_vk.h').read_text()
 access = vk_header[vk_header.index('enum { NVMTL_HOST_COPY_TRACK_LIMIT'):
@@ -59,6 +60,31 @@ static int nvmtl_vk_copy_buffer(void *q, Buffer *from, size_t off,
                                Buffer *to, size_t dst, size_t size) {
     memcpy((char *)to->map + dst, (char *)from->map + off, size); managedCopies++; return 0;
 }
+typedef struct { Buffer *src; size_t src_off; Buffer *dst; size_t dst_off; size_t size; } nvmtl_copy_op;
+static int nvmtl_vk_copy_buffer_batch(void *q, const nvmtl_copy_op *ops, unsigned count) {
+    for (unsigned i = 0; i < count; i++) {
+        if (ops[i].size) memcpy((char *)ops[i].dst->map + ops[i].dst_off, (char *)ops[i].src->map + ops[i].src_off, ops[i].size);
+    }
+    if (count) managedCopies++;
+    return 0;
+}
+typedef struct nvmtl_swc_pending_batch {
+    NSMutableArray<NVMTLBuffer *> *inputs;
+    NSMutableArray<NVMTLBuffer *> *uploaded;
+    int flushed;
+} nvmtl_swc_pending_batch;
+static void (*nvmtl_pre_submit_hook)(void);
+static void (*nvmtl_pre_release_hook)(void *);
+static void nvmtl_swc_pre_flush(void);
+static void nvmtl_presubmit(void) { nvmtl_swc_pre_flush(); }
+static void nvmtl_pre_release(void *p) { if (p) CFRelease(p); }
+static int nvmtl_vk_pre_open(void) { return 1; }
+static int nvmtl_vk_pre_copy(Buffer *src, size_t srcOff, Buffer *dst, size_t dstOff, size_t size) {
+    memcpy((char *)dst->map + dstOff, (char *)src->map + srcOff, size); managedCopies++; return 0;
+}
+static void nvmtl_vk_pre_hold(void *retained) { if (nvmtl_pre_release_hook && retained) nvmtl_pre_release_hook(retained); }
+static void nvmtl_buffer_sync_in(NVMTLBuffer *b);
+static void nvmtl_buffer_sync_out(NVMTLBuffer *b);
 #define nvlog(...) ((void)0)
 // what the WindowServer capture path (NVMTLEventSync.m) asks of the kernel. The marks are off until an arm turns them
 // on; KERNEL_HALF=1 is an accelerator that publishes NVAccelSurfaceWait, 0 one without it. Every kernel mark is logged
@@ -181,7 +207,7 @@ static void fakeGPU(void) {
     assert(testGPU[0]==expectedPixel); // Submission must see the latest CPU bytes.
     if (!submitResult) memset(testGPU,writtenPixel,16);
 }
-static int nvmtl_vk_submit_begin(Commands *cmd, nvmtl_inflight *f) { begins++; fakeGPU(); return submitResult; }
+static int nvmtl_vk_submit_begin(Commands *cmd, nvmtl_inflight *f) { if (nvmtl_pre_submit_hook) nvmtl_pre_submit_hook(); begins++; fakeGPU(); return submitResult; }
 static int nvmtl_vk_submit_wait(Commands *cmd) { waits++; fakeGPU(); return submitResult; }
 // the part-advance path finishes a begun submission; the ahead lane is off in these fixtures
 // finishing waits for the work begin submitted: it counts as the wait and the GPU's write lands
@@ -277,11 +303,15 @@ int main(void) { @autoreleasepool {
     NVMTLComputePipelineState *pipeline=[NVMTLComputePipelineState new];
     pipeline->_p.compute_readonly_slots=1;
     NVMTLComputePipelineState *second=[NVMTLComputePipelineState new];
-    second->_p.compute_readonly_slots=1;
-    for (unsigned mode=0; mode<6; mode++) {
+    second->_p.compute_readonly_slots=2;
+    NVMTLComputePipelineState *secondRO=[NVMTLComputePipelineState new];
+    secondRO->_p.compute_readonly_slots=1;
+    for (unsigned mode=0; mode<7; mode++) {
         memset(cpu,23,16); expectedPixel=23; writtenPixel=57;
-        event->expected=mode ? 57 : 23;
+        const BOOL elide = (mode == 0 || mode == 6);
+        event->expected = elide ? 23 : 57;
         cb=makeCommand(mode==5 ? [NSSet setWithObjects:b,pipeline,second,nil] :
+                       mode==6 ? [NSSet setWithObjects:b,pipeline,secondRO,nil] :
                                  [NSSet setWithObjects:b,pipeline,nil],event);
         NVMTLSubmissionPart *part=cb->_parts[0];
         part->copyBindings=(nvmtl_host_copy_bindings){.buffers={b->_b.buf},.slots={1},.count=1};
@@ -291,7 +321,7 @@ int main(void) { @autoreleasepool {
         if (mode==4) part->copyBindings.buffers[0]=cpu;
         const unsigned uploadsBefore=uploads, downloadsBefore=downloads, signalsBefore=event->signals;
         assert([cb nvmtlAdvancePart] && !cb->_cbError && cb->_executionDone);
-        assert(uploads==uploadsBefore+1 && downloads==downloadsBefore+(mode!=0) && event->signals==signalsBefore+1);
+        assert(uploads==uploadsBefore+1 && downloads==downloadsBefore+(!elide) && event->signals==signalsBefore+1);
         b->_texSeen=NO;
     }
     // A commit still putting its kernel marks in is not submitted ahead: the GPU would start a write that no mark holds.
