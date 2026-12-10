@@ -1,3 +1,4 @@
+/* cc -I plugin tools/test_hazard_policy.c -o /tmp/test_hazard_policy && /tmp/test_hazard_policy */
 #include "nvmtl_hazard_policy.h"
 #include <stdio.h>
 
