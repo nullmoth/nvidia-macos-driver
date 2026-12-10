@@ -1,5 +1,6 @@
 use super::block_split::{labelled_block, CallSiteSplit};
-use crate::fxhash::HashMap;
+use crate::fxhash::{HashMap, HashSet};
+use crate::passes::ensure_address_table;
 use crate::passes::value_queries::type_def_of;
 use crate::passes::Ctx;
 use crate::spirv_module::{Instruction, Operand};
@@ -99,13 +100,12 @@ fn id_operand(inst: &Instruction, index: usize) -> Result<Word, String> {
 struct Lowering {
     rq_ptr_ty: Word,
     as_ty: Word,
-    as_ptr_ty: Word,
     uint: Word,
     bool_ty: Word,
     c0: Word,
     c1: Word,
     queries: HashMap<Word, Word>,
-    structures: HashMap<Word, Word>,
+    structure_roots: HashSet<Word>,
     dead_chains: Vec<Word>,
     query_sides: HashMap<Word, Word>,
     side: Option<(Word, Word)>,
@@ -113,7 +113,11 @@ struct Lowering {
 
 #[derive(Clone, Copy, Debug)]
 enum Structure {
-    Variable(Word),
+    BoundBuffer {
+        root: Word,
+        location: u32,
+        table: (Word, Word, Option<Word>),
+    },
     Address {
         root: Word,
         storage: StorageClass,
@@ -131,7 +135,6 @@ impl Lowering {
         let rq_ty = ctx.get_or_create(Op::TypeRayQueryKHR, None, Vec::new());
         let rq_ptr_ty = ctx.ty_ptr(StorageClass::Function, rq_ty);
         let as_ty = ctx.get_or_create(Op::TypeAccelerationStructureKHR, None, Vec::new());
-        let as_ptr_ty = ctx.ty_ptr(StorageClass::UniformConstant, as_ty);
         let uint = ctx.ty_uint();
         let bool_ty = ctx.ty_bool();
         let c0 = ctx.const_uint(0);
@@ -139,13 +142,12 @@ impl Lowering {
         Self {
             rq_ptr_ty,
             as_ty,
-            as_ptr_ty,
             uint,
             bool_ty,
             c0,
             c1,
             queries: HashMap::default(),
-            structures: HashMap::default(),
+            structure_roots: HashSet::default(),
             dead_chains: Vec::new(),
             query_sides: HashMap::default(),
             side: None,
@@ -235,46 +237,16 @@ impl Lowering {
                         ));
                     }
                     let root = cursor;
-                    if let Some(&var) = self.structures.get(&root) {
-                        self.dead_chains.extend(chain);
-                        return Ok(Structure::Variable(var));
-                    }
-                    let var = ctx.module.fresh_id();
-                    ctx.new_globals.push(Instruction::new(
-                        Op::Variable,
-                        Some(self.as_ptr_ty),
-                        Some(var),
-                        vec![Operand::StorageClass(StorageClass::UniformConstant)],
-                    ));
-                    let copied: Vec<Instruction> = ctx
-                        .module
-                        .annotations
-                        .iter()
-                        .filter(|d| {
-                            d.class.opcode == Op::Decorate
-                                && d.operands.first() == Some(&Operand::IdRef(root))
-                                && matches!(
-                                    d.operands.get(1),
-                                    Some(Operand::Decoration(Decoration::DescriptorSet))
-                                        | Some(Operand::Decoration(Decoration::Binding))
-                                )
-                        })
-                        .cloned()
-                        .collect();
-                    if copied.len() != 2 {
-                        return Err(format!(
-                            "ray query: the acceleration structure root %{root} carries {} of the 2 set/binding decorations",
-                            copied.len()
-                        ));
-                    }
-                    for mut d in copied {
-                        d.operands[0] = Operand::IdRef(var);
-                        ctx.module.annotations.push(d);
-                    }
-                    ctx.interface.push(var);
-                    self.structures.insert(root, var);
+                    let location = buffer_location_of(ctx, root)?;
+                    self.structure_roots.insert(root);
+                    let table = ensure_address_table(ctx)?;
+                    ctx.add_capability(Capability::Int64);
                     self.dead_chains.extend(chain);
-                    return Ok(Structure::Variable(var));
+                    return Ok(Structure::BoundBuffer {
+                        root,
+                        location,
+                        table,
+                    });
                 }
                 Op::AccessChain | Op::InBoundsAccessChain | Op::Bitcast | Op::CopyObject | Op::PtrAccessChain => {
                     chain.push(cursor);
@@ -413,15 +385,11 @@ impl Lowering {
                 ));
                 id
             }
-            Structure::Variable(var) => {
-                let id = ctx.module.fresh_id();
-                out.push(Instruction::new(
-                    Op::Load,
-                    Some(self.as_ty),
-                    Some(id),
-                    vec![Operand::IdRef(var)],
-                ));
-                id
+            Structure::BoundBuffer {
+                location, table, ..
+            } => {
+                let address = self.load_table_address(out, ctx, table, location);
+                self.convert_address(out, ctx, address)
             }
             Structure::Address {
                 root,
@@ -431,47 +399,117 @@ impl Lowering {
                 let word_ptr_ty = ctx.ty_ptr(storage, self.uint);
                 let low = self.load_word(out, ctx, root, word_ptr_ty, word_index);
                 let high = self.load_word(out, ctx, root, word_ptr_ty, word_index + 1);
-                ctx.add_capability(Capability::Int64);
-                let ulong = ctx.ty_ulong();
-                let low64 = ctx.module.fresh_id();
-                out.push(Instruction::new(
-                    Op::UConvert,
-                    Some(ulong),
-                    Some(low64),
-                    vec![Operand::IdRef(low)],
-                ));
-                let high64 = ctx.module.fresh_id();
-                out.push(Instruction::new(
-                    Op::UConvert,
-                    Some(ulong),
-                    Some(high64),
-                    vec![Operand::IdRef(high)],
-                ));
-                let thirty_two = ctx.const_uint(32);
-                let shifted = ctx.module.fresh_id();
-                out.push(Instruction::new(
-                    Op::ShiftLeftLogical,
-                    Some(ulong),
-                    Some(shifted),
-                    vec![Operand::IdRef(high64), Operand::IdRef(thirty_two)],
-                ));
-                let address = ctx.module.fresh_id();
-                out.push(Instruction::new(
-                    Op::BitwiseOr,
-                    Some(ulong),
-                    Some(address),
-                    vec![Operand::IdRef(low64), Operand::IdRef(shifted)],
-                ));
-                let id = ctx.module.fresh_id();
-                out.push(Instruction::new(
-                    Op::ConvertUToAccelerationStructureKHR,
-                    Some(self.as_ty),
-                    Some(id),
-                    vec![Operand::IdRef(address)],
-                ));
-                id
+                let address = self.join_address_words(out, ctx, low, high);
+                self.convert_address(out, ctx, address)
             }
         }
+    }
+
+    fn join_address_words(
+        &self,
+        out: &mut Vec<Instruction>,
+        ctx: &mut Ctx,
+        low: Word,
+        high: Word,
+    ) -> Word {
+        ctx.add_capability(Capability::Int64);
+        let ulong = ctx.ty_ulong();
+        let low64 = ctx.module.fresh_id();
+        out.push(Instruction::new(
+            Op::UConvert,
+            Some(ulong),
+            Some(low64),
+            vec![Operand::IdRef(low)],
+        ));
+        let high64 = ctx.module.fresh_id();
+        out.push(Instruction::new(
+            Op::UConvert,
+            Some(ulong),
+            Some(high64),
+            vec![Operand::IdRef(high)],
+        ));
+        let thirty_two = ctx.const_uint(32);
+        let shifted = ctx.module.fresh_id();
+        out.push(Instruction::new(
+            Op::ShiftLeftLogical,
+            Some(ulong),
+            Some(shifted),
+            vec![Operand::IdRef(high64), Operand::IdRef(thirty_two)],
+        ));
+        let address = ctx.module.fresh_id();
+        out.push(Instruction::new(
+            Op::BitwiseOr,
+            Some(ulong),
+            Some(address),
+            vec![Operand::IdRef(low64), Operand::IdRef(shifted)],
+        ));
+        address
+    }
+
+    fn convert_address(&self, out: &mut Vec<Instruction>, ctx: &mut Ctx, address: Word) -> Word {
+        let id = ctx.module.fresh_id();
+        out.push(Instruction::new(
+            Op::ConvertUToAccelerationStructureKHR,
+            Some(self.as_ty),
+            Some(id),
+            vec![Operand::IdRef(address)],
+        ));
+        id
+    }
+
+    fn load_table_address(
+        &self,
+        out: &mut Vec<Instruction>,
+        ctx: &mut Ctx,
+        table: (Word, Word, Option<Word>),
+        location: u32,
+    ) -> Word {
+        let (table_var, element_ptr_ty, wide) = table;
+        let location = ctx.const_uint(location);
+        if let Some(ulong) = wide {
+            let ptr = ctx.module.fresh_id();
+            out.push(Instruction::new(
+                Op::AccessChain,
+                Some(element_ptr_ty),
+                Some(ptr),
+                vec![
+                    Operand::IdRef(table_var),
+                    Operand::IdRef(self.c0),
+                    Operand::IdRef(location),
+                ],
+            ));
+            let address = ctx.module.fresh_id();
+            out.push(Instruction::new(
+                Op::Load,
+                Some(ulong),
+                Some(address),
+                vec![Operand::IdRef(ptr)],
+            ));
+            return address;
+        }
+        let mut words = [0; 2];
+        for (component, word) in [self.c0, self.c1].into_iter().zip(words.iter_mut()) {
+            let ptr = ctx.module.fresh_id();
+            out.push(Instruction::new(
+                Op::AccessChain,
+                Some(element_ptr_ty),
+                Some(ptr),
+                vec![
+                    Operand::IdRef(table_var),
+                    Operand::IdRef(self.c0),
+                    Operand::IdRef(location),
+                    Operand::IdRef(component),
+                ],
+            ));
+            *word = ctx.module.fresh_id();
+            out.push(Instruction::new(
+                Op::Load,
+                Some(self.uint),
+                Some(*word),
+                vec![Operand::IdRef(ptr)],
+            ));
+        }
+        self.join_address_words(out, ctx, words[0], words[1])
     }
 
     fn load_word(
@@ -655,20 +693,14 @@ impl Lowering {
         ctx: &mut Ctx,
         structure: Structure,
     ) -> Result<Option<Word>, String> {
-        let Structure::Variable(var) = structure else {
+        let Structure::BoundBuffer { root, .. } = structure else {
             return Ok(None);
         };
-        let root = self
-            .structures
-            .iter()
-            .find(|(_, v)| **v == var)
-            .map(|(r, _)| *r);
-        let Some(root) = root else { return Ok(None) };
         if let Some((served, block)) = self.side {
             return Ok((served == root).then_some(block));
         }
         let set = ctx.module.annotations.iter().find_map(|d| match d.operands.as_slice() {
-            [Operand::IdRef(t), Operand::Decoration(Decoration::DescriptorSet), Operand::LiteralBit32(v)] if *t == var => Some(*v),
+            [Operand::IdRef(t), Operand::Decoration(Decoration::DescriptorSet), Operand::LiteralBit32(v)] if *t == root => Some(*v),
             _ => None,
         });
         let Some(set) = set else { return Ok(None) };
@@ -979,6 +1011,32 @@ impl Lowering {
             accept_any_intersection: id_operand(call, n - 1)?,
         })
     }
+}
+
+fn buffer_location_of(ctx: &Ctx, root: Word) -> Result<u32, String> {
+    let binding = ctx
+        .module
+        .annotations
+        .iter()
+        .find_map(|d| match d.operands.as_slice() {
+            [Operand::IdRef(target), Operand::Decoration(Decoration::Binding), Operand::LiteralBit32(binding)]
+                if *target == root =>
+            {
+                Some(*binding)
+            }
+            _ => None,
+        })
+        .ok_or_else(|| {
+            format!("ray query: the acceleration structure root %{root} carries no binding decoration")
+        })?;
+    let buffers = ctx.descriptor_layout.buffers;
+    if !buffers.contains(binding) {
+        return Err(format!(
+            "ray query: the acceleration structure root %{root} is bound at descriptor binding {binding}, outside the buffer range [{},{})",
+            buffers.start, buffers.end
+        ));
+    }
+    Ok(binding - buffers.start)
 }
 
 /// Whether an instruction produces a 64-bit integer.
@@ -1617,7 +1675,7 @@ pub(in crate::passes) fn lower_ray_queries(
             remove_definition(ctx, entry_idx, id);
         }
     }
-    for root in lw.structures.keys() {
+    for root in &lw.structure_roots {
         if id_is_used(ctx, entry_idx, *root) {
             return Err(format!(
                 "ray query: the acceleration structure parameter %{root} is also used as ordinary memory; this pass carries it only as a structure"
