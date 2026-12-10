@@ -1,6 +1,6 @@
 --- a/src/nouveau/vulkan/nvkmd/nvrm/nvkmd_nvrm_pdev.c
 +++ b/src/nouveau/vulkan/nvkmd/nvrm/nvkmd_nvrm_pdev.c
-@@ -103,6 +103,7 @@
+@@ -104,6 +104,7 @@
  #include "ctrl/ctrl2080/ctrl2080gr.h" // NV2080_CTRL_CMD_GR_GET_GPC_MASK
  #include "ctrl/ctrl2080/ctrl2080mc.h" // NV2080_CTRL_CMD_MC_GET_ARCH_INFO
  #include "ctrl/ctrl2080/ctrl2080gpu.h" // NV2080_CTRL_CMD_GPU_GET_NAME_STRING
@@ -8,13 +8,10 @@
  #include "ctrl/ctrl2080/ctrl2080perf.h" // b81: NV2080_CTRL_CMD_PERF_BOOST
  #include "../../nvmtl_cfg.h"
  
-@@ -432,7 +433,32 @@
-    } else {
-       info->max_smem_per_wg_kB =
-          info->sm_smem_sizes_kB[info->sm_smem_size_count - 1];
-+   }
-+}
-+
+@@ -492,6 +493,31 @@
+    }
+ }
+ 
 +static bool
 +nvkmd_nvrm_has_async_ce(struct nvkmd_nvrm_pdev *pdev, struct NvRmApi *rm)
 +{
@@ -36,18 +33,25 @@
 +      if (nvRmApiControl(rm, pdev->hSubdevice, NV2080_CTRL_CMD_CE_GET_CAPS_V2, &cc, sizeof cc) == NV_OK &&
 +          !NV2080_CTRL_CE_GET_CAP(cc.capsTbl, NV2080_CTRL_CE_CAPS_CE_GRCE))
 +         return true;
-    }
++   }
 +   return false;
- }
- 
++}
++
  static VkResult   /* only nvkmd_nvrm_enum_pdev below calls it (26.3 builds with -Werror=missing-prototypes) */
-@@ -585,7 +611,7 @@
-     * - zcull: RM has NV2080_CTRL_CMD_GR_GET_ZCULL_INFO + a ctxsw zcull bind; NVIDIA's driver uses it */
+ nvkmd_nvrm_create_pdev(struct vk_object_base *log_obj,
+                        enum nvk_debug debug_flags,
+@@ -637,11 +663,10 @@
+     * Upstream's nouveau backend uses the CPU cache-line granularity (nvkmd_nouveau_pdev.c). */
+    pdev->base.dev_info.nc_atom_size_B = util_cache_granularity();
+    /* Not yet over NVRM (each one a logged gap, off = the live driver's behaviour):
+-    * - video: NVK's NVDEC decode (needs an NVDEC channel class from RM; our VideoToolbox path is separate)
+-    * - transfer queue: a copy-engine-only queue family (ctx->ceOnly exists; needs its own gate) */
++    * - video: NVK's NVDEC decode (needs an NVDEC channel class from RM; our VideoToolbox path is separate) */
     pdev->base.dev_info.cls_vdec = 0;
     pdev->base.dev_info.has_video = false;
 -   pdev->base.dev_info.has_transfer_queue = false;
 +   pdev->base.dev_info.has_transfer_queue = nvkmd_nvrm_has_async_ce(pdev, &rm);
-    pdev->base.dev_info.has_zcull_info = false;
+    nvkmd_nvrm_init_zcull_info(pdev, &rm);
  
     /* The resource manager's names are 64-byte fields with no guaranteed terminator, and chipset_name holds 16:
 --- a/src/nouveau/vulkan/nvkmd/nvrm/nvkmd_nvrm_ctx.c
