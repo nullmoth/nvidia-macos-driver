@@ -6597,11 +6597,14 @@ static NVMTLBuffer *nvmtl_bytes_ring(NVMTLCommandBuffer *cb, NSUInteger len, siz
 }
 
 #include "nvconv_lib.h"
+#include "nvconv_tc64_lib.h"
 @interface NVMTLComputeCommandEncoder () { @public uint8_t _nvcKP[528]; uint32_t _nvcKPLen; uint8_t _nvcCP[272]; uint32_t _nvcCPLen; BOOL _nvcIn; } @end
-static id<MTLComputePipelineState> g_nvc_ps[17];   /* 8..10 tensor-core 3/4/5_s, 11..13 32x32 3/4/5_t, 14..15 split-K 4/5_k, 16 reduce (optional) */
+static id<MTLComputePipelineState> g_nvc_ps[48];   /* 0..7 base, 8..16 mma/t32/splitK/reduce, 17..47 vectorized & tc64 candidates */
 static NSMutableDictionary *g_nvc_part;            /* split-K partial-sum buffer per layer key */
-#define NVC_NC 4                                   /* candidates: 0 fp32 tiles, 1 tensor cores, 2 32x32 tiles, 3 split-K */
+#define NVC_NC 10                                  /* candidates: 0..3 base, 4..9 vectorized fp32 & tensor-core tiles */
 static int nvmtl_nvconv_mma_on(void) { static int on = -1; if (on < 0) { const char *e = getenv("NVMTL_NVCONV_MMA"); on = !(e && e[0] == '0'); } return on; }
+static int nvmtl_nvconv_tc64_on(void) { static int on = -1; if (on < 0) { const char *e = getenv("NVMTL_NVCONV_TC64"); on = !(e && e[0] == '0'); } return on; }
+static int nvmtl_nvconv_tf32_mode(void) { static int m = -1; if (m < 0) { const char *e = getenv("NVMTL_NVCONV_TF32"); int v = (e && *e) ? atoi(e) : 0; m = (v >= 1 && v <= 3) ? v : 0; } return m; }
 #define NVC_CMP 6
 #define NVC_COPY 7
 #define NVC_NVAR 7   /* epilogues 0-4, plus 5 and 6: residual blocks that add their own input */
@@ -6671,6 +6674,28 @@ static BOOL nvmtl_nvconv_ready(id<MTLDevice> dev) {
                 g_nvc_ps[8 + i] = f ? [dev newComputePipelineStateWithFunction:f error:&err] : nil;
                 if (!g_nvc_ps[8 + i]) nvlog("nvconv: %s did not build (%s) - that candidate is off", mnames[i].UTF8String, err.description.UTF8String);
             }
+            if (on && nvmtl_nvconv_tc64_on()) {
+                dispatch_data_t td = dispatch_data_create(nvconv_tc64_metallib, nvconv_tc64_metallib_len, NULL, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
+                id<MTLLibrary> tlib = [dev newLibraryWithData:td error:&err];
+                NSString *vnames[31] = { @"nvconv3_bv", @"nvconv4_bv", @"nvconv5_bv",
+                                         @"nvconv3_bv128", @"nvconv4_bv128", @"nvconv5_bv128",
+                                         @"nvconv3_bv64", @"nvconv4_bv64", @"nvconv5_bv64",
+                                         @"nvconvm3_s64v", @"nvconvm4_s64v", @"nvconvm5_s64v",
+                                         @"nvconvm3_s64v32", @"nvconvm4_s64v32", @"nvconvm5_s64v32",
+                                         @"nvconvm3_f32v", @"nvconvm4_f32v", @"nvconvm5_f32v",
+                                         @"nvconvm3_f32vf", @"nvconvm4_f32vf", @"nvconvm5_f32vf",
+                                         @"nvconvm3_f64v", @"nvconvm4_f64v", @"nvconvm5_f64v",
+                                         @"nvconvm3_f64vf", @"nvconvm4_f64vf", @"nvconvm5_f64vf",
+                                         @"nvconv3_c4k1", @"nvconv4_c4k1", @"nvconv5_c4k1",
+                                         @"nvconv_cmp_tf32" };
+                for (int i = 0; i < 31 && tlib; i++) {
+                    if (i >= 9 && i < 27 && !nvmtl_nvconv_mma_on()) continue;
+                    if (i == 30 && !nvmtl_nvconv_tf32_mode()) continue;
+                    id<MTLFunction> f = [tlib newFunctionWithName:vnames[i]];
+                    g_nvc_ps[17 + i] = f ? [dev newComputePipelineStateWithFunction:f error:&err] : nil;
+                    if (!g_nvc_ps[17 + i]) nvlog("nvconv: %s did not build (%s) - that candidate is off", vnames[i].UTF8String, err.description.UTF8String);
+                }
+            }
             g_nvc_part = [NSMutableDictionary new];
             g_nvc_state = [NSMutableDictionary new];
         }
@@ -6679,20 +6704,20 @@ static BOOL nvmtl_nvconv_ready(id<MTLDevice> dev) {
     pthread_mutex_unlock(&g_nvc_lk);
     return on;
 }
-static void nvmtl_nvconv_run(NVMTLComputeCommandEncoder *e, id<MTLComputePipelineState> ps, MTLSize grid, uint32_t variant) {
+static void nvmtl_nvconv_run(NVMTLComputeCommandEncoder *e, id<MTLComputePipelineState> ps, MTLSize grid, uint32_t tgW, uint32_t variant) {
     NVMTLComputePipelineState *saved = e->_ps; NSMutableDictionary *savedTG = e->_tgLen;
     e->_ps = (NVMTLComputePipelineState *)ps; e->_tgLen = nil; e->_nvcIn = YES;
     [e setBytes:&variant length:4 atIndex:30];
-    [e dispatchThreadgroups:grid threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    [e dispatchThreadgroups:grid threadsPerThreadgroup:MTLSizeMake(tgW, 1, 1)];
     e->_nvcIn = NO; e->_ps = saved; e->_tgLen = savedTG;
 }
 // One candidate: a tiled kernel, or split-K = the slice kernel writing raw sums to part (buffer 7) and nvconv_reduce adding
 // the slices and applying the epilogue into the layer's output (form 5: buffer 4, already bound; form 4: buffer 5).
-static void nvmtl_nvconv_run_c(NVMTLComputeCommandEncoder *e, id<MTLComputePipelineState> ps, MTLSize grid, uint32_t variant,
+static void nvmtl_nvconv_run_c(NVMTLComputeCommandEncoder *e, id<MTLComputePipelineState> ps, MTLSize grid, uint32_t tgW, uint32_t variant,
                                BOOL splitk, id<MTLBuffer> part, uint32_t nsplit, uint32_t nar, uint64_t nout) {
-    if (!splitk) { nvmtl_nvconv_run(e, ps, grid, variant); return; }
+    if (!splitk) { nvmtl_nvconv_run(e, ps, grid, tgW, variant); return; }
     [e setBuffer:part offset:0 atIndex:7]; [e setBytes:&nsplit length:4 atIndex:28];
-    nvmtl_nvconv_run(e, ps, grid, variant);
+    nvmtl_nvconv_run(e, ps, grid, tgW, variant);
     NVMTLComputePipelineState *saved = e->_ps; NSMutableDictionary *savedTG = e->_tgLen;
     if (nar == 4) { NSArray *o = nvmtl_bufat(e, 3); if (o) [e setBuffer:o[0] offset:[o[1] unsignedLongValue] atIndex:5]; }
     const uint32_t form = nar;
@@ -6828,20 +6853,55 @@ static int nvmtl_nvconv_try(NVMTLComputeCommandEncoder *e, MTLSize grid, MTLSize
     if (!NVC_ROOM(bi, nin) || !NVC_ROOM(bw, nwt) || !NVC_ROOM(bo, nspan) || (bb && !NVC_ROOM(bb, cout)) || (br && !NVC_ROOM(br, nres)) || nspan > 0xffffffffull) NVC_SKIP("buffer too short for f32");
     #undef NVC_ROOM
     const uint64_t M = (uint64_t)batch * dh * dw;
-    const BOOL small = ((M + 127) / 128) * ((cout + 63) / 64) < 60;
+    const BOOL tc64On = nvmtl_nvconv_tc64_on() != 0;
+    const uint64_t tiles128 = ((M + 127) / 128) * ((cout + 63) / 64);
+    const BOOL small = tc64On ? (tiles128 < 8) : (tiles128 < 60);
     id<MTLComputePipelineState> ours = g_nvc_ps[(nar - 3) * 2 + (small ? 1 : 0)];
-    const MTLSize og = small ? MTLSizeMake((M + 63) / 64, (cout + 31) / 32, 1) : MTLSizeMake((M + 127) / 128, (cout + 63) / 64, 1);
+    const MTLSize g128 = MTLSizeMake((M + 127) / 128, (cout + 63) / 64, 1);
+    const MTLSize og = small ? MTLSizeMake((M + 63) / 64, (cout + 31) / 32, 1) : g128;
     // candidate kernels and grids; nil = that candidate does not apply to this layer
     const uint64_t KK = (uint64_t)kw * kh * cin, tiles32 = ((M + 31) / 32) * ((cout + 31) / 32);
     uint32_t nsplit = tiles32 ? (uint32_t)MIN(8ull, (240 + tiles32 - 1) / tiles32) : 0;
     nsplit = (uint32_t)MIN((uint64_t)nsplit, ((KK + 15) / 16) / 2);   /* at least two 16-deep chunks per slice */
     const uint64_t partBytes = (uint64_t)nsplit * M * cout * 4;
     const BOOL canK = nar >= 4 && shuf == 1 && nsplit >= 2 && partBytes <= (256ull << 20) && g_nvc_ps[14 + (nar - 4)] && g_nvc_ps[16];
-    id<MTLComputePipelineState> cps[NVC_NC] = { ours, nvmtl_nvconv_mma_on() ? g_nvc_ps[8 + (nar - 3)] : nil, g_nvc_ps[11 + (nar - 3)],
-                                                canK ? g_nvc_ps[14 + (nar - 4)] : nil };
-    const MTLSize cg[NVC_NC] = { og, MTLSizeMake((M + 63) / 64, (cout + 31) / 32, 1), MTLSizeMake((M + 31) / 32, (cout + 31) / 32, 1),
-                                 MTLSizeMake((M + 31) / 32, (cout + 31) / 32, nsplit) };
-    id<MTLComputePipelineState> oursM = cps[1];
+    const BOOL mmaOn = nvmtl_nvconv_mma_on() != 0;
+    const NSUInteger offMask = [bi[1] unsignedLongValue] | [bw[1] unsignedLongValue] | [bo[1] unsignedLongValue] |
+                               (bb ? [bb[1] unsignedLongValue] : 0u);
+    const BOOL src4 = (([bi[1] unsignedLongValue] & 15u) == 0) && (((kp[9] | kp[10] | kp[11]) & 3u) == 0) && ((cin & 3u) == 0);
+    const BOOL canC4 = tc64On && src4 && kw == 1 && kh == 1 && shuf == 1 && cout <= 4;
+    const BOOL str4 = ((kp[9] | kp[10] | kp[11] | kp[29] | kp[30] | kp[31]) & 3u) == 0 &&
+                      (shuf > 1 || ((kp[ob + 9] | kp[ob + 10] | kp[ob + 11]) & 3u) == 0);
+    const BOOL vec4 = tc64On && (offMask & 15u) == 0 && str4 && (cin & 3u) == 0 && (cout & 3u) == 0;
+    const BOOL vec16 = vec4 && (cin & 15u) == 0;
+    const BOOL vec32 = vec4 && (cin & 31u) == 0;
+    const MTLSize g64x32 = MTLSizeMake((M + 63) / 64, (cout + 31) / 32, 1);
+    const MTLSize g64x64 = MTLSizeMake((M + 63) / 64, (cout + 63) / 64, 1);
+    id<MTLComputePipelineState> cps[NVC_NC] = {
+        ours,
+        mmaOn ? g_nvc_ps[8 + (nar - 3)] : nil,
+        (!tc64On || tiles128 < 24) ? g_nvc_ps[11 + (nar - 3)] : nil,
+        canK ? g_nvc_ps[14 + (nar - 4)] : nil,
+        (vec16 && !small) ? g_nvc_ps[17 + (nar - 3)] : nil,
+        (vec16 && cout >= 96 && !small) ? g_nvc_ps[20 + (nar - 3)] : nil,
+        (vec4 && cout >= 64) ? g_nvc_ps[23 + (nar - 3)] : nil,
+        (mmaOn && vec4) ? g_nvc_ps[(KK <= 32 ? 26 : 29) + (nar - 3)] : nil,
+        (mmaOn && vec4) ? g_nvc_ps[(vec32 ? 35 : 32) + (nar - 3)] : nil,
+        canC4 ? g_nvc_ps[44 + (nar - 3)] : ((mmaOn && vec4 && cout >= 32) ? g_nvc_ps[(vec32 ? 41 : 38) + (nar - 3)] : nil)
+    };
+    const MTLSize cg[NVC_NC] = {
+        og,
+        g64x32,
+        MTLSizeMake((M + 31) / 32, (cout + 31) / 32, 1),
+        MTLSizeMake((M + 31) / 32, (cout + 31) / 32, nsplit),
+        g128,
+        MTLSizeMake((M + 127) / 128, (cout + 127) / 128, 1),
+        g64x64,
+        g64x32,
+        g64x32,
+        canC4 ? MTLSizeMake((M + 31) / 32, 1, 1) : g64x64
+    };
+    const uint32_t ctg[NVC_NC] = { 256, 256, 256, 256, 256, 256, 128, 256, 256, 256 };
     NSMutableData *key = [NSMutableData dataWithBytes:&e->_ps length:sizeof(void *)];
     for (uint32_t a = 0; a < nar; a++) [key appendBytes:kp + a * 20 + 4 length:8 * 4];
     [key appendBytes:cp + 32 length:18 * 4];
@@ -6851,7 +6911,7 @@ static int nvmtl_nvconv_try(NVMTLComputeCommandEncoder *e, MTLSize grid, MTLSize
         id<MTLBuffer> part = nil;
         if (c == 3) { pthread_mutex_lock(&g_nvc_lk); part = g_nvc_part[key]; pthread_mutex_unlock(&g_nvc_lk); }
         if (c < NVC_NC && cps[c] && (c != 3 || part)) {
-            nvmtl_nvconv_run_c(e, cps[c], cg[c], (uint32_t)ep | shuf << 8, c == 3, part, nsplit, nar, M * cout);
+            nvmtl_nvconv_run_c(e, cps[c], cg[c], ctg[c], (uint32_t)ep | shuf << 8, c == 3, part, nsplit, nar, M * cout);
             g_nvc_ran++; return 1;
         }
         return 0;   /* the chosen kernel is gone (cannot happen once built); MPS runs */
@@ -6899,9 +6959,13 @@ static int nvmtl_nvconv_try(NVMTLComputeCommandEncoder *e, MTLSize grid, MTLSize
     copyOut(@"mps", outBuf, outOff, nspan);
     NSData *kpCopy = dumps ? [NSData dataWithBytes:e->_nvcKP length:e->_nvcKPLen] : nil;
     NSData *cpCopy = dumps ? [NSData dataWithBytes:e->_nvcCP length:e->_nvcCPLen] : nil;
+    id<MTLBuffer> scratch = [dev newBufferWithLength:(NSUInteger)nspan * 4 options:MTLResourceStorageModePrivate];
+    if (!scratch) { pthread_mutex_lock(&g_nvc_lk); g_nvc_state[key] = @(-1); pthread_mutex_unlock(&g_nvc_lk); return 1; }
+    const int tf32Mode = nvmtl_nvconv_tf32_mode();
+    const BOOL useTf32Cmp = tf32Mode > 0 && g_nvc_ps[47] != nil;
+    static const float tf32Tol[4][2] = { { 1e-3f, 1e-4f }, { 5e-3f, 1e-3f }, { 1.2e-2f, 2.5e-3f }, { 2.5e-2f, 5e-3f } };
     for (uint32_t pass = 0; pass < NVC_NC; pass++) if (cps[pass] && (pass != 3 || partV))
     for (uint32_t v = 0; v < NVC_NVAR; v++) {
-        id<MTLBuffer> scratch = [dev newBufferWithLength:(NSUInteger)nspan * 4 options:MTLResourceStorageModePrivate];
         NVMTLComputePipelineState *saved = e->_ps; NSMutableDictionary *savedTG = e->_tgLen;
         if (nspan != nout) {
             // strided output: start the scratch as MPS's result, so the other concat branch's channels (which this layer
@@ -6914,12 +6978,15 @@ static int nvmtl_nvconv_try(NVMTLComputeCommandEncoder *e, MTLSize grid, MTLSize
         [e setBuffer:scratch offset:0 atIndex:nar - 1];
         const NSUInteger ts0 = 2 + 2 * NVC_NVAR * pass + 2 * v;
         if (tsb) [e sampleCountersInBuffer:tsb atSampleIndex:ts0 withBarrier:YES];
-        nvmtl_nvconv_run_c(e, cps[pass], cg[pass], v | shuf << 8, pass == 3, partV, nsplit, nar, M * cout);   // epilogue low byte, depth-to-space above
+        nvmtl_nvconv_run_c(e, cps[pass], cg[pass], ctg[pass], v | shuf << 8, pass == 3, partV, nsplit, nar, M * cout);   // epilogue low byte, depth-to-space above
         if (tsb) [e sampleCountersInBuffer:tsb atSampleIndex:ts0 + 1 withBarrier:YES];
         if (v == 0 && !pass) copyOut(@"ours0", scratch, 0, nspan);
-        e->_ps = (NVMTLComputePipelineState *)g_nvc_ps[NVC_CMP]; e->_tgLen = nil; e->_nvcIn = YES;
+        const BOOL tfPass = useTf32Cmp && (pass == 8 || (pass == 9 && !canC4));
+        e->_ps = (NVMTLComputePipelineState *)(tfPass ? g_nvc_ps[47] : g_nvc_ps[NVC_CMP]); e->_tgLen = nil; e->_nvcIn = YES;
         [e setBuffer:outBuf offset:outOff atIndex:5]; [e setBuffer:scratch offset:0 atIndex:6]; [e setBuffer:res offset:32 * pass + v * 4 atIndex:7];
-        [e setBytes:&n length:4 atIndex:8]; [e setBuffer:res offset:32 * NVC_NC atIndex:9];
+        [e setBytes:&n length:4 atIndex:8];
+        if (tfPass) [e setBytes:tf32Tol[tf32Mode] length:8 atIndex:9];
+        else [e setBuffer:res offset:32 * NVC_NC atIndex:9];
         [e dispatchThreads:MTLSizeMake(n, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
         e->_nvcIn = NO; e->_ps = saved; e->_tgLen = savedTG;
     }
@@ -6933,8 +7000,17 @@ static int nvmtl_nvconv_try(NVMTLComputeCommandEncoder *e, MTLSize grid, MTLSize
         const uint32_t *r = (const uint32_t *)res.contents;
         int pk[NVC_NC] = { 0 };                                  // first verified epilogue + 1, per candidate
         for (int c = 0; c < NVC_NC; c++) for (int v = 0; v < NVC_NVAR && !pk[c] && ((availM >> c) & 1); v++) if (r[8 * c + v] == 0) pk[c] = v + 1;
+        if (useTf32Cmp) {
+            // Lock TF32-tolerance candidates strictly to the epilogue already proven 0-mismatch by FP32 candidates.
+            int exactEp = 0;
+            for (int c = 0; c < 8 && !exactEp; c++) if (pk[c]) exactEp = pk[c];
+            if (!exactEp && canC4 && pk[9]) exactEp = pk[9];
+            pk[8] = (exactEp && ((availM >> 8) & 1) && r[8 * 8 + (exactEp - 1)] == 0) ? exactEp : 0;
+            if (!canC4) pk[9] = (exactEp && ((availM >> 9) & 1) && r[8 * 9 + (exactEp - 1)] == 0) ? exactEp : 0;
+        }
         int pick = pk[0], anyv = 0; for (int c = 0; c < NVC_NC; c++) anyv |= pk[c] != 0;
-        double tm = -1, tc[NVC_NC] = { -1, -1, -1, -1 };
+        double tm = -1, tc[NVC_NC];
+        for (int c = 0; c < NVC_NC; c++) tc[c] = -1;
         NSData *ts = tsb ? [tsb resolveCounterRange:NSMakeRange(0, 2 + 2 * NVC_NC * NVC_NVAR)] : nil;
         if (anyv && ts.length == (2 + 2 * NVC_NC * NVC_NVAR) * 8) {
             const uint64_t *t = ts.bytes;
@@ -6942,15 +7018,32 @@ static int nvmtl_nvconv_try(NVMTLComputeCommandEncoder *e, MTLSize grid, MTLSize
             for (int c = 0; c < NVC_NC; c++) if (pk[c]) { const size_t i = 2 + 2 * NVC_NVAR * (size_t)c + 2 * (size_t)(pk[c] - 1);
                 if (t[i + 1] > t[i]) tc[c] = (double)(t[i + 1] - t[i]); }
         }
-        // the fastest verified candidate, taken only when it needs <= 90% of MPS's time; untimed = the fp32 tiles, as before
-        int best = -1; for (int c = 0; c < NVC_NC; c++) if (pk[c] && tc[c] > 0 && tm > 0 && tc[c] <= 0.9 * tm && (best < 0 || tc[c] < tc[best])) best = c;
+        // the fastest verified candidate, taken only when it needs <= 95% of MPS's time; untimed = the fp32 tiles, as before
+        int best = -1; for (int c = 0; c < NVC_NC; c++) if (pk[c] && tc[c] > 0 && tm > 0 && tc[c] <= 0.95 * tm && (best < 0 || tc[c] < tc[best])) best = c;
         const int slower = anyv && tm > 0 && best < 0;
         const int state = best >= 0 ? best * 100 + pk[best] : (pk[0] && tm < 0) ? pk[0] : anyv ? -2 : -1;
         if (best == 3) { pthread_mutex_lock(&g_nvc_lk); g_nvc_part[key] = partV; pthread_mutex_unlock(&g_nvc_lk); }
         pthread_mutex_lock(&g_nvc_lk); g_nvc_state[key] = @(state); pthread_mutex_unlock(&g_nvc_lk);
-        static const char *cname[NVC_NC] = { "fp32 tiles", "tensor cores", "32x32 tiles", "split-K" };
-        if (anyv) nvmtl_nvc_report("%s %s | MPS %.0f ours %.0f mma %.0f t32 %.0f splitk %.0f x%u (timestamp units; %s)", slower ? "SLOWER" : "FASTER", sh_.UTF8String,
-                                   tm, tc[0], tc[1], tc[2], tc[3], nsplit, best >= 0 ? cname[best] : state > 0 ? "untimed, fp32 tiles taken" : "MPS keeps it");
+        static const char *cname[NVC_NC] = { "fp32 tiles", "tensor cores", "32x32 tiles", "split-K", "bv 128x64", "bv128", "bv64", "s64v", "f32v", "f64v/c4k1" };
+        if (anyv) nvmtl_nvc_report("%s %s | MPS %.0f ours %.0f mma %.0f bv %.0f bv128 %.0f bv64 %.0f s64v %.0f f32v %.0f c9 %.0f x%u (%s)", slower ? "SLOWER" : "FASTER", sh_.UTF8String,
+                                   tm, tc[0], tc[1], tc[4], tc[5], tc[6], tc[7], tc[8], tc[9], nsplit, best >= 0 ? cname[best] : state > 0 ? "untimed, fp32 tiles taken" : "MPS keeps it");
+        if (anyv && nvmtl_nvc_diagnostics_on()) {
+            static const char *nlogPath; static dispatch_once_t nlogOnce;
+            dispatch_once(&nlogOnce, ^{ nlogPath = getenv("NVMTL_NVCONV_LOG"); if (nlogPath && !*nlogPath) nlogPath = NULL; });
+            if (nlogPath) {
+                FILE *nf = fopen(nlogPath, "a");
+                if (nf) {
+                    const int refEp = pk[0] ? (pk[0] - 1) : (pk[1] ? (pk[1] - 1) : 0);
+                    fprintf(nf, "PICK %s -> %s%s | MPS=%.0f b=%.0f s=%.0f bv=%.0f bv128=%.0f bv64=%.0f s64v=%.0f f32v=%.0f c9=%.0f | mis8=%u mis9=%u\n",
+                            sh_.UTF8String, best >= 0 ? cname[best] : "MPS",
+                            (best == 8 || (best == 9 && !canC4)) ? (vec32 ? "(fast)" : "(gen)") : "",
+                            tm, tc[0], tc[1], tc[4], tc[5], tc[6], tc[7], tc[8], tc[9],
+                            r[8 * 8 + refEp], r[8 * 9 + refEp]);
+                    fclose(nf);
+                }
+            }
+            nvlog("nvconv: PICK %s -> %s (MPS %.0f s %.0f bv %.0f bv128 %.0f bv64 %.0f s64v %.0f f32v %.0f c9 %.0f)", sh_.UTF8String, best >= 0 ? cname[best] : "MPS", tm, tc[1], tc[4], tc[5], tc[6], tc[7], tc[8], tc[9]);
+        }
         if (!pick) for (int c = 1; c < NVC_NC && !pick; c++) if (pk[c]) pick = 100 * c + pk[c];   // for the VERIFIED line below
         if (pick) { const unsigned long k = ++g_nvc_verified; if (k <= 64 || !(k & (k - 1))) nvlog("nvconv: VERIFIED %s epilogue %d (%lu so far)", sh_.UTF8String, pick - 1, k); }
         nvmtl_nvc_report("%s %s | epilogue %d | mismatches %u %u %u %u %u of %u | mma %u %u t32 %u %u splitk %u %u", pick ? "VERIFIED" : "REFUSED", sh_.UTF8String, pick - 1,
