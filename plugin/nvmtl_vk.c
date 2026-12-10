@@ -1396,7 +1396,12 @@ static int nvmtl_vk_initialize(void)
     VkPhysicalDevice pds[8]; if (n > 8) n = 8; pvkEnumeratePhysicalDevices(g_inst, &n, pds); g_pdev = pds[0];
     VkPhysicalDeviceProperties pp; pvkGetPhysicalDeviceProperties(g_pdev, &pp);
     const char *color_compression = getenv("NVMTL_COLOR_COMPRESSION");
-    const bool compr_on = pp.vendorID == 0x10de && color_compression && !strcmp(color_compression, "1");
+    const char *me_proc = getprogname();
+    const char *ws_compression = getenv("NVMTL_WS_COLOR_COMPRESSION");
+    const bool allow_ws_compr = !(me_proc && !strcmp(me_proc, "WindowServer")) ||
+                                (ws_compression && !strcmp(ws_compression, "1"));
+    const bool compr_on = pp.vendorID == 0x10de && allow_ws_compr &&
+                          color_compression && !strcmp(color_compression, "1");
     const char *depth_compression = getenv("NVMTL_DEPTH_COMPRESSION");
     const char *msaa_compression = getenv("NVMTL_MSAA_COMPRESSION");
     g_color_compression = compr_on;
