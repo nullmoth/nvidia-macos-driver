@@ -4010,14 +4010,20 @@ static inline int nvmtl_hz_untracked_tex(__unsafe_unretained NVMTLTexture *t) {
 // reflection. A buffer is a write unless the reflection proves it read-only; a slot with no reflection entry is a read
 // (only fixed-function vertex fetch reaches it). An unknown binding kind is a write of both. A function with no
 // reflection writes everything. Argument-buffer contents are declared by useResource:usage:.
-typedef struct { uint32_t buf; uint64_t tex[2]; } nvmtl_hz_writes;
-static const nvmtl_hz_writes kNVMTLHzAll = { 0xffffffffu, { ~0ull, ~0ull } };
+typedef struct { uint32_t buf; uint64_t tex[2]; uint64_t rtex[2]; } nvmtl_hz_writes;
+static const nvmtl_hz_writes kNVMTLHzAll = { 0xffffffffu, { ~0ull, ~0ull }, { ~0ull, ~0ull } };
+static inline void nvmtl_hz_merge_tmask(uint64_t dst[4], const uint64_t src[4], const uint64_t rtex[2]) {
+    memcpy(dst, src, 4 * sizeof(uint64_t));
+    dst[0] |= rtex[0] << 32;
+    dst[1] |= (rtex[0] >> 32) | (rtex[1] << 32);
+    dst[2] |= rtex[1] >> 32;
+}
 static nvmtl_hz_writes nvmtl_hz_fn_writes(id f) {
     if (![f isKindOfClass:[NVMTLFunction class]]) return kNVMTLHzAll;
     NVMTLFunction *fn = (NVMTLFunction *)f;
     static char kKey;
     NSData *cached = objc_getAssociatedObject(fn, &kKey);
-    nvmtl_hz_writes w = { 0, { 0, 0 } };
+    nvmtl_hz_writes w = { 0, { 0, 0 }, { 0, 0 } };
     if (cached.length == sizeof w) { memcpy(&w, cached.bytes, sizeof w); return w; }
     NSArray *bindings = nvmtl_function_reflection(fn)[@"bindings"];
     if (![bindings isKindOfClass:[NSArray class]]) w = kNVMTLHzAll;
@@ -4030,31 +4036,48 @@ static nvmtl_hz_writes nvmtl_hz_fn_writes(id f) {
         if ([kind isEqualToString:@"Sampler"] || [kind isEqualToString:@"StaticSampler"] || [kind hasPrefix:@"Embedded"]) continue;
         const BOOL buf = [kind isEqualToString:@"Buffer"];
         const BOOL tex = [kind isEqualToString:@"Texture"] || [kind isEqualToString:@"TextureArray"] || [kind isEqualToString:@"StorageImage"];
+        NSUInteger cnt = 1;
+        if ([kind isEqualToString:@"TextureArray"]) {
+            NSDictionary *desc = [b[@"descriptor"] isKindOfClass:[NSDictionary class]] ? b[@"descriptor"] : nil;
+            NSNumber *cn = [desc[@"count"] isKindOfClass:[NSNumber class]] ? desc[@"count"] : nil;
+            cnt = cn && cn.unsignedLongValue > 0 ? cn.unsignedLongValue : 128;
+        }
+        if (tex || !buf) {
+            for (NSUInteger k = i; k < 128 && k < i + cnt; k++) w.rtex[k >> 6] |= 1ull << (k & 63);
+        }
         if (ro && !(tex && [kind isEqualToString:@"StorageImage"])) continue;
         if ((buf || !tex) && i < 32) w.buf |= 1u << i;
-        if ((tex || !buf) && i < 128) w.tex[i >> 6] |= 1ull << (i & 63);
+        if (tex || !buf) {
+            for (NSUInteger k = i; k < 128 && k < i + cnt; k++) w.tex[k >> 6] |= 1ull << (k & 63);
+        }
     }
     objc_setAssociatedObject(fn, &kKey, [NSData dataWithBytes:&w length:sizeof w], OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     return w;
 }
 static void nvmtl_hz_render_writes(NVMTLCommandBuffer *cb, NVMTLRenderPipelineState *p) {
     nvk_cmdbuf *c = &cb->_c;
-    if (!__atomic_load_n(&p->_hzReady, __ATOMIC_ACQUIRE)) {   // once per pipeline; two threads computing it agree
+    if (!__atomic_load_n(&p->_hzReady, __ATOMIC_ACQUIRE)) {
         MTLRenderPipelineDescriptor *d = [p->_descriptor isKindOfClass:[MTLRenderPipelineDescriptor class]] ? p->_descriptor : nil;
-        const nvmtl_hz_writes none = { 0, { 0, 0 } };
+        const nvmtl_hz_writes none = { 0, { 0, 0 }, { 0, 0 } };
         const nvmtl_hz_writes v = d ? nvmtl_hz_fn_writes(d.vertexFunction) : kNVMTLHzAll;
         const nvmtl_hz_writes f = !d ? kNVMTLHzAll : d.fragmentFunction ? nvmtl_hz_fn_writes(d.fragmentFunction) : none;
-        p->_hzBuf[0] = v.buf; p->_hzBuf[1] = f.buf; memcpy(p->_hzTex[0], v.tex, sizeof v.tex); memcpy(p->_hzTex[1], f.tex, sizeof f.tex);
+        p->_hzBuf[0] = v.buf; p->_hzBuf[1] = f.buf;
+        memcpy(p->_hzTex[0], v.tex, sizeof v.tex); memcpy(p->_hzTex[1], f.tex, sizeof f.tex);
+        memcpy(p->_hzRTex[0], v.rtex, sizeof v.rtex); memcpy(p->_hzRTex[1], f.rtex, sizeof f.rtex);
         __atomic_store_n(&p->_hzReady, 1, __ATOMIC_RELEASE);
     }
-    // a full rescan only when what the pipeline writes or samples differs from the last one's (pipelines switch per draw)
     const uint8_t ok = p->_p.gmask_ok ? 1 : 0;
+    uint64_t tm[2][4];
+    if (ok) {
+        nvmtl_hz_merge_tmask(tm[0], p->_p.gmask[0], p->_hzRTex[0]);
+        nvmtl_hz_merge_tmask(tm[1], p->_p.gmask[1], p->_hzRTex[1]);
+    }
     if (c->hz_bufw[0] == p->_hzBuf[0] && c->hz_bufw[1] == p->_hzBuf[1] && !memcmp(c->hz_texw, p->_hzTex, sizeof c->hz_texw) &&
-        c->hz_tmask_ok[0] == ok && c->hz_tmask_ok[1] == ok && (!ok || !memcmp(c->hz_tmask, p->_p.gmask, sizeof c->hz_tmask))) return;
+        c->hz_tmask_ok[0] == ok && c->hz_tmask_ok[1] == ok && (!ok || !memcmp(c->hz_tmask, tm, sizeof c->hz_tmask))) return;
     c->hz_bufw[0] = p->_hzBuf[0]; c->hz_bufw[1] = p->_hzBuf[1];
     memcpy(c->hz_texw, p->_hzTex, sizeof c->hz_texw);
     c->hz_tmask_ok[0] = c->hz_tmask_ok[1] = ok;
-    if (ok) memcpy(c->hz_tmask, p->_p.gmask, sizeof c->hz_tmask);
+    if (ok) memcpy(c->hz_tmask, tm, sizeof c->hz_tmask);
     c->hz_wm_dirty = 1;
 }
 static void nvmtl_hz_compute_writes(NVMTLCommandBuffer *cb, NVMTLComputePipelineState *ps) {
@@ -4063,14 +4086,15 @@ static void nvmtl_hz_compute_writes(NVMTLCommandBuffer *cb, NVMTLComputePipeline
     if (ps) {
         if (!__atomic_load_n(&ps->_hzReady, __ATOMIC_ACQUIRE)) {
             const nvmtl_hz_writes f = nvmtl_hz_fn_writes(ps->_function);
-            ps->_hzBuf = f.buf; memcpy(ps->_hzTex, f.tex, sizeof f.tex); __atomic_store_n(&ps->_hzReady, 1, __ATOMIC_RELEASE);
+            ps->_hzBuf = f.buf; memcpy(ps->_hzTex, f.tex, sizeof f.tex); memcpy(ps->_hzRTex, f.rtex, sizeof f.rtex);
+            __atomic_store_n(&ps->_hzReady, 1, __ATOMIC_RELEASE);
         }
-        w.buf = ps->_hzBuf; memcpy(w.tex, ps->_hzTex, sizeof w.tex);
+        w.buf = ps->_hzBuf; memcpy(w.tex, ps->_hzTex, sizeof w.tex); memcpy(w.rtex, ps->_hzRTex, sizeof w.rtex);
     }
     c->hz_bufw[0] = w.buf; c->hz_bufw[1] = 0;
     memcpy(c->hz_texw[0], w.tex, sizeof w.tex); memset(c->hz_texw[1], 0, sizeof c->hz_texw[1]);
     c->hz_tmask_ok[0] = ps && ps->_p.bmask_ok ? 1 : 0; c->hz_tmask_ok[1] = 0;
-    if (c->hz_tmask_ok[0]) memcpy(c->hz_tmask[0], ps->_p.bmask, sizeof c->hz_tmask[0]);
+    if (c->hz_tmask_ok[0]) nvmtl_hz_merge_tmask(c->hz_tmask[0], ps->_p.bmask, w.rtex);
     c->hz_wm_dirty = 1;
 }
 static void nvmtl_hz_use(NVMTLCommandBuffer *cb, id r, MTLResourceUsage u) {

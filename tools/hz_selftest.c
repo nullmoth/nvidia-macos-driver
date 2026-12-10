@@ -10,6 +10,8 @@
 #include "nvmtl_vk.h"
 static void nvlog(const char *f, ...) { (void)f; }
 const char *nvmtl_log_path(void) { return "/dev/null"; }
+FILE *nvmtl_log_begin(void) { return NULL; }
+void nvmtl_log_end(FILE *f) { (void)f; }
 static VkDevice g_dev; static PFN_vkGetDeviceProcAddr pvkGetDeviceProcAddr;
 static int g_barriers;
 static int g_hz_dynr;
@@ -179,6 +181,30 @@ int main(void)
           hz_conflict(x, 2) == 1);
       hz_ent other = K(A, 0, 64, 0); x->npend = 0; hz_pend(x, other);
       ARM("exposure case: a dispatch reading something the transfer did not touch takes no barrier", hz_conflict(x, 2) == 0); }
+    { setenv("NVMTL_HAZARD_DISPATCH", "1", 1);
+      hz_state *z = hz_find((VkCommandBuffer)(uintptr_t)0x8000, 1); z->all = 0;
+      nvmtl_bindtable *tb = calloc(1, sizeof *tb);
+      nvk_cmdbuf cc; memset(&cc, 0, sizeof cc); cc.cb = (void *)(uintptr_t)0x8000; cc.table = tb; cc.hz_bufw[0] = 1u;
+      nvk_buffer bA; memset(&bA, 0, sizeof bA); bA.buf = (void *)(uintptr_t)0x111; bA.mem = A; bA.size = 4096; bA.placed = 1;
+      nvk_buffer bB; memset(&bB, 0, sizeof bB); bB.buf = (void *)(uintptr_t)0x222; bB.mem = B; bB.size = 4096; bB.placed = 1;
+      tb->s[0][0].kind = NVMTL_SLOT_BUF; tb->s[0][0].h = bA.buf;
+      nvmtl_hz_pend_res(&cc, &bA, 1, 0); nvmtl_hz_slot_bound(&cc, tb, 0, 0, NVMTL_SLOT_BUF, bA.buf); nvmtl_hz_pend_clear(&cc);
+      const uint64_t c2c0 = atomic_load(&g_hzc[HZC_DISP_C2C]), free0 = atomic_load(&g_hzc[HZC_DISP_C2C_FREE]);
+      nvmtl_hz_dispatch(&cc, 1);
+      nvmtl_hz_dispatch(&cc, 0);
+      nvmtl_hz_dispatch(&cc, 0);
+      ARM("repeated dispatches on an unchanged writable slot trigger c2c barriers each time",
+          atomic_load(&g_hzc[HZC_DISP_C2C]) == c2c0 + 2 && atomic_load(&g_hzc[HZC_DISP_C2C_FREE]) == free0);
+      tb->s[0][0].h = bB.buf;
+      nvmtl_hz_pend_res(&cc, &bB, 1, 0); nvmtl_hz_slot_bound(&cc, tb, 0, 0, NVMTL_SLOT_BUF, bB.buf); nvmtl_hz_pend_clear(&cc);
+      nvmtl_hz_dispatch(&cc, 0);
+      ARM("a later dispatch switched to a disjoint writable buffer takes no c2c barrier",
+          atomic_load(&g_hzc[HZC_DISP_C2C]) == c2c0 + 2 && atomic_load(&g_hzc[HZC_DISP_C2C_FREE]) == free0 + 1);
+      nvmtl_hz_declare_buffer(&cc, &bA, 0, 0);
+      nvmtl_hz_dispatch(&cc, 0);
+      ARM("useResource after an earlier setBuffer in the same encoder triggers a c2c barrier",
+          atomic_load(&g_hzc[HZC_DISP_C2C]) == c2c0 + 3);
+      free(tb); }
     printf("%d arms, %d failed\n", arms, fails);
     return fails != 0;
 }

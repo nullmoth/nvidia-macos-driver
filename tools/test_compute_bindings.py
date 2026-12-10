@@ -47,6 +47,7 @@ fixture = r'''
 // Upstream tracing hooks are outside this binding-state fixture.
 #define nvmtl_fx_note_dispatch(...) ((void)0)
 #define nvmtl_order_barrier(...) ((void)0)
+#define nvmtl_order_barrier_tracked(...) ((void)0)
 #define nvmtl_dt_begin(...) (-1)
 #define nvmtl_dt_end(...) ((void)0)
 #define nvmtl_dwit_mark(...) ((void)0)

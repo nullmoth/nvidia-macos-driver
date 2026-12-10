@@ -4392,18 +4392,31 @@ static int nvmtl_dwit_ready(void)
 // narrow compute->compute barrier never covers color-attachment output. This keeps exactly the witness's
 // stages and access so the measured behaviour carries over unchanged. NVMTL_NO_ORDER_BARRIER=1 removes it for
 // an A/B.
-static int nvmtl_order_barrier_on(void)
+static int nvmtl_order_barrier_state(void)
 {
-    static int on = -1;
-    if (on < 0) { const char *e = getenv("NVMTL_NO_ORDER_BARRIER"); on = !(e && e[0] == '1');
-        nvlog("vk: ordering barrier after every compute dispatch and render pass %s", on ? "ON" : "OFF (NVMTL_NO_ORDER_BARRIER=1)"); }
-    return on;
+    static int st = -2;
+    if (st == -2) {
+        const char *e = getenv("NVMTL_NO_ORDER_BARRIER");
+        st = (e && e[0] == '1') ? 0 : (e && e[0] == '0') ? 1 : -1;
+        nvlog("vk: ordering barrier after every compute dispatch and render pass %s",
+              st == 0 ? "OFF (NVMTL_NO_ORDER_BARRIER=1)" :
+              st == 1 ? "ON (NVMTL_NO_ORDER_BARRIER=0)" :
+              nvmtl_hz_mode() == 1 ? "deferred to hazard model on tracked paths" : "ON");
+    }
+    return st;
+}
+static void nvmtl_order_barrier_tracked(nvk_cmdbuf *c, int hz_tracked)
+{
+    if (!c->cb) return;
+    const int st = nvmtl_order_barrier_state();
+    const char *env = st == 0 ? "1" : st == 1 ? "0" : NULL;
+    if (!nvmtl_order_barrier_needed(env, nvmtl_hz_mode(), hz_tracked)) return;
+    VkMemoryBarrier after = { VK_STRUCTURE_TYPE_MEMORY_BARRIER, NULL, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_WRITE_BIT };
+    pvkCmdPipelineBarrier(c->cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &after, 0, NULL, 0, NULL);
 }
 static void nvmtl_order_barrier(nvk_cmdbuf *c)
 {
-    if (!c->cb || !nvmtl_order_barrier_on()) return;
-    VkMemoryBarrier after = { VK_STRUCTURE_TYPE_MEMORY_BARRIER, NULL, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_WRITE_BIT };
-    pvkCmdPipelineBarrier(c->cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &after, 0, NULL, 0, NULL);
+    nvmtl_order_barrier_tracked(c, 0);
 }
 static void nvmtl_dwit_mark(nvk_cmdbuf *c, uint32_t ordinal)
 {
@@ -7987,7 +8000,7 @@ void nvmtl_vk_cmd_dispatch_threads(nvk_cmdbuf *c, nvk_pipeline *p, const uint32_
             pvkCmdPushConstants(c->cb, (VkPipelineLayout)p->layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, NVMTL_DISPATCH_PC_BYTES, pc);
             nvmtl_fx_note_dispatch(c, p);
             pvkCmdDispatch(c->cb, n[0], n[1], n[2]);
-            nvmtl_order_barrier(c);
+            nvmtl_order_barrier_tracked(c, 1);
     nvmtl_dwit_mark(c, c->fx.total);
         }
     }
@@ -9373,8 +9386,9 @@ int nvmtl_pt_armed(void)
     return g_pt_left > 0;
 }
 void nvmtl_vk_cmd_end_render(nvk_cmdbuf *c) {
-    if (c->hz_dyn) { pvkCmdEndRendering(c->cb); c->hz_dyn = 0; } else pvkCmdEndRenderPass(c->cb);
-    nvmtl_order_barrier(c);
+    const int was_dyn = c->hz_dyn;
+    if (was_dyn) { pvkCmdEndRendering(c->cb); c->hz_dyn = 0; } else pvkCmdEndRenderPass(c->cb);
+    nvmtl_order_barrier_tracked(c, was_dyn);
     nvmtl_dwit_mark(c, 0x8000u | (c->fx.total & 0x7FFFu));   // a render pass end: marked, not counted as a dispatch
     c->in_rp = 0; nvmtl_hz_pass_exit(c);
     nvmtl_render_shadow *shadow = c->active_render_shadows;
