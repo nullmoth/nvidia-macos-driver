@@ -22,6 +22,7 @@ while [ "$#" != 0 ]; do
     --payload)
       [ "$#" -ge 2 ] && [ -d "$2" ] || { echo "STOP: --payload requires an existing package directory" >&2; exit 2; }
       HERE=$(cd "$2" && pwd) || exit 2; shift 2;;
+    --dlss=wine) DLSS_CHOICE=wine; shift;;
     --dlss=yes) DLSS_CHOICE=yes; shift;;
     --dlss=no) DLSS_CHOICE=no; shift;;
     --local-ai=yes) LOCAL_AI_CHOICE=yes; shift;;
@@ -36,7 +37,7 @@ while [ "$#" != 0 ]; do
     --efi-target)
       [ "$#" -ge 2 ] && [ -n "$2" ] || { echo "STOP: --efi-target requires diskXsY or a mounted EFI/OC path" >&2; exit 2; }
       EFI_TARGET=$2; shift 2;;
-    *) echo "STOP: expected --payload directory, --intel-panel=yes|no, --amd-panel=yes|no, --audio=yes|no, --dlss=yes|no, --local-ai=yes|no, --webkit-fixup=manual|auto|skip or --efi-target target" >&2; exit 2;;
+    *) echo "STOP: expected --payload directory, --intel-panel=yes|no, --amd-panel=yes|no, --audio=yes|no, --dlss=yes|no|wine, --local-ai=yes|no, --webkit-fixup=manual|auto|skip or --efi-target target" >&2; exit 2;;
   esac
 done
 KEXTS="NVRM NVAccel NVRMFB NVRMAGDC"
@@ -965,7 +966,7 @@ choose_native_dlss() {
       DLSS_CHOICE=no
     fi
   fi
-  [ "$DLSS_CHOICE" = yes ]
+  [ "$DLSS_CHOICE" = yes ] || [ "$DLSS_CHOICE" = wine ]
 }
 
 # Optional DLSS 4 / 4.5 files: downloaded from NVIDIA on this Mac and checked against pinned hashes. A failure here
@@ -984,7 +985,9 @@ if [ -f "$HERE/dlss_fetch.sh" ] && ! dlss_step_covered; then
 elif [ -f "$HERE/dlss_fetch.sh" ]; then
   if choose_native_dlss; then
     step "Native MetalFX DLSS 4 / 4.5 files"
-    /bin/bash "$HERE/dlss_fetch.sh" --yes || echo "   NOTE: the DLSS files were not installed; the driver itself is. Run again later: sudo ./install.sh --dlss=yes"
+    dlss_args=(--yes)
+    if [ "$DLSS_CHOICE" = wine ]; then dlss_args+=(--wine); fi
+    /bin/bash "$HERE/dlss_fetch.sh" "${dlss_args[@]}" || echo "   NOTE: the DLSS files were not installed; the driver itself is. Run again later: sudo ./install.sh --dlss=$DLSS_CHOICE"
   else
     echo "   Native MetalFX DLSS download/update skipped; existing DLSS files are kept. Wine/CrossOver setup is unchanged."
   fi

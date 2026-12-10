@@ -322,8 +322,18 @@ Then enable DLSS and choose its quality in the game. `WINE_NVK_EXPERIMENTAL`
 reaches Wine child processes and is forwarded to Mesa before it initializes.
 Setting `NVK_EXPERIMENTAL=dlss` alone was lost in the tested child launch path.
 This exposes experimental precompiled GPU support; it does not fabricate GPU
-capabilities. DLSS SR is verified on RTX 2060 SUPER. DLSSG is left to normal
-hardware checks, with no blanket block; frame generation is **not tested**.
+capabilities. DLSS SR is verified on RTX 2060 SUPER.
+
+On an RTX 5070 using NVIDIA's 310.9.16 Windows models, install the SM 12.0
+kernels from the extracted driver package with `sudo ./install.sh --dlss=wine`.
+This also builds kernels from the pinned Windows super-resolution model. The
+game or application supplies its Windows model DLLs.
+
+DXVK-NVAPI 0.9.2 can identify this card as Ada on NVK. For the RTX 5070,
+set `DXVK_NVAPI_GPU_ARCH=GB200` in the game's launch environment to select
+its Blackwell architecture. With the stock NVAPI DLL, a 720p D3D12 test on
+macOS 15.7.7 verified 160 consecutive DLSS-G 2× interpolations by reading
+back the generated pixels.
 
 Turn off DLSS inside the game before returning to D3D11 or launching without
 NGX. To remove only NGX/NVAPI and restore the original registry value, leaving

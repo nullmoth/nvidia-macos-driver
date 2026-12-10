@@ -51,7 +51,7 @@ printf 'INTEL=%s AUDIO=%s\\n' "$INTEL_PANEL_CHOICE" "$AUDIO_CHOICE"
                 self.assertIn('SELECTED=yes',self.invoke(answer=answer).stdout)
 
     def test_explicit_options_and_upstream_environment(self):
-        for args,env,want in [(('--dlss=yes',),None,'yes'),(('--dlss=no',),None,'no'),
+        for args,env,want in [(('--dlss=yes',),None,'yes'),(('--dlss=no',),None,'no'),(('--dlss=wine',),None,'yes'),
                               ((), '1','yes'),((), '0','no'),((), 'true','no'),
                               (('--dlss=no',),'1','no'),(('--dlss=yes',),'0','yes')]:
             with self.subTest(args=args,env=env):
@@ -75,7 +75,7 @@ printf 'INTEL=%s AUDIO=%s\\n' "$INTEL_PANEL_CHOICE" "$AUDIO_CHOICE"
     def test_installer_runs_choice_only_in_covered_private_payload(self):
         step=s.index('if choose_native_dlss; then')
         self.assertGreater(step,s.index('SHA256SUMS does not cover the DLSS step'))
-        self.assertIn('/bin/bash "$HERE/dlss_fetch.sh" --yes',s[step:])
+        self.assertIn('/bin/bash "$HERE/dlss_fetch.sh" "${dlss_args[@]}"',s[step:])
         self.assertIn('existing DLSS files are kept',s[step:])
 
 # Run the real guarded DLSS step with the packager's manifest, without the
@@ -156,6 +156,12 @@ step() { printf 'STEP %s\\n' "$*"; }
                 self.assertEqual(result.returncode,0,result.stdout+result.stderr)
                 self.assertEqual(called,'--yes\n' if choice=='yes' else None)
                 self.assertNotIn('[y/N]',result.stdout)
+
+    def test_wine_choice_forwards_the_kernel_option(self):
+        result,called=self.invoke('--dlss=wine')
+        self.assertEqual(result.returncode,0,result.stdout+result.stderr)
+        self.assertEqual(called,'--yes\n--wine\n')
+        self.assertNotIn('[y/N]',result.stdout)
 
     def test_standard_checksum_formats(self):
         for fmt in ('bare','binary'):
