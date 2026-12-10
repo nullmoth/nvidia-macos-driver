@@ -57,13 +57,12 @@ for b in bad[:20]:
     print("     " + b)
 fails += bool(bad)
 # calibration: the NVMTLGL.m from before the fix must be caught, or a zero above proves nothing
-old = subprocess.run(["git", "-C", str(ROOT), "show", "d00fccca:plugin/NVMTLGL.m"], capture_output=True, text=True)
-if old.returncode == 0:
-    texts = [t for t in tree(PLUGIN) if t[0] != "NVMTLGL.m"] + [("NVMTLGL.m", old.stdout)]
-    hits = [b for b in shadowed(texts) if "dispatchThreadsPerTile" in b or "setTileBuffer:offset:atIndex:" in b]
-    print(("ok   " if len(hits) == 2 else "FAIL ") + f"control: the old stubs are caught ({len(hits)} of the 2 named)")
-    fails += len(hits) != 2
-else:
-    print("UNKNOWN control: d00fccca not in this checkout"); fails += 1
+# (the commit before the fix is no longer in the history, so the control is today's source with the fix taken out: NVMTLGL.m with the two stubs it once had)
+STUBS = ("\n@implementation NVMTLRenderCommandEncoder (Planted)\n- (void)dispatchThreadsPerTile:(MTLSize)s { }\n"
+         "- (void)setTileBuffer:(id<MTLBuffer>)b offset:(NSUInteger)o atIndex:(NSUInteger)i { }\n@end\n")
+texts = [(n, t + STUBS if n == "NVMTLGL.m" else t) for n, t in tree(PLUGIN)]
+hits = [b for b in shadowed(texts) if "dispatchThreadsPerTile" in b or "setTileBuffer:offset:atIndex:" in b]
+print(("ok   " if len(hits) == 2 else "FAIL ") + f"control: the old stubs are caught ({len(hits)} of the 2 named)")
+fails += len(hits) != 2
 print("FAILED %d" % fails if fails else "PASS all arms")
 sys.exit(1 if fails else 0)

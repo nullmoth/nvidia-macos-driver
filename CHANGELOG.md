@@ -101,6 +101,16 @@
   (`NVMTL_SURFIN_STAGE_BATCH=0` opts out), and per-command-buffer upload batching now also runs in WindowServer
   (`NVMTL_SURFIN_BATCH=0` opts out).
 
+## Fork integration of upstream 3.4 and 3.4.1 (unreleased)
+
+- The video codec library is built with the install name `@rpath/libnvencvt.dylib`, and its build stops if the name is
+  anything else. The uninstaller logs how the removal was started.
+- Upstream tests whose negative controls read pre-rewrite commits now plant the bug in today's source instead, so they
+  no longer depend on old history. NOTICE credits PrimeBridge for NMGopFB again.
+- Upstream's Messages launch crash fix (#708) is already covered by the fork's own class check. The 1401 kit hint for
+  older cards, the Navi 22/24 firmware mirror, the AMD firmware licence and the 1401 app change in 3.4.1 are excluded
+  with the kits and app this fork does not ship. See [merge notes](docs/FORK-MERGE-NOTES.md#upstream-34-and-341-integration).
+
 ## Fork integration of upstream 3.3 (unreleased)
 
 - Integrate upstream 3.3's CUDA-over-NVK fixes, kernel security limits, SIP preflight, HDMI audio pin and NVRM
@@ -173,6 +183,22 @@
 - Keep ARM translation separate from the driver package; 1401 uses the standalone `nm-arm` CLI.
 
 # Changelog
+
+## 3.4.1
+
+### Fixed
+- The 1401 Mac app adds a missing experimental GPU driver to the EFI itself, and puts AMFIPass.kext after Lilu.kext, instead of stopping. The driver itself is unchanged from 3.4.
+
+## 3.4
+
+### Fixed
+- Metal plugin: Messages and other apps that load many Objective-C classes no longer crash at launch. The plugin no longer lists every class in the process, and its class check reads the class pointer safely (#708).
+- A Kepler or Maxwell/Pascal card refused by the installer is told which 1401 kit fits it.
+- The uninstaller logs whether the app or the boot-menu tool started the removal.
+- The video encoder library is named @rpath/libnvencvt.dylib; the 3.3 build carried a build folder in it.
+- Legacy kits are archived as root:wheel.
+- Navi 22/24 kit: firmware comes from NullMoth's mirror first, checked by SHA-256, with GitLab as the fallback.
+- AMD's firmware licence ships with the driver (licenses/AMD-amdgpu-firmware-LICENSE.txt) for the kits that download amdgpu firmware.
 
 ## 3.3
 

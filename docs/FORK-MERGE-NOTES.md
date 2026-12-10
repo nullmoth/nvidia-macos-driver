@@ -1,5 +1,33 @@
 # Retained fork changes for upstream merges
 
+## Upstream 3.4 and 3.4.1 integration
+
+Upstream 3.4 (`e819c66e`) and 3.4.1 (`f2ca179b`) are merged on top of the fork after 3.3.
+
+Taken:
+- `build/build_nvencvt.sh` links `libnvencvt.dylib` with `-install_name @rpath/libnvencvt.dylib` and
+  refuses any other install name.
+- `package/uninstall.sh` logs the removal path. The fork's `Uninstall.command` does not set
+  `NM_REMOVE_VIA`, so its runs report a direct run.
+- Negative controls that read pre-rewrite upstream commits now plant the bug in the current source:
+  `test_bootguard_ws_loop`, `test_bytes_dup_seal`, `test_kms_copy_and_quota`, `test_nvrm_map_table`,
+  `test_resset_lifetime`, `test_userclient_type`, `test_no_category_shadowing`, `test_nvencvt_diag`,
+  `test_nvrmfb_open_survives_failed_modeset` and `test_pageoff_hold`. `test_hybrid_fb_dependent_id`
+  keeps the fork's planted controls. `test_bootguard_ws_loop` and `test_pageoff_hold` stay not taken.
+- NOTICE restores upstream's PrimeBridge attribution for `kexts/NMGopFB`, which the fork ships with
+  `licenses/PrimeBridge-LICENSE.txt`.
+
+Retained from the fork:
+- The `NVMTLResSet` class check from `504ba204` (xnpty). It already avoids `objc_getClassList`, the
+  cause of the Messages launch crash (upstream #708), and also requires the class chain to reach a
+  root metaclass, which upstream's readable-memory check does not.
+- The installer's refused-card message, without upstream's 1401 kit suggestion.
+
+Excluded:
+- The 1401 kit hint, the Navi 22/24 firmware mirror (`package/navi2x`), the AMD firmware licence and
+  NOTICE paragraph, legacy kit archive ownership and 3.4.1's 1401 app change. The fork ships none of
+  the kits or the app.
+
 ## Upstream 3.3 integration
 
 Upstream 3.3 arrived as a single commit (`8e5351e1`). This merge keeps the fork's NVIDIA 620
