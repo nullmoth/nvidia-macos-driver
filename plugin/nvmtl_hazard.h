@@ -32,6 +32,7 @@
 
 enum { HZ_CAP = 8192, HZ_DECL = 4096, HZ_PEND = 2048, HZ_TAB = 1024, HZ_RC = 1024, HZ_HB = 8192, HZ_HM = 2048, HZ_POOL = HZ_TAB };
 #include <mach/mach_time.h>
+#include "nvmtl_hazard_policy.h"
 enum { HZ_BIN_SHIFT = 21 };   // 2 MiB bins: an entry no longer than a bin sits in one bin chain and can overlap only two
 enum { HZC_PASS, HZC_PASS_FREE, HZC_PASS_BAR, HZC_PASS_RP, HZC_RESTART, HZC_DISP_FIRST, HZC_DISP_FREE, HZC_DISP_BAR,
        HZC_UNTRACKED, HZC_END, HZC_CLEAN, HZC_CLEAR, HZC_WILD, HZC_HEAP_ALL, HZC_NOSTATE, HZC_HEAP_UNTRACKED,
@@ -107,7 +108,7 @@ static _Atomic uint64_t g_hzr[HZ_NCTX][HZR_N];
 
 typedef struct {
     VkCommandBuffer cb;
-    int all, in_pass, nodep, arm_disp, arm_any, full_scan, pend_all, decl_over;
+    int all, in_pass, nodep, arm_disp, arm_any, full_scan, pend_all, decl_over, intra_collect;
     int debt;        // a barrier the old code emitted was skipped since the last full barrier
     int all_why;     // HZW_*: why "all" was last set
     int enc_restarts;   // restarts of the current encoder's pass (a storm turns into a render pass)
@@ -138,7 +139,7 @@ int nvmtl_hz_mode(void)
     int m = g_hz_m;
     if (m < 0) {
         const char *e = getenv("NVMTL_HAZARD");
-        int v = !e ? 0 : !strcmp(e, "1") ? 1 : !strcmp(e, "census") ? 2 : 0;
+        int v = nvmtl_hazard_mode_parse(e, getenv("NVMTL_WS_HAZARD"), getprogname());
         nvlog("vk: hazard tracking %s (NVMTL_HAZARD=%s)", v == 1 ? "ON - encoders barrier only on a read/write overlap" :
               v == 2 ? "CENSUS - the model counts what it would skip; every barrier is still emitted" : "off", e ? e : "unset");
         m = g_hz_m = v;
@@ -216,14 +217,14 @@ static void hz_index_clear(hz_state *s)
 static void hz_init(hz_state *s, VkCommandBuffer cb)
 {
     s->region = hz_new_region();
-    s->cb = cb; s->all = 1; s->all_why = HZW_NEWCB; s->debt = 0; s->enc_restarts = 0; s->in_pass = s->nodep = s->arm_disp = s->arm_any = 0; s->full_scan = 1; s->pend_all = s->decl_over = 0;
+    s->cb = cb; s->all = 1; s->all_why = HZW_NEWCB; s->debt = 0; s->enc_restarts = 0; s->in_pass = s->nodep = s->arm_disp = s->arm_any = 0; s->full_scan = 1; s->pend_all = s->decl_over = s->intra_collect = 0;
     s->n = s->k = s->nw_k = s->nw_n = s->npend = s->ndecl = s->decl_done = 0;
     s->c2c_k = s->nw_c2c = s->hits_from = 0;
     hz_index_clear(s);
 }
 static void hz_reset(hz_state *s)
 {
-    s->n = s->k = s->nw_k = s->nw_n = 0; s->all = 0; s->debt = 0; s->decl_done = 0; s->region = hz_new_region(); s->full_scan = 1; s->arm_disp = s->arm_any = 0;
+    s->n = s->k = s->nw_k = s->nw_n = 0; s->all = 0; s->debt = 0; s->decl_done = 0; s->region = hz_new_region(); s->full_scan = 1; s->arm_disp = s->arm_any = s->intra_collect = 0;
     s->c2c_k = s->nw_c2c = s->hits_from = 0;
     hz_index_clear(s);
 }
@@ -336,7 +337,7 @@ static void hz_index_to(hz_state *s, uint32_t upto)
 }
 static void hz_pend(hz_state *s, hz_ent e)
 {
-    if (e.mem) {
+    if (!s->intra_collect && e.mem) {
         const uint32_t i = HZ_RC(s, hz_rch(&e));
         if (i && i - 1 >= s->k && i - 1 < s->n) {
             const hz_ent *o = &s->e[i - 1];
@@ -382,7 +383,17 @@ static int hz_conflict_intra(hz_state *s)
 static void hz_c2c_done(hz_state *s) { s->c2c_k = s->n; s->nw_c2c = s->nw_n; }
 static void hz_commit(hz_state *s)
 {
-    for (uint32_t j = 0; j < s->npend; j++) hz_append(s, &s->pend[j]);
+    for (uint32_t j = 0; j < s->npend; j++) {
+        const hz_ent *a = &s->pend[j];
+        if (a->mem) {
+            const uint32_t i = HZ_RC(s, hz_rch(a));
+            if (i && i - 1 >= s->c2c_k && i - 1 < s->n) {
+                const hz_ent *o = &s->e[i - 1];
+                if (o->mem == a->mem && o->lo == a->lo && o->hi == a->hi && o->w >= a->w) continue;
+            }
+        }
+        hz_append(s, a);
+    }
     if (s->pend_all) { s->all = 1; s->all_why = HZW_OVERFLOW; }
     s->npend = 0; s->pend_all = 0; s->decl_done = s->ndecl;
 }
@@ -470,8 +481,8 @@ static void hz_collect_slots(nvk_cmdbuf *c, hz_state *s, uint32_t setmask, int f
                 } else { const uint32_t ti = i - NVMTL_STEX_BASE; e.w = ti < 128 ? (uint8_t)((c->hz_texw[set][ti >> 6] >> (ti & 63)) & 1u) : 1u; if (e.mem) e.src = HZS_STEX; }
                 // seen in this region with at least this access: nothing to check or add (no hashing on rebinding)
                 const uint32_t seen = t->hzseen[set][i], mark = (s->region << 1) | e.w;
-                if (seen == mark || seen == ((s->region << 1) | 1u)) continue;
-                if (e.mem) t->hzseen[set][i] = mark;   // a conflict resets the region, so an uncommitted mark expires with it
+                if (!s->intra_collect && (seen == mark || seen == ((s->region << 1) | 1u))) continue;
+                if (!s->intra_collect && e.mem) t->hzseen[set][i] = mark;   // a conflict resets the region, so an uncommitted mark expires with it
                 hz_pend(s, e);
             }
         }
@@ -479,7 +490,7 @@ static void hz_collect_slots(nvk_cmdbuf *c, hz_state *s, uint32_t setmask, int f
 }
 static void hz_collect_decls(hz_state *s)
 {
-    for (uint32_t i = s->decl_done; i < s->ndecl; i++) hz_pend(s, s->decl[i]);
+    for (uint32_t i = s->intra_collect ? 0 : s->decl_done; i < s->ndecl; i++) hz_pend(s, s->decl[i]);
     if (s->decl_over) s->pend_all = 1;
 }
 static void hz_declare_impl(nvk_cmdbuf *c, hz_ent e, uint8_t src)
@@ -490,7 +501,7 @@ static void hz_declare_impl(nvk_cmdbuf *c, hz_ent e, uint8_t src)
     e.src = src;
     if (e.mem) {   // already in this encoder (apps repeat useResource for every draw): nothing new
         const uint32_t i = HZ_RC(s, hz_rch(&e));
-        if (i && i - 1 >= s->k && i - 1 < s->n && s->e[i - 1].mem == e.mem && s->e[i - 1].lo == e.lo && s->e[i - 1].hi == e.hi && s->e[i - 1].w >= e.w) return;
+        if (i && i - 1 >= s->k && i - 1 < s->n && s->e[i - 1].src == e.src && s->e[i - 1].mem == e.mem && s->e[i - 1].lo == e.lo && s->e[i - 1].hi == e.hi && s->e[i - 1].w >= e.w) return;
         if (s->ndecl && s->decl[s->ndecl - 1].mem == e.mem && s->decl[s->ndecl - 1].lo == e.lo && s->decl[s->ndecl - 1].hi == e.hi && s->decl[s->ndecl - 1].w >= e.w) return;
     }
     if (s->ndecl == HZ_DECL) { s->decl_over = 1; c->hz_draw_due = 1; return; }
@@ -731,9 +742,12 @@ static int hz_dispatch_impl(nvk_cmdbuf *c, int first)
     hz_state *s = hz_get(c->cb, 1);
     if (!s) { if (m == 1) nvmtl_vk_cmd_barrier(c); return 1; }
     if (s->in_pass) return -1;
-    const int full = s->full_scan || c->hz_wm_dirty; s->full_scan = 0; c->hz_wm_dirty = 0;
+    const int intra = !first && nvmtl_hz_dispatch_decides();
+    const int full = s->full_scan || c->hz_wm_dirty || intra; s->full_scan = 0; c->hz_wm_dirty = 0;
     s->npend = 0; s->pend_all = 0;
+    s->intra_collect = intra;
     hz_collect_slots(c, s, 1u, full); hz_collect_decls(s);
+    s->intra_collect = 0;
     const int v = hz_conflict(s, 2);
     if (first) { HZC(HZC_DISP_FIRST); if (!v) { HZC(HZC_DISP_FREE); s->debt = 1; } }
     else if (v) HZC(HZC_DISP_BAR);
