@@ -76,10 +76,16 @@ static MTLDataType nvmtl_air_fc_type(NSString *t) {
 
 @class NVMTLBuffer;
 static void nvmtl_buffer_sync_in(NVMTLBuffer *b);
+static void nvmtl_buffers_sync_in(NSArray<NVMTLBuffer *> *inputs);
 @class NVMTLCommandBuffer;
 static void nvmtl_buffer_sync_out(NVMTLBuffer *b);
+static void nvmtl_buffer_sync_out_batch(NSArray<NVMTLBuffer *> *buffers);
 static inline BOOL nvmtl_shared_host_copy(NVMTLBuffer *buffer) {
     return buffer->_hostPtr && buffer->_storage == MTLStorageModeShared && !buffer->_shadow.map;
+}
+static inline BOOL nvmtl_shared_tracked_copy(NVMTLBuffer *buffer) {
+    return buffer->_storage == MTLStorageModeShared &&
+           ((buffer->_hostPtr && !buffer->_shadow.map) || (buffer->_swc && buffer->_shadow.map));
 }
 static void nvbt(const char *tag, int *count, int max) {
     if (*count >= max) return; (*count)++;
@@ -7037,7 +7043,7 @@ static int nvmtl_zprobe_on(void);
     if (i < NVMTL_NBUFAT) { _baObj[i] = nb; _baOff[i] = off; _baN[i] = 2; }
     if (nvmtl_hz_bind_buffer(&_cb->_c, nvmtl_hz_untracked_buf(nb), NVMTL_SET_VERTEX, (uint32_t)i, &nb->_b, off))
         nvlog("compute setBuffer: bind FAILED");
-    else if (i < NVMTL_NBUFAT && nvmtl_shared_host_copy(nb))
+    else if (i < NVMTL_NBUFAT && nvmtl_shared_tracked_copy(nb))
         nvmtl_vk_note_host_copy_binding(&_cb->_c, nb->_b.buf, (uint32_t)i);
     if (nvmtl_zprobe_on()) {
         static const char *ZH = "0123456789abcdef";
@@ -9258,22 +9264,49 @@ uint32_t nvmtl_geoms_from_descriptor(id desc, nvmtl_geom *out, uint32_t max, int
 // Shared buffers with a VRAM working copy (NVMTL_SHARED_VRAM=1, see nvmtl_shared_wc.h). One lock: the diff and the copy
 // for a buffer must not interleave with another command buffer's, and the copies are synchronous and ordered.
 static os_unfair_lock gSwcLock = OS_UNFAIR_LOCK_INIT;
+static void nvmtl_swc_diff_locked(NVMTLBuffer *b, nvmtl_copy_op *ops, unsigned *count)
+{
+    nvmtl_swc_range r[16];
+    // the host side is the caller's pages when there are any (then _shadow is staging for the transfer), else _shadow itself
+    const uint8_t *host = b->_hostPtr ? (const uint8_t *)b->_hostPtr : (const uint8_t *)b->_shadow.map;
+    const int n = nvmtl_swc_before_submit((nvmtl_swc *)b->_swc, host, r, 16);
+    if (b->_hostPtr) for (int i = 0; i < n; i++) memcpy((uint8_t *)b->_shadow.map + r[i].lo, host + r[i].lo, r[i].hi - r[i].lo);
+    for (int i = 0; i < n; i++) ops[(*count)++] = (nvmtl_copy_op){ &b->_shadow, r[i].lo, &b->_b, r[i].lo, r[i].hi - r[i].lo };
+}
 static void nvmtl_swc_sync_in(NVMTLBuffer *b)
 {
     nvmtl_buf_settle(b);
-    nvmtl_swc_range r[16]; int n;
+    nvmtl_copy_op ops[16]; unsigned n = 0;
     os_unfair_lock_lock(&gSwcLock);
-    // the host side is the caller's pages when there are any (then _shadow is staging for the transfer), else _shadow itself
-    const uint8_t *host = b->_hostPtr ? (const uint8_t *)b->_hostPtr : (const uint8_t *)b->_shadow.map;
-    n = nvmtl_swc_before_submit((nvmtl_swc *)b->_swc, host, r, 16);
-    if (b->_hostPtr) for (int i = 0; i < n; i++) memcpy((uint8_t *)b->_shadow.map + r[i].lo, host + r[i].lo, r[i].hi - r[i].lo);
-    for (int i = 0; i < n; i++)
-        if (nvmtl_vk_copy_buffer(nvmtl_device_queue(), &b->_shadow, r[i].lo, &b->_b, r[i].lo, r[i].hi - r[i].lo)) {
-            // the GPU keeps the old bytes: force a full upload at the next submit rather than trust the hashes
-            ((nvmtl_swc *)b->_swc)->vram_valid = 0;
-            nvlog("shared VRAM copy: upload of %zu bytes at %zu FAILED - the next submit uploads everything", r[i].hi - r[i].lo, r[i].lo);
-            break; }
+    nvmtl_swc_diff_locked(b, ops, &n);
+    if (n && nvmtl_vk_copy_buffer_batch(nvmtl_device_queue(), ops, n)) {
+        // the GPU keeps the old bytes: force a full upload at the next submit rather than trust the hashes
+        ((nvmtl_swc *)b->_swc)->vram_valid = 0;
+        nvlog("shared VRAM copy: upload of %u range(s) FAILED - the next submit uploads everything", n);
+    }
     os_unfair_lock_unlock(&gSwcLock);
+}
+static void nvmtl_buffers_sync_in(NSArray<NVMTLBuffer *> *inputs)
+{
+    NSMutableArray<NVMTLBuffer *> *swc = nil;
+    for (NVMTLBuffer *b in inputs) {
+        if (!b || !b->_swc || !b->_shadow.map) { nvmtl_buffer_sync_in(b); continue; }
+        if (!swc) swc = [NSMutableArray arrayWithCapacity:inputs.count];
+        [swc addObject:b];
+    }
+    if (swc.count < 2) { if (swc.count) nvmtl_swc_sync_in(swc[0]); return; }
+    nvmtl_copy_op *ops = (nvmtl_copy_op *)malloc(swc.count * 16 * sizeof *ops);
+    if (!ops) { for (NVMTLBuffer *b in swc) nvmtl_swc_sync_in(b); return; }
+    for (NVMTLBuffer *b in swc) nvmtl_buf_settle(b);
+    unsigned n = 0;
+    os_unfair_lock_lock(&gSwcLock);
+    for (NVMTLBuffer *b in swc) nvmtl_swc_diff_locked(b, ops, &n);
+    if (n && nvmtl_vk_copy_buffer_batch(nvmtl_device_queue(), ops, n)) {
+        for (NVMTLBuffer *b in swc) ((nvmtl_swc *)b->_swc)->vram_valid = 0;
+        nvlog("shared VRAM copy: batched upload of %u range(s) FAILED - the next submit uploads everything", n);
+    }
+    os_unfair_lock_unlock(&gSwcLock);
+    free(ops);
 }
 static void nvmtl_swc_sync_out(NVMTLBuffer *b)
 {
@@ -9285,6 +9318,44 @@ static void nvmtl_swc_sync_out(NVMTLBuffer *b)
         nvmtl_swc_after_complete((nvmtl_swc *)b->_swc, b->_hostPtr ? b->_hostPtr : b->_shadow.map);
     }
     os_unfair_lock_unlock(&gSwcLock);
+}
+static void nvmtl_buffer_sync_out_batch(NSArray<NVMTLBuffer *> *buffers)
+{
+    if (!buffers.count) return;
+    NSMutableArray<NVMTLBuffer *> *swcList = nil;
+    for (NVMTLBuffer *b in buffers) {
+        if (b && b->_swc && b->_shadow.map) {
+            if (!swcList) swcList = [NSMutableArray arrayWithCapacity:buffers.count];
+            [swcList addObject:b];
+        } else {
+            nvmtl_buffer_sync_out(b);
+        }
+    }
+    if (!swcList.count) return;
+    if (swcList.count == 1) { nvmtl_swc_sync_out(swcList[0]); return; }
+    const unsigned n = (unsigned)swcList.count;
+    nvmtl_copy_op *ops = (nvmtl_copy_op *)malloc(n * sizeof *ops);
+    if (!ops) {
+        for (NVMTLBuffer *b in swcList) nvmtl_swc_sync_out(b);
+        return;
+    }
+    for (unsigned i = 0; i < n; i++) {
+        NVMTLBuffer *b = swcList[i];
+        size_t sz = b->_shadow.size < b->_b.size ? b->_shadow.size : b->_b.size;
+        ops[i] = (nvmtl_copy_op){ &b->_b, 0, &b->_shadow, 0, sz };
+    }
+    os_unfair_lock_lock(&gSwcLock);
+    if (!nvmtl_vk_copy_buffer_batch(nvmtl_device_queue(), ops, n)) {
+        for (unsigned i = 0; i < n; i++) {
+            NVMTLBuffer *b = swcList[i];
+            if (b->_hostPtr) memcpy(b->_hostPtr, b->_shadow.map, b->_hostLen < b->_shadow.size ? b->_hostLen : b->_shadow.size);
+            nvmtl_swc_after_complete((nvmtl_swc *)b->_swc, b->_hostPtr ? b->_hostPtr : b->_shadow.map);
+        }
+    } else {
+        nvlog("shared VRAM copy: batched copy-back of %u buffer(s) FAILED - contents keep the CPU's last bytes", n);
+    }
+    os_unfair_lock_unlock(&gSwcLock);
+    free(ops);
 }
 static void nvmtl_buffer_sync_in(NVMTLBuffer *b)
 {
