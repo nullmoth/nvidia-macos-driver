@@ -15,6 +15,7 @@ shastr() { printf '%s\n' "$1" | shasum -a 256 | awk '{print $1}'; }
 t() { if "$@"; then echo 0; else echo 1; fi; }
 
 F=$W/files; mkdir -p "$F" "$W/tools"
+printf 'wine sr runtime\n' > "$F/wine-sr.dll"
 printf 'dlss runtime\n' > "$F/dlss.so"; printf 'dlssd runtime\n' > "$F/dlssd.so"; printf 'dlssg runtime\n' > "$F/dlssg.so"
 # stand-in for NVIDIA's makeself .run: a shell header with skip=N, then a zstd-compressed tar (as the real one is)
 ZSTD=${ZSTD:-$(command -v zstd || echo /opt/homebrew/bin/zstd)}   # only the fixture needs the compressor; the script under test never does
@@ -33,6 +34,7 @@ cat > "$W/tools/dlss_cache" <<'STUB'
 # stub: dlss_cache <jitlink> <sm> <outdir> <trap> <runtime>...
 [ -f "$1" ] && [ -f "$4" ] && [ -f "$5" ] || exit 2
 [ "${STUB_FAIL:-0}" = 0 ] || exit 1
+if [ "${8:-}" ]; then [ "$(cat "$8")" = 'wine sr runtime' ] || exit 2; touch "$3/wine.sm$2.cubin"; fi
 printf 'cubin\n' > "$3/0123abcd.sm$2.cubin"; echo "stub: built"
 STUB
 chmod +x "$W/tools/dlss_cache"; echo '.version 8.8' > "$W/tools/assertfail_trap.ptx"
@@ -40,6 +42,7 @@ chmod +x "$W/tools/dlss_cache"; echo '.version 8.8' > "$W/tools/assertfail_trap.
 mkpins() { # mkpins <file> <root> [dlss-sha-override]
   mkdir -p "$(dirname "$2")"
   cat > "$1" <<P
+URL_WINE_SR=file://$F/wine-sr.dll; SHA_WINE_SR=$(sha "$F/wine-sr.dll")
 URL_DLSS=file://$F/dlss.so; SHA_DLSS=${3:-$(sha "$F/dlss.so")}
 URL_DLSSD=file://$F/dlssd.so; SHA_DLSSD=$(sha "$F/dlssd.so")
 URL_DLSSG=file://$F/dlssg.so; SHA_DLSSG=$(sha "$F/dlssg.so")
@@ -70,6 +73,21 @@ ino=$(stat -f %i "$R1/manifest.txt")
 out=$(run "$W/p1" --yes --sm 120); rc=$?
 again() { [ $rc = 0 ] && echo "$out" | grep -q 'already installed' && [ "$(stat -f %i "$R1/manifest.txt")" = "$ino" ]; }
 arm "a second run with nothing changed does nothing" "$(t again)"
+[ ! -e "$R1/kernels/wine.sm120.cubin" ]; arm "native setup skips Wine kernels" $?
+ino=$(stat -f %i "$R1/manifest.txt")
+{ cat "$W/p1"; echo "SHA_WINE_SR=$(shastr wrong)"; } > "$W/p1-bad-wine"
+out=$(run "$W/p1-bad-wine" --yes --wine --sm 120); rc=$?
+bad_wine() { [ "$rc" != 0 ] && [ "$(stat -f %i "$R1/manifest.txt")" = "$ino" ] && [ ! -e "$R1/kernels/wine.sm120.cubin" ]; }
+arm "a bad Windows model leaves the native cache intact" "$(t bad_wine)"
+out=$(run "$W/p1" --yes --wine --sm 120); rc=$?
+wine_good() { [ "$rc" = 0 ] && [ -e "$R1/kernels/wine.sm120.cubin" ] &&
+  grep -q "^wine-sr: $(sha "$F/wine-sr.dll") sm=120$" "$R1/manifest.txt" && [ ! -e "$R1/snippets/wine-sr.dll" ]; }
+arm "Wine opt-in adds its compiled kernels to an existing native install" "$(t wine_good)"
+ino=$(stat -f %i "$R1/manifest.txt")
+out=$(run "$W/p1" --yes --wine --sm 120); rc=$?
+arm "repeating Wine setup keeps the existing manifest" "$(t again)"
+out=$(run "$W/p1" --yes --sm 120); rc=$?
+arm "native setup keeps an existing Wine install" "$(t again)"
 out=$(run "$W/p1" --yes --sm 89); rc=$?
 other() { [ $rc = 0 ] && [ -f "$R1/kernels/0123abcd.sm89.cubin" ] && [ -f "$R1/kernels/0123abcd.sm120.cubin" ]; }
 arm "another card's SM rebuilds and keeps the earlier SM's kernels" "$(t other)" "$rc"

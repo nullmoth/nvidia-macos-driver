@@ -21,6 +21,8 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 
 # ---- pins: every download is checked against these before it is opened -----------------------------------------
 GH_RAW="https://raw.githubusercontent.com/NVIDIA/DLSS/main/lib/Linux_x86_64/rel"
+URL_WINE_SR="https://raw.githubusercontent.com/NVIDIA/DLSS/9981c6350dc58c0ce21f024fd65e31e851c31689/lib/Windows_x86_64/rel/nvngx_dlss.dll"
+SHA_WINE_SR=d00b5b0ab29c3ca101b70c3a5ecb3a01b7ef33766a3383a28a18623083e6123e
 URL_DLSS="$GH_RAW/libnvidia-ngx-dlss.so.310.9.16"
 SHA_DLSS=30982c937afed85c96b8d313323de9a650a2eec6de1bb0f714b21750f4ce98f6
 URL_DLSSD="$GH_RAW/libnvidia-ngx-dlssd.so.310.9.16"
@@ -44,12 +46,13 @@ DEVICE_IDS=""                    # empty = read them from ioreg
 # Tests may replace the pins and paths, but only when not running as root: a root run always uses the values above.
 if [ "$(id -u)" != 0 ] && [ -n "${DLSS_TEST_PINS:-}" ]; then . "$DLSS_TEST_PINS" || exit 2; fi
 
-YES=0; FORCE=0; SM=""
+YES=0; FORCE=0; WINE_KERNELS=0; SM=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --yes) YES=1;; --force) FORCE=1;;
+    --wine) WINE_KERNELS=1;;
     --sm) shift; SM=${1:-};;
-    *) echo "usage: dlss_fetch.sh [--yes] [--force] [--sm N]" >&2; exit 2;;
+    *) echo "usage: dlss_fetch.sh [--yes] [--force] [--wine] [--sm N]" >&2; exit 2;;
   esac; shift
 done
 [ "${NULLMOTH_DLSS:-0}" != 1 ] || YES=1
@@ -98,7 +101,8 @@ case "$SM" in 75|80|86|87|89|90|100|120) ;; *) die "unsupported SM '$SM'";; esac
 # ---- already done? ---------------------------------------------------------------------------------------------
 WANT="dlss=$SHA_DLSS dlssd=$SHA_DLSSD dlssg=$SHA_DLSSG ngx=$SHA_NGX jitlink=$SHA_JITLINK sm=$SM"
 have_manifest() { [ -f "$DLSS_ROOT/manifest.txt" ] && [ "$(sed -n 's/^pins: //p' "$DLSS_ROOT/manifest.txt")" = "$WANT" ]; }
-if [ "$FORCE" = 0 ] && have_manifest && [ -f "$DLSS_ROOT/ngx/$NGX_MEMBER" ] && [ -d "$DLSS_ROOT/kernels" ]; then
+have_wine_kernels() { [ "$WINE_KERNELS" = 0 ] || grep -Fxq "wine-sr: $SHA_WINE_SR sm=$SM" "$DLSS_ROOT/manifest.txt"; }
+if [ "$FORCE" = 0 ] && have_manifest && have_wine_kernels && [ -f "$DLSS_ROOT/ngx/$NGX_MEMBER" ] && [ -d "$DLSS_ROOT/kernels" ]; then
   echo "DLSS files are already installed for sm_$SM (use --force to rebuild)."; exit 0
 fi
 
@@ -149,6 +153,7 @@ member_check() { # member_check <file> <sha256>
   [ "$got" = "$2" ] || die "$(basename "$1") does not match its pinned SHA-256 (got $got, want $2); nothing was installed"
 }
 
+if [ "$WINE_KERNELS" = 1 ]; then fetch wine-sr.dll "$URL_WINE_SR" "$SHA_WINE_SR"; fi
 fetch dlss.so "$URL_DLSS" "$SHA_DLSS"
 fetch dlssd.so "$URL_DLSSD" "$SHA_DLSSD"
 fetch dlssg.so "$URL_DLSSG" "$SHA_DLSSG"
@@ -184,8 +189,10 @@ cp "$T/run/x/$NGX_MEMBER" "$NEW/ngx/$NGX_MEMBER" || die "stage the NGX core"
 cp "$T/dlss.so" "$NEW/snippets/libnvidia-ngx-dlss.so.310.9.16" && cp "$T/dlssd.so" "$NEW/snippets/libnvidia-ngx-dlssd.so.310.9.16" \
   && cp "$T/dlssg.so" "$NEW/snippets/libnvidia-ngx-dlssg.so.310.9.16" || die "stage the DLSS runtimes"
 echo "   building GPU kernels for sm_$SM (a few minutes)"
+runtimes=("$T/dlss.so" "$T/dlssd.so" "$T/dlssg.so")
+if [ "$WINE_KERNELS" = 1 ]; then runtimes+=("$T/wine-sr.dll"); fi
 "$DLSS_TOOLS/dlss_cache" "$T/wheel/$JITLINK_MEMBER" "$SM" "$NEW/kernels" "$DLSS_TOOLS/assertfail_trap.ptx" \
-  "$T/dlss.so" "$T/dlssd.so" "$T/dlssg.so" >"$T/cache.log" 2>&1
+  "${runtimes[@]}" >"$T/cache.log" 2>&1
 rc=$?
 tail -n 5 "$T/cache.log"
 [ "$rc" = 0 ] || die "the kernel build failed (exit $rc); nothing was installed"
@@ -194,6 +201,7 @@ n=$(find "$NEW/kernels" -name '*.cubin' | wc -l | tr -d ' ')
   echo "dlss_fetch 1"
   echo "dlss: 310.9.16"; echo "ngx: 620.70.06"; echo "nvjitlink: 12.9.86"
   echo "sm: $SM"; echo "kernels: $n"
+  if [ "$WINE_KERNELS" = 1 ]; then echo "wine-sr: $SHA_WINE_SR sm=$SM"; fi
   echo "pins: $WANT"
   echo "built: $(date -u +%Y-%m-%dT%H:%M:%SZ)"
 } > "$NEW/manifest.txt" || die "write the manifest"
