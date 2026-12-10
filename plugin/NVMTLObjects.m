@@ -15,6 +15,7 @@ void nvlog_every(const char *fmt, ...);   // a periodic census line, never dropp
 #import "NVMTLObjects.h"
 #import <objc/runtime.h>
 #import <objc/message.h>
+#include <mach/mach.h>
 static int nvmtl_trace_on(void);
 // NVMTL_CB_TIME=1 (dev builds): one line per command buffer with its host and GPU timeline, so an app's idle GPU time can
 // be split into: not yet committed (app), committed but not started (driver submit), done but not reported (completion).
@@ -332,32 +333,37 @@ static inline void nvmtl_resref(id o, int d) {
 // catch the scribbled or unmapped ones. The caller is the return address, reported as the nearest symbol.
 // Takes the raw pointer: an id parameter would be retained by ARC before the checks run, which faults on the very
 // objects being tested for.
-// The class test is a pointer compare against the runtime's own class list (objc_getClassList, plus each class's metaclass),
-// never a dereference of the candidate and never dladdr: dladdr does not answer for every real class address (the oracle
-// on a Rosetta x86_64 build refused NSObject), and a guard that refuses live objects would break every draw. A class not
-// in the list is looked for again once (the list is rebuilt) before the argument is refused, so a class registered after
-// the first build is accepted.
-static os_unfair_lock gClsLk = OS_UNFAIR_LOCK_INIT;
-static uintptr_t *gClsList; static unsigned gClsN;
-static int nvmtl_cls_cmp(const void *a, const void *b) { uintptr_t x = *(const uintptr_t *)a, y = *(const uintptr_t *)b; return x < y ? -1 : x > y; }
-static BOOL nvmtl_cls_find(uintptr_t cp) {
-    os_unfair_lock_lock(&gClsLk);
-    BOOL f = gClsList && bsearch(&cp, gClsList, gClsN, sizeof(uintptr_t), nvmtl_cls_cmp) != NULL;
-    os_unfair_lock_unlock(&gClsLk); return f;
+#if defined(__x86_64__)
+#define NVMTL_OBJC_ISA_MASK 0x00007ffffffffff8ULL
+#elif defined(__arm64__)
+#define NVMTL_OBJC_ISA_MASK 0x0000000ffffffff8ULL
+#else
+#define NVMTL_OBJC_ISA_MASK (~(uintptr_t)7)
+#endif
+static BOOL nvmtl_cls_read2(uintptr_t addr, uintptr_t out[2]) {
+    if (!addr || (addr & 7)) return NO;
+    vm_size_t got = 0;
+    return vm_read_overwrite(mach_task_self(), (vm_address_t)addr, 2 * sizeof(uintptr_t),
+                             (vm_address_t)out, &got) == KERN_SUCCESS && got == 2 * sizeof(uintptr_t);
 }
-static void nvmtl_cls_rebuild(void) {
-    int n = objc_getClassList(NULL, 0); if (n <= 0) return;
-    int cap = n + 256;
-    uintptr_t *raw = malloc(sizeof(uintptr_t) * cap), *all = malloc(sizeof(uintptr_t) * cap * 2);
-    if (!raw || !all) { free(raw); free(all); return; }
-    n = objc_getClassList((__unsafe_unretained Class *)(void *)raw, cap); if (n > cap) n = cap;
-    unsigned m = 0;
-    for (int i = 0; i < n; i++) { all[m++] = raw[i]; all[m++] = (uintptr_t)(__bridge void *)object_getClass((__bridge id)(void *)raw[i]); }
-    qsort(all, m, sizeof(uintptr_t), nvmtl_cls_cmp);
-    os_unfair_lock_lock(&gClsLk); uintptr_t *old = gClsList; gClsList = all; gClsN = m; os_unfair_lock_unlock(&gClsLk);
-    free(old); free(raw);
+static BOOL nvmtl_cls_is_root_meta(uintptr_t m) {
+    uintptr_t mp[2], rp[2];
+    if (!nvmtl_cls_read2(m, mp)) return NO;
+    if ((mp[0] & NVMTL_OBJC_ISA_MASK) != m) return NO;
+    uintptr_t r = mp[1];
+    if (!r || !nvmtl_cls_read2(r, rp)) return NO;
+    return (rp[0] & NVMTL_OBJC_ISA_MASK) == m && rp[1] == 0;
 }
-static BOOL nvmtl_cls_known(uintptr_t cp) { if (nvmtl_cls_find(cp)) return YES; nvmtl_cls_rebuild(); return nvmtl_cls_find(cp); }
+static BOOL nvmtl_cls_known(uintptr_t cp) {
+    uintptr_t p1[2], p2[2];
+    if (!nvmtl_cls_read2(cp, p1)) return NO;
+    uintptr_t isa1 = p1[0] & NVMTL_OBJC_ISA_MASK;
+    if (!isa1) return NO;
+    if (nvmtl_cls_is_root_meta(isa1)) return YES;
+    if (!nvmtl_cls_read2(isa1, p2)) return NO;
+    uintptr_t isa2 = p2[0] & NVMTL_OBJC_ISA_MASK;
+    return isa2 && nvmtl_cls_is_root_meta(isa2);
+}
 static BOOL nvmtl_resset_arg_ok(const void *op, void *ret) {
     const uintptr_t p = (uintptr_t)op;
     const char *why = NULL; uintptr_t cp = 0;
