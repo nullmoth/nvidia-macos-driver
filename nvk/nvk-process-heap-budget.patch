@@ -1,0 +1,95 @@
+--- a/src/nouveau/vulkan/nvk_physical_device.c
++++ b/src/nouveau/vulkan/nvk_physical_device.c
+@@ -3,6 +3,10 @@
+  * SPDX-License-Identifier: MIT
+  */
+ #include "nvk_physical_device.h"
++
++#ifdef __APPLE__
++#include <pthread.h>
++#endif
+ #include <stdlib.h> // b79 G-Q getenv/atoi
+ 
+ #include "nak.h"
+@@ -1587,6 +1591,31 @@
+    return ROUND_DOWN_TO(sysmem_size_B, 1 << 20);
+ }
+ 
++#ifdef __APPLE__
++static pthread_mutex_t budget_mutex = PTHREAD_MUTEX_INITIALIZER;
++static struct list_head budget_devices = { &budget_devices, &budget_devices };
++#endif
++
++static void
++nvk_process_heap_usage(struct nvk_physical_device *pdev,
++                       uint64_t usage[VK_MAX_MEMORY_HEAPS])
++{
++#ifdef __APPLE__
++   pthread_mutex_lock(&budget_mutex);
++   list_for_each_entry(struct nvk_physical_device, device, &budget_devices, budget_link) {
++      if (memcmp(device->vk.properties.deviceUUID, pdev->vk.properties.deviceUUID,
++                 VK_UUID_SIZE) != 0)
++         continue;
++      for (unsigned i = 0; i < device->mem_heap_count; i++)
++         usage[i] += p_atomic_read(&device->mem_heaps[i].used);
++   }
++   pthread_mutex_unlock(&budget_mutex);
++#else
++   for (unsigned i = 0; i < pdev->mem_heap_count; i++)
++      usage[i] = p_atomic_read(&pdev->mem_heaps[i].used);
++#endif
++}
++
+ static uint64_t
+ nvk_get_vram_heap_available(struct nvk_physical_device *pdev)
+ {
+@@ -1828,6 +1857,11 @@
+       goto fail_disk_cache;
+ #endif
+ 
++#ifdef __APPLE__
++   pthread_mutex_lock(&budget_mutex);
++   list_addtail(&pdev->budget_link, &budget_devices);
++   pthread_mutex_unlock(&budget_mutex);
++#endif
+    list_addtail(&pdev->vk.link, &instance->vk.physical_devices.list);
+ 
+    return VK_SUCCESS;
+@@ -1857,6 +1891,12 @@
+    struct nvk_physical_device *pdev =
+       container_of(vk_pdev, struct nvk_physical_device, vk);
+ 
++#ifdef __APPLE__
++   pthread_mutex_lock(&budget_mutex);
++   list_del(&pdev->budget_link);
++   pthread_mutex_unlock(&budget_mutex);
++#endif
++
+ #ifdef NVK_USE_WSI_PLATFORM
+    nvk_finish_wsi(pdev);
+ #endif
+@@ -1895,9 +1935,11 @@
+          const struct nvk_instance *instance =
+             nvk_physical_device_instance(pdev);
+ 
++         uint64_t usage[VK_MAX_MEMORY_HEAPS] = { 0 };
++         nvk_process_heap_usage(pdev, usage);
+          for (unsigned i = 0; i < pdev->mem_heap_count; i++) {
+             const struct nvk_memory_heap *heap = &pdev->mem_heaps[i];
+-            uint64_t used = p_atomic_read(&heap->used);
++            uint64_t used = usage[i];
+ 
+             /* From the Vulkan 1.3.278 spec:
+              *
+--- a/src/nouveau/vulkan/nvk_physical_device.h
++++ b/src/nouveau/vulkan/nvk_physical_device.h
+@@ -57,6 +57,9 @@
+ 
+    struct nvk_queue_family queue_families[3];
+    uint8_t queue_family_count;
++#ifdef __APPLE__
++   struct list_head budget_link;
++#endif
+ };
+ 
+ static inline uint32_t
