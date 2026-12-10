@@ -56,6 +56,8 @@ int main(int argc, char **argv)
    PFN_vkGetInstanceProcAddr gipa =
       (PFN_vkGetInstanceProcAddr)dlsym(library, "vkGetInstanceProcAddr");
    if (!gipa)
+      gipa = (PFN_vkGetInstanceProcAddr)dlsym(library, "vk_icdGetInstanceProcAddr");
+   if (!gipa)
       return 2;
 #define GLOBAL(name) ((PFN_##name)gipa(VK_NULL_HANDLE, #name))
 #define INSTANCE(name) ((PFN_##name)gipa(instance, #name))
