@@ -78,13 +78,20 @@ def generation_bumps_on_every_head_change(src):
 
 
 def slot_scoped_to_escape(src):
-    # Stateless surface marks may return before the gate; they never call RM or
-    # populate a mapping slot. Stateful dispatch still scopes it under the gate.
     m = re.search(r'IOReturn NVRMUserClient::esc\(uint32_t cmd, void \*data, uint32_t size\)\n\{.*?'
-                  r'    Gate g\(fGate\);\n(.*?)\n', src, re.S)
+                  r'    Gate g\(fGate\);\n(.*?)\n    switch \(cmd\) \{', src, re.S)
     scope = re.search(r'struct NvMapPendingScope \{ NvMapPendingScope\(\) \{ mapPendingClearThread\(\); \} '
                       r'~NvMapPendingScope\(\) \{ mapPendingClearThread\(\); \} \};', src)
-    return bool(m and 'NvMapPendingScope pendingScope;' in m.group(1) and scope)
+    if not (m and scope):
+        return False
+    body = m.group(1)
+    declaration = 'NvMapPendingScope pendingScope;'
+    if body.split('\n', 1)[0].strip().startswith(declaration):
+        return True
+    if not body.split('\n')[-1].strip().startswith(declaration):
+        return False
+    unlocked = body.split('g.unlock();')
+    return all(declaration in part for part in unlocked[:-1])
 
 
 arms = [

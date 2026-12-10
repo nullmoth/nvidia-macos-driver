@@ -60,3 +60,23 @@ static inline int nvrm_pin_hard_admit(uint64_t live_after, uint64_t ram_bytes, i
     const uint64_t ram_pages = ram_bytes / kNvPinPage;
     return live_after <= ram_pages - ram_pages / 4;
 }
+
+static inline uint64_t nvrm_sysmem_cap_pages(uint64_t ram_bytes, uint64_t override_mb)
+{
+    if (override_mb > 0) {
+        const uint64_t pages_per_mb = (uint64_t)1 << 8;
+        if (override_mb > (~(uint64_t)0) / pages_per_mb) return (~(uint64_t)0) / 2;
+        return override_mb * pages_per_mb;
+    }
+    uint64_t cap = ram_bytes / 3;
+    const uint64_t floor = (uint64_t)1 << 30;
+    if (cap < floor) cap = floor;
+    return cap / kNvPinPage;
+}
+
+static inline int nvrm_sysmem_admit(uint64_t live, uint64_t add, uint64_t cap_pages, int privileged)
+{
+    const uint64_t limit = privileged ? cap_pages : cap_pages - cap_pages / 4;
+    if (add > limit || live > limit - add) return 0;
+    return 1;
+}

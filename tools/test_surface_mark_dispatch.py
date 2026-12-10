@@ -23,6 +23,7 @@ accel = (ROOT / 'kexts/NVRM/accel/nvrm-accel.cpp').read_text()
 pm = (ROOT / 'kexts/NVRM/nv-xnu.h').read_text()
 escape = method(nvrm, 'IOReturn NVRMUserClient::esc(')
 locked_escape = escape.replace('    Gate g(fGate);\n', '', 1)
+locked_escape = locked_escape.replace('        g.unlock();\n', '', 1)
 locked_escape = locked_escape.replace('NVRMUserClient::esc(', 'LockedClient::esc(', 1)
 locked_escape = locked_escape.replace('\n{\n', '\n{\n    Gate g(fGate);\n', 1)
 mark_dispatch = method(accel, 'static IOReturn nvAccelSurfVram(')
@@ -203,7 +204,8 @@ struct NVRMUserClient {
     struct Gate {
         IOLock *l;
         explicit Gate(IOLock *lock):l(lock) { if (l) { IOLockLock(l); gateDepth++; } }
-        ~Gate() { if (l) { gateDepth--; IOLockUnlock(l); } }
+        void unlock() { if (l) { IOLock *u=l; l=nullptr; gateDepth--; IOLockUnlock(u); } }
+        ~Gate() { unlock(); }
     };
     nv_state_t *nvState() { stateAccesses++; return &fOwner->fNv; }
     void terminate() { terminations++; }
@@ -220,6 +222,39 @@ struct LockedClient:NVRMUserClient { IOReturn esc(uint32_t,void *,uint32_t); };
 static NVRMSurfShareEsc request(unsigned id=0, unsigned plane=NVRM_SS_PLANE_GPU_MARK) {
     NVRMSurfShareEsc p={}; p.version=NVRM_SURFSHARE_VERSION; p.surfaceID=id; p.plane=plane;
     p.hSrcClient=p.hSrcMemory=0xdead; return p;
+}
+template<class Client> static void rmCycle(bool expectTimeout, unsigned ordinaryCmd) {
+    Client client;
+    client.fRoots[0]=0x5151;
+    auto p=request(8,NVRM_SS_PLANE_GPU_MARK|1);
+    assert(client.esc(NVRM_ESC_SURF_DIRTY,&p,sizeof p)==kIOReturnSuccess && !p.status);
+    Latch sleeping, dirtied;
+    captureSleeping=&sleeping; dirtyEntered=&dirtied;
+    std::atomic<bool> copied{false}; bool ready=false;
+    std::atomic<unsigned> pixels{0}; unsigned readback=0;
+    const auto timeouts=gCntSurfTimeouts;
+    std::thread capture([&] {
+        role=Capture;
+        std::lock_guard<std::mutex> family(familyLock.mutex);
+        ready=nvSurfWaitReady(8); readback=pixels; copied=true;
+    });
+    sleeping.wait(); assert(!copied && isPending(8));
+    std::thread commit([&] {
+        role=Ordinary; auto req=request(8,0); req.hClient=0x5151;
+        assert(client.esc(ordinaryCmd,&req,sizeof req)==kIOReturnSuccess);
+    });
+    dirtied.wait(); assert(!copied);
+    std::thread completion([&] {
+        role=Completion;
+        auto rm=request(8,0);
+        assert(client.esc(0x42,&rm,sizeof rm)==kIOReturnSuccess);
+        pixels=0x5678; auto done=request(8);
+        assert(client.esc(NVRM_ESC_SURF_DIRTY,&done,sizeof done)==kIOReturnSuccess && !done.status);
+    });
+    capture.join(); commit.join(); completion.join();
+    assert(copied && readback==(expectTimeout ? 0u : 0x5678u) && ready!=expectTimeout);
+    assert(gCntSurfTimeouts-timeouts==expectTimeout && !isPending(8));
+    captureSleeping=dirtyEntered=nullptr;
 }
 template<class Client> static void cycle(bool expectTimeout) {
     Client client;
@@ -338,9 +373,13 @@ int main(int argc,char **argv) {
     } else if (!std::strcmp(mode,"dispatch")) dispatchChecks();
     else if (!std::strcmp(mode,"cycle")) {
         for (unsigned i=0;i<8;i++) cycle<NVRMUserClient>(false);
-        puts("PASS: capture readiness completes through marks while commit holds the client gate");
+        for (unsigned i=0;i<4;i++) rmCycle<NVRMUserClient>(false,NVRM_ESC_SURF_DIRTY);
+        for (unsigned i=0;i<4;i++) rmCycle<NVRMUserClient>(false,NVRM_ESC_SURF_VRAM);
+        puts("PASS: capture readiness completes through marks and RM ioctls while commit waits on family lock");
     } else if (!std::strcmp(mode,"locked-control")) {
         cycle<LockedClient>(true);
+        rmCycle<LockedClient>(true,NVRM_ESC_SURF_DIRTY);
+        rmCycle<LockedClient>(true,NVRM_ESC_SURF_VRAM);
         puts("PASS: negative control reproduces the 100 ms capture/client-gate lock cycle");
     } else {
         noMatch=!std::strcmp(mode,"no-match"); noService=!std::strcmp(mode,"no-service"); noSymbol=!std::strcmp(mode,"no-symbol");

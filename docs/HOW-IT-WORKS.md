@@ -46,6 +46,13 @@ Linux's. At start it:
 
 The boot argument `-nvoff` makes NVRM leave the card alone. The recovery path below uses it.
 
+System memory that RM allocates for the GPU is wired: macOS cannot page it out. NVRM caps it at a third of RAM (at least
+1 GiB). An ordinary process stops at three quarters of the cap, so root and WindowServer keep the rest. A refused
+allocation reaches the application as out of memory. Allocations RM makes on its own threads are counted but never
+refused. The boot argument `nvrmsyscap=<MiB>` sets the cap, and `nvrmsyscap=0` turns the limit off. The sysctls
+`debug.nvrm_sys_wired_pages`, `debug.nvrm_sys_peak_pages`, `debug.nvrm_sys_cap_pages` and `debug.nvrm_sys_refused`
+show the current state in 4 KiB pages.
+
 NVRM is also a power child of the GPU's PCI device: on system sleep it suspends NVKMS and puts RM in standby with all of
 video memory preserved, and on wake it restores the PCI state and resumes both. NVRMFB then does the wake work
 IOGraphics expects. [SLEEP-WAKE.md](SLEEP-WAKE.md) has the details.
