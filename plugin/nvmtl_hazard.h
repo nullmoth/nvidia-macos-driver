@@ -341,7 +341,7 @@ static void hz_pend(hz_state *s, hz_ent e)
         const uint32_t i = HZ_RC(s, hz_rch(&e));
         if (i && i - 1 >= s->k && i - 1 < s->n) {
             const hz_ent *o = &s->e[i - 1];
-            if (o->mem == e.mem && o->lo == e.lo && o->hi == e.hi && o->w >= e.w) return;
+            if (o->mem == e.mem && o->lo == e.lo && o->hi == e.hi && o->w >= e.w) return;   // already in this encoder
         }
     }
     if (s->npend == HZ_PEND) { s->pend_all = 1; return; }
@@ -479,9 +479,10 @@ static void hz_collect_slots(nvk_cmdbuf *c, hz_state *s, uint32_t setmask, int f
                     if (c->hz_tmask_ok[set] && b < 256 && !(c->hz_tmask[set][b >> 6] & (1ull << (b & 63)))) continue;
                     e.w = 0; if (e.mem) e.src = HZS_TEX;
                 } else { const uint32_t ti = i - NVMTL_STEX_BASE; e.w = ti < 128 ? (uint8_t)((c->hz_texw[set][ti >> 6] >> (ti & 63)) & 1u) : 1u; if (e.mem) e.src = HZS_STEX; }
+                // seen in this region with at least this access: nothing to check or add (no hashing on rebinding)
                 const uint32_t seen = t->hzseen[set][i], mark = (s->region << 1) | e.w;
                 if (!s->intra_collect && (seen == mark || seen == ((s->region << 1) | 1u))) continue;
-                if (!s->intra_collect && e.mem) t->hzseen[set][i] = mark;
+                if (!s->intra_collect && e.mem) t->hzseen[set][i] = mark;   // a conflict resets the region, so an uncommitted mark expires with it
                 hz_pend(s, e);
             }
         }

@@ -4056,7 +4056,7 @@ static nvmtl_hz_writes nvmtl_hz_fn_writes(id f) {
 }
 static void nvmtl_hz_render_writes(NVMTLCommandBuffer *cb, NVMTLRenderPipelineState *p) {
     nvk_cmdbuf *c = &cb->_c;
-    if (!__atomic_load_n(&p->_hzReady, __ATOMIC_ACQUIRE)) {
+    if (!__atomic_load_n(&p->_hzReady, __ATOMIC_ACQUIRE)) {   // once per pipeline; two threads computing it agree
         MTLRenderPipelineDescriptor *d = [p->_descriptor isKindOfClass:[MTLRenderPipelineDescriptor class]] ? p->_descriptor : nil;
         const nvmtl_hz_writes none = { 0, { 0, 0 }, { 0, 0 } };
         const nvmtl_hz_writes v = d ? nvmtl_hz_fn_writes(d.vertexFunction) : kNVMTLHzAll;
@@ -4066,6 +4066,7 @@ static void nvmtl_hz_render_writes(NVMTLCommandBuffer *cb, NVMTLRenderPipelineSt
         memcpy(p->_hzRTex[0], v.rtex, sizeof v.rtex); memcpy(p->_hzRTex[1], f.rtex, sizeof f.rtex);
         __atomic_store_n(&p->_hzReady, 1, __ATOMIC_RELEASE);
     }
+    // a full rescan only when what the pipeline writes or samples differs from the last one's (pipelines switch per draw)
     const uint8_t ok = p->_p.gmask_ok ? 1 : 0;
     uint64_t tm[2][4];
     if (ok) {
