@@ -120,16 +120,21 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with: { fetch-depth: 0 }
-      - name: Pick Xcode and install spirv-tools
+      - name: Pick Xcode and install prebuilt spirv-tools (micromamba prefix.dev, ~10s)
         run: |
           X=$(ls -d /Applications/Xcode_*.app | sort -V | tail -1); echo "using $X"
           sudo xcode-select -s "$X/Contents/Developer"
           export PATH="/usr/local/bin:$HOME/.cargo/bin:$PATH"
-          HOMEBREW_NO_AUTO_UPDATE=1 brew install spirv-tools
+          mkdir -p "$GITHUB_WORKSPACE/mm"
+          MM="$GITHUB_WORKSPACE/mm/micromamba"
+          curl -fsSL -o "$MM" https://github.com/mamba-org/micromamba-releases/releases/download/2.10.0-0/micromamba-osx-64
+          chmod +x "$MM"
+          "$MM" create -y -p "$GITHUB_WORKSPACE/spirv-env" -c https://repo.prefix.dev/conda-forge --override-channels spirv-tools
+          "$GITHUB_WORKSPACE/spirv-env/bin/spirv-val" --version
           if command -v rustup >/dev/null 2>&1; then rustup target add x86_64-apple-darwin || true; fi
       - name: Run translator unit tests and build libnvmtl_translate.dylib
         run: |
-          export PATH="$HOME/.cargo/bin:$(brew --prefix spirv-tools)/bin:/usr/local/bin:$PATH"
+          export PATH="$HOME/.cargo/bin:$GITHUB_WORKSPACE/spirv-env/bin:/usr/local/bin:$PATH"
           export MACOSX_DEPLOYMENT_TARGET=15.0
           cargo test --lib --manifest-path translator/translator/Cargo.toml --target-dir "$GITHUB_WORKSPACE/target-xlate"
           cargo test --lib --manifest-path translator/wrapper/Cargo.toml --target-dir "$GITHUB_WORKSPACE/target-xlate" -- --skip ca_named_checks:: --skip pixel_sampler_checks::
@@ -194,13 +199,19 @@ jobs:
           Version: 1.2.12
           Libs: -lz
           EOF
-          export PATH="$GITHUB_WORKSPACE/pyvenv/bin:$ENV/bin:$HOME/.cargo/bin:/usr/local/bin:$PATH"
+          # Expose only non-compiler tools from conda env so Apple Xcode clang/ld/ar are never shadowed
+          TBIN="$GITHUB_WORKSPACE/nvk-tools-bin"
+          mkdir -p "$TBIN"
+          for t in llvm-config llvm-spirv glslangValidator glslang ninja pkg-config pkgconf spirv-as spirv-dis spirv-opt spirv-val spirv-link; do
+            [ -e "$ENV/bin/$t" ] && ln -sf "$ENV/bin/$t" "$TBIN/$t"
+          done
+          export PATH="$GITHUB_WORKSPACE/pyvenv/bin:$TBIN:$HOME/.cargo/bin:/usr/local/bin:$PATH"
           export PKG_CONFIG_PATH="$ENV/lib/pkgconfig"
           export LIBCLANG_PATH="$ENV/lib"
-          export DYLD_LIBRARY_PATH="$ENV/lib"
+          export DYLD_FALLBACK_LIBRARY_PATH="$ENV/lib"
           test -f "$ENV/include/clang/Options/OptionUtils.h"
-          for tool in meson ninja glslangValidator llvm-config llvm-spirv rustc cbindgen bindgen; do
-            echo "--- $tool ---"
+          for tool in clang meson ninja glslangValidator llvm-config llvm-spirv rustc cbindgen bindgen; do
+            echo "--- $tool ($(command -v "$tool")) ---"
             "$tool" --version
           done
           pkg-config --modversion SPIRV-Tools LLVMSPIRVLib
@@ -217,12 +228,13 @@ jobs:
       - name: Build nitro-perf libvulkan_nouveau.dylib
         run: |
           ENV="$GITHUB_WORKSPACE/nvk-env"
+          TBIN="$GITHUB_WORKSPACE/nvk-tools-bin"
           SDK=$(xcrun --sdk macosx --show-sdk-path)
-          export PATH="$ENV/bin:$HOME/.cargo/bin:/usr/local/bin:$PATH"
-          export NVK_PATH="$GITHUB_WORKSPACE/pyvenv/bin:$ENV/bin:$HOME/.cargo/bin:/usr/local/bin"
+          export PATH="$TBIN:$HOME/.cargo/bin:/usr/local/bin:$PATH"
+          export NVK_PATH="$GITHUB_WORKSPACE/pyvenv/bin:$TBIN:$HOME/.cargo/bin:/usr/local/bin"
           export PKG_CONFIG_PATH="$ENV/lib/pkgconfig"
           export LIBCLANG_PATH="$ENV/lib"
-          export DYLD_LIBRARY_PATH="$ENV/lib"
+          export DYLD_FALLBACK_LIBRARY_PATH="$ENV/lib"
           export NVK_SYSROOT="$GITHUB_WORKSPACE/sysroot"
           export BINDGEN_EXTRA_CLANG_ARGS="-isysroot $SDK"
           export NVK_EXTRA_PATCHES="nvk-upstream-nak nvk-loq-ada-perf nvk-nitro-perf"
