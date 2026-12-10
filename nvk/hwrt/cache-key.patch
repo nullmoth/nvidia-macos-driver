@@ -1,0 +1,58 @@
+--- a/src/nouveau/vulkan/nvk_nir_lower_ray_queries.c
++++ b/src/nouveau/vulkan/nvk_nir_lower_ray_queries.c
+@@ -12,6 +12,7 @@
+ #include "compiler/spirv/spirv.h"
+ 
+ #include "util/hash_table.h"
++#include "util/u_call_once.h"
+ 
+ #include <stdlib.h>
+ 
+@@ -342,15 +343,21 @@
+  * hardware structure's own copy is never read. */
+ #define NVK_TTU_ROOT_OFFSET 0x20u   /* u64 in the hardware structure header: offset of the root node from the structure base */
+ 
+-static bool
++static bool hwrt_query;
++static once_flag hwrt_query_once = ONCE_FLAG_INIT;
++
++static void
++nvk_init_hwrt_query(void)
++{
++   const char *value = getenv("NVK_HWRT_QUERY");
++   hwrt_query = value && value[0] && value[0] != '0';
++}
++
++bool
+ nvk_hwrt_query_enabled(void)
+ {
+-   static int on = -1;
+-   if (on < 0) {
+-      const char *e = getenv("NVK_HWRT_QUERY");
+-      on = e && e[0] != '\0' && e[0] != '0';
+-   }
+-   return on;
++   call_once(&hwrt_query_once, nvk_init_hwrt_query);
++   return hwrt_query;
+ }
+ 
+ static nir_def *
+--- a/src/nouveau/vulkan/nvk_nir_ray_tracing.h
++++ b/src/nouveau/vulkan/nvk_nir_ray_tracing.h
+@@ -95,6 +95,7 @@
+  * only be considered incomplete if one of the specified callbacks breaks out of the traversal loop. */
+ nir_def *nvk_build_ray_traversal(nir_builder *b, const struct nvk_ray_traversal_args *args);
+ 
++bool nvk_hwrt_query_enabled(void);
+ bool nvk_nir_lower_ray_queries(struct nir_shader *shader);
+ 
+ #endif /* NVK_NIR_RAY_TRACING_H */
+--- a/src/nouveau/vulkan/nvk_shader.c
++++ b/src/nouveau/vulkan/nvk_shader.c
+@@ -91,5 +91,6 @@
+       | (use_edb_buffer_views ? 1 << 13 : 0)
+       | (instance->drirc.misc.ssbo_align_4b ? 1 << 14 : 0)
+       | (as_off << 15)
++      | ((uint64_t)nvk_hwrt_query_enabled() << 16)
+       | (nak_flags << 48);
+ }

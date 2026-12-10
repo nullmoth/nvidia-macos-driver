@@ -14,3 +14,4 @@ nvk/nvk-process-heap-budget.patch text eol=lf whitespace=-blank-at-eol
 nvk/nvk-owned-cpu-mappings.patch text eol=lf whitespace=-blank-at-eol
 nvk/nvk-nvrm-texel-va.patch text eol=lf whitespace=-blank-at-eol
 nvk/nvk-queue-finish-barrier.patch text eol=lf whitespace=-blank-at-eol
+nvk/hwrt/cache-key.patch text eol=lf whitespace=-blank-at-eol
