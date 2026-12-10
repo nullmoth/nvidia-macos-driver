@@ -1,0 +1,28 @@
+--- a/src/nouveau/vulkan/nvkmd/nvrm/nvkmd_nvrm_mem.c
++++ b/src/nouveau/vulkan/nvkmd/nvrm/nvkmd_nvrm_mem.c
+@@ -38,12 +38,23 @@
+    if (on < 0) {
+       const char *e = nvmtl_cfg_getenv("NVK_LOCAL_MAP_SYSMEM");
+       const bool bar_covers_vram = pdev->base.dev_info.bar_size_B >= pdev->base.dev_info.vram_size_B;
+-      on = (e && e[0] == '0') && bar_covers_vram;
++      bool want = false;
++      const char *why = ", default";
++      if (e && e[0] == '0') {
++         want = true;
++         why = ", NVK_LOCAL_MAP_SYSMEM=0";
++      } else if (e && (e[0] == 'a' || e[0] == 'A')) {
++         extern const char *getprogname(void);
++         const char *pn = getprogname();
++         want = !(pn && !__builtin_strcmp(pn, "WindowServer"));
++         why = ", NVK_LOCAL_MAP_SYSMEM=apps";
++      }
++      on = want && bar_covers_vram;
+       if (nvkmd_nvrm_diag_on()) fprintf(stderr, "nvrm: LOCAL+mapped memory -> %s (BAR1 %llu MB, VRAM %llu MB%s)\n",
+               on ? "VRAM through BAR1" : "system RAM",
+               (unsigned long long)(pdev->base.dev_info.bar_size_B >> 20),
+               (unsigned long long)(pdev->base.dev_info.vram_size_B >> 20),
+-              e && e[0] == '0' ? ", NVK_LOCAL_MAP_SYSMEM=0" : ", default");
++              why);
+    }
+    return on;
+ }
