@@ -169,6 +169,9 @@ jobs:
           echo "LLVM_PREFIX=$LLVM_PREFIX"
           "$LLVM_PREFIX/bin/llvm-config" --version
 
+          # Install spirv-tools (~16s, proven fast on macos-15-intel; provides SPIRV-Tools.pc for mesa_clc)
+          HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK=1 brew install spirv-tools
+
           # Prebuilt universal macOS glslangValidator (Khronos official release, ~2s)
           mkdir -p "$GITHUB_WORKSPACE/tools-bin"
           curl -fsSL -o /tmp/glslang.zip https://github.com/KhronosGroup/glslang/releases/download/16.7.0/glslang-16.7.0-macos-universal-release.zip
@@ -208,10 +211,13 @@ jobs:
           export PATH="$GITHUB_WORKSPACE/pyvenv/bin:$GITHUB_WORKSPACE/tools-bin/bin:$LLVM_PREFIX/bin:$GITHUB_WORKSPACE/spirv-llvm/bin:$HOME/.cargo/bin:/usr/local/bin:$PATH"
           export LIBCLANG_PATH="$LLVM_PREFIX/lib"
           export DYLD_LIBRARY_PATH="$LLVM_PREFIX/lib:$GITHUB_WORKSPACE/spirv-llvm/lib:$GITHUB_WORKSPACE/tools-bin/lib"
+          SPIRV_TOOLS_PREFIX=$(brew --prefix spirv-tools)
+          export PKG_CONFIG_PATH="$GITHUB_WORKSPACE/spirv-llvm/lib/pkgconfig:$SPIRV_TOOLS_PREFIX/lib/pkgconfig:$LLVM_PREFIX/lib/pkgconfig"
           for tool in meson ninja glslangValidator llvm-config llvm-spirv rustc cbindgen bindgen; do
             echo "--- $tool ---"
             "$tool" --version
           done
+          pkg-config --modversion SPIRV-Tools LLVMSPIRVLib
       - name: Fetch Mesa base and open-gpu-kernel-modules 610.57.04
         run: |
           BASE=$(cat nvk/MESA_BASE)
@@ -227,12 +233,13 @@ jobs:
           export PATH="/usr/local/bin:$HOME/.cargo/bin:$PATH"
           LLVM_PREFIX=$(brew --prefix llvm@18)
           SPIRV_PREFIX="$GITHUB_WORKSPACE/spirv-llvm"
+          SPIRV_TOOLS_PREFIX=$(brew --prefix spirv-tools)
           GLSLANG_PREFIX="$GITHUB_WORKSPACE/tools-bin"
           SDK=$(xcrun --sdk macosx --show-sdk-path)
-          export NVK_PATH="$GITHUB_WORKSPACE/pyvenv/bin:$GLSLANG_PREFIX/bin:$LLVM_PREFIX/bin:$SPIRV_PREFIX/bin:$HOME/.cargo/bin:/usr/local/bin"
-          export PKG_CONFIG_PATH="$SPIRV_PREFIX/lib/pkgconfig:$LLVM_PREFIX/lib/pkgconfig"
+          export NVK_PATH="$GITHUB_WORKSPACE/pyvenv/bin:$GLSLANG_PREFIX/bin:$LLVM_PREFIX/bin:$SPIRV_PREFIX/bin:$SPIRV_TOOLS_PREFIX/bin:$HOME/.cargo/bin:/usr/local/bin"
+          export PKG_CONFIG_PATH="$SPIRV_PREFIX/lib/pkgconfig:$SPIRV_TOOLS_PREFIX/lib/pkgconfig:$LLVM_PREFIX/lib/pkgconfig"
           export LIBCLANG_PATH="$LLVM_PREFIX/lib"
-          export DYLD_LIBRARY_PATH="$LLVM_PREFIX/lib:$SPIRV_PREFIX/lib:$GLSLANG_PREFIX/lib"
+          export DYLD_LIBRARY_PATH="$LLVM_PREFIX/lib:$SPIRV_PREFIX/lib:$SPIRV_TOOLS_PREFIX/lib:$GLSLANG_PREFIX/lib"
           export NVK_SYSROOT="$GITHUB_WORKSPACE/sysroot"
           export BINDGEN_EXTRA_CLANG_ARGS="-isysroot $SDK"
           export NVK_EXTRA_PATCHES="nvk-upstream-nak nvk-loq-ada-perf nvk-nitro-perf"
