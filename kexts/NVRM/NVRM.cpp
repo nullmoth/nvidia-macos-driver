@@ -3376,6 +3376,8 @@ IOReturn NVRMUserClient::esc(uint32_t cmd, void *data, uint32_t size)
             if (__atomic_load_n(&fCleaned, __ATOMIC_ACQUIRE)) return kIOReturnNotAttached;
             if (!data || size != sizeof(struct NVRMSurfShareEsc)) return kIOReturnBadArgument;
             struct NVRMSurfShareEsc *ss = (struct NVRMSurfShareEsc *)data;
+            // The share is made by the accelerator's kernel RM client, which the RM does not hold to the caller's file, so
+            // the target must be a client this connection allocated itself.
             if (cmd == NVRM_ESC_SURF_VRAM && !nvrm_root_owned(fRoots, ss->hClient)) {
                 ss->hSrcClient = ss->hSrcMemory = 0;
                 ss->status = NVRM_SS_OFF;
@@ -3386,7 +3388,7 @@ IOReturn NVRMUserClient::esc(uint32_t cmd, void *data, uint32_t size)
         g.unlock();
         return nvrmSurfaceEscape((struct NVRMSurfShareEsc *)data, cmd);
     }
-    NvMapPendingScope pendingScope;
+    NvMapPendingScope pendingScope;   // a mapping-length slot never outlives this escape
     switch (cmd) {
     case NV_ESC_CARD_INFO: {
         if (!fIsCtl) return kIOReturnBadArgument;
