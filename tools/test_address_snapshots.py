@@ -54,6 +54,7 @@ int nvmtl_vk_buffer_create(size_t size,int host,nvk_buffer *out) {
 }
 void nvmtl_vk_buffer_destroy(nvk_buffer *b) { free(b->map); memset(b,0,sizeof *b); }
 static nvmtl_address_page *nvmtl_keep_page_pop(void) { nvmtl_address_page *p=parked; parked=NULL; return p; }
+static nvmtl_bindtable *nvmtl_bindtable_alloc(void) { return (nvmtl_bindtable *)calloc(1, sizeof(nvmtl_bindtable)); }
 ''' + r'''
 static void nvmtl_hz_slot_bound(nvk_cmdbuf *c,nvmtl_bindtable *t,uint32_t set,uint32_t binding,uint32_t kind,const void *h) {}
 static void nvmtl_live_relabel(nvk_buffer *b,uint32_t kind) {}
