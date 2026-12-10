@@ -113,6 +113,18 @@ int main(void)
     ARM("  not a Managed or Private buffer", !nvmtl_swc_wants(1, 0, 1 << 20, 4096, 64 << 20));
     ARM("  not below the window", !nvmtl_swc_wants(1, 1, 100, 4096, 64 << 20));
     ARM("  not above the window", !nvmtl_swc_wants(1, 1, (size_t)1 << 30, 4096, 64 << 20));
+    ARM("shared vram disabled when env unset or 0",
+        !nvmtl_shared_vram_enabled(NULL, NULL, "Safari")
+        && !nvmtl_shared_vram_enabled("0", "1", "Safari"));
+    ARM("shared vram =1 enables apps and skips WindowServer by default",
+        nvmtl_shared_vram_enabled("1", NULL, "Safari")
+        && !nvmtl_shared_vram_enabled("1", NULL, "WindowServer")
+        && !nvmtl_shared_vram_enabled("1", "0", "WindowServer")
+        && nvmtl_shared_vram_enabled("1", "1", "WindowServer"));
+    ARM("shared vram =apps enables apps and skips WindowServer",
+        nvmtl_shared_vram_enabled("apps", NULL, "Safari")
+        && nvmtl_shared_vram_enabled("Apps", "1", "Cyberpunk2077")
+        && !nvmtl_shared_vram_enabled("apps", "1", "WindowServer"));
 
     /* hash sensitivity: every single-bit change in a page is seen */
     { unsigned char pg[NVMTL_SWC_PAGE] = {0}; const uint64_t h0 = nvmtl_swc_hash(pg, sizeof pg); int miss = 0;

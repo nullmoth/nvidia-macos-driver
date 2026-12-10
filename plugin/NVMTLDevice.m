@@ -1230,7 +1230,7 @@ static int nvmtl_managed_sysmem(void)
     static int on = -1;
     if (on < 0) {
         const char *e = getenv("NVMTL_MANAGED_SYSMEM");
-        on = e && e[0] == '1';
+        on = nvmtl_shared_vram_enabled(e, getenv("NVMTL_WS_SHARED_VRAM"), getprogname());
         if (e || on) nvlog("buffers: Managed buffers %s (NVMTL_MANAGED_SYSMEM=%s)", on ? "go to mapped system memory" : "keep VRAM + shadow", e ? e : "unset");
     }
     return on;
