@@ -1,0 +1,49 @@
+--- a/src/nouveau/vulkan/nvkmd/nvrm/nvkmd_nvrm.h
++++ b/src/nouveau/vulkan/nvkmd/nvrm/nvkmd_nvrm.h
+@@ -42,6 +42,7 @@
+    NvHandle hUsermode;
+    struct NvRmApiMapping usermodeMap;
+    NvHandle hVaSpace;
++   uint64_t va_start, va_end;
+    struct NV2080_CTRL_FB_GET_SEMAPHORE_SURFACE_LAYOUT_PARAMS semSurfLayout;
+    uint32_t channelClass;
+ 
+--- a/src/nouveau/vulkan/nvkmd/nvrm/nvkmd_nvrm_pdev.c
++++ b/src/nouveau/vulkan/nvkmd/nvrm/nvkmd_nvrm_pdev.c
+@@ -6,6 +6,7 @@
+ #include "util/cache_ops.h"
+ #include "util/macros.h"
+ #include "nvkmd_nvrm.h"
++#include "nvk_private.h"
+ 
+ #include <stdlib.h>
+ 
+@@ -636,8 +637,17 @@
+    NV_VASPACE_ALLOCATION_PARAMETERS vaSpaceParams = {
+       .flags = NV_VASPACE_ALLOCATION_FLAGS_RETRY_PTE_ALLOC_IN_SYS,
+       .vaBase = 0x200000000ull,
++      .vaSize = NVK_SPARSE_ADDR_SPACE_SIZE,
+    };
+    NV_CHECK(nvRmApiAlloc(&rm, pdev->hDevice, &pdev->hVaSpace, FERMI_VASPACE_A, &vaSpaceParams));
++   if (vaSpaceParams.vaSize == 0 || vaSpaceParams.vaSize > NVK_SPARSE_ADDR_SPACE_SIZE ||
++       vaSpaceParams.vaBase > UINT64_MAX - vaSpaceParams.vaSize) {
++      vkRes = vk_errorf(log_obj, VK_ERROR_INITIALIZATION_FAILED,
++                        "NVRM returned an unsupported virtual address range");
++      goto error;
++   }
++   pdev->va_start = vaSpaceParams.vaBase;
++   pdev->va_end = vaSpaceParams.vaBase + vaSpaceParams.vaSize;
+ 
+ 
+    /* Nouveau uses the OS page size for all pages, regardless of whether they
+--- a/src/nouveau/vulkan/nvkmd/nvrm/nvkmd_nvrm_dev.c
++++ b/src/nouveau/vulkan/nvkmd/nvrm/nvkmd_nvrm_dev.c
+@@ -29,6 +29,8 @@
+ 
+    dev->base.ops = &nvkmd_nvrm_dev_ops;
+    dev->base.pdev = &pdev->base;
++   dev->base.va_start = pdev->va_start;
++   dev->base.va_end = pdev->va_end;
+ 
+    /* 26.3: nvkmd_dev_alloc_mem and friends now add EVERY mem to dev->mems (upstream's nouveau backend inits the
+     * list here); a zeroed list head made the first allocation write through NULL+8 in nvk_upload_queue_init. */
