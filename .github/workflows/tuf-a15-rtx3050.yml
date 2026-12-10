@@ -166,14 +166,15 @@ jobs:
           sudo xcode-select -s "$X/Contents/Developer"
           export PATH="/usr/local/bin:$HOME/.cargo/bin:$PATH"
 
-          # Fetch static micromamba (~2s) and install matched prebuilt osx-64 LLVM 22 + Clang 22 + SPIRV-LLVM-Translator + spirv-tools + glslang (~45s)
+          # Fetch micromamba directly from GitHub Releases (~1s) and pull matched prebuilt osx-64 LLVM 22 + Clang 22 + SPIRV from prefix.dev mirror (~45s)
           mkdir -p "$GITHUB_WORKSPACE/mm"
-          curl -fsSL https://micro.mamba.pm/api/micromamba/osx-64/latest | tar -xj -C "$GITHUB_WORKSPACE/mm" bin/micromamba
-          MM="$GITHUB_WORKSPACE/mm/bin/micromamba"
+          MM="$GITHUB_WORKSPACE/mm/micromamba"
+          curl -fsSL -o "$MM" https://github.com/mamba-org/micromamba-releases/releases/download/2.10.0-0/micromamba-osx-64
+          chmod +x "$MM"
           ENV="$GITHUB_WORKSPACE/nvk-env"
-          "$MM" create -y -p "$ENV" -c conda-forge --override-channels \
-            "llvmdev=22.*" "clangdev=22.*" "libclang=22.*" "libllvmspirv=22.*" "llvm-spirv=22.*" \
-            spirv-tools glslang ninja pkg-config
+          "$MM" create -y -p "$ENV" -c https://repo.prefix.dev/conda-forge --override-channels \
+            "llvmdev=22.*" "clangdev=22.*" "clang=22.*" "libclang=22.*" "libllvmspirv=22.*" "llvm-spirv=22.*" \
+            spirv-tools spirv-headers glslang ninja pkg-config
 
           # Install cbindgen and bindgen via preinstalled Rust/Cargo (~2m)
           cargo install --locked -j4 cbindgen bindgen-cli
