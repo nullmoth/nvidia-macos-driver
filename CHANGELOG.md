@@ -90,6 +90,10 @@
 - NVK's pipeline-cache UUID and disk-cache key include `NVK_HWRT_QUERY`, so hardware and software ray-query
   shaders are never served from each other's caches (`nvk/hwrt/cache-key.patch`)
   ([#53](https://github.com/HighDelay/nvidia-macos-driver-nvk/pull/53)).
+- Metal shaders that take an acceleration structure directly as a `[[buffer(n)]]` argument are no longer
+  refused. The translator reads the structure's GPU address from the buffer-address table instead of declaring
+  an acceleration-structure descriptor that the plugin's storage-buffer layout cannot hold, and the plugin's
+  descriptor scan accepts `OpTypeAccelerationStructureKHR`.
 
 ## Fork integration of upstream 3.3 (unreleased)
 

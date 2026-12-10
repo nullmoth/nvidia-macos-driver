@@ -1841,8 +1841,10 @@ declare { i32, float, i32, i32, ptr addrspace(1), i32, i32, <2 x float>, i1 } @a
     let _ = std::fs::create_dir_all(&tmp);
     let spv = crate::translate_sanitized_native(ll, Stage::Kernel, &tmp).expect("translate");
     let asm = disassemble(&spv).expect("disassemble");
-    assert!(asm.contains("Binding 5"), "{asm}");
-    assert!(!asm.contains("Binding 6"), "{asm}");
+    assert!(asm.contains("Binding 640"), "{asm}");
+    assert!(asm.contains("OpConvertUToAccelerationStructureKHR"), "{asm}");
+    assert!(!asm.lines().any(|l| l.ends_with(" Binding 5")), "{asm}");
+    assert!(!asm.lines().any(|l| l.ends_with(" Binding 6")), "{asm}");
     if std::process::Command::new("spirv-val")
         .arg("--version")
         .output()
@@ -2025,8 +2027,10 @@ fn native_callback_free_instance_world_space_data_uses_query_transforms() {
         let _ = std::fs::create_dir_all(&tmp);
         let spv = crate::translate_sanitized_native(&ll, Stage::Kernel, &tmp).expect("translate");
         let asm = disassemble(&spv).expect("disassemble");
-        assert!(asm.contains("Binding 5"), "{asm}");
-        assert!(!asm.contains("Binding 6"), "{asm}");
+        assert!(asm.contains("Binding 640"), "{asm}");
+        assert!(asm.contains("OpConvertUToAccelerationStructureKHR"), "{asm}");
+        assert!(!asm.lines().any(|l| l.ends_with(" Binding 5")), "{asm}");
+        assert!(!asm.lines().any(|l| l.ends_with(" Binding 6")), "{asm}");
         assert!(
             asm.contains("OpRayQueryGetIntersectionWorldToObjectKHR"),
             "{asm}"

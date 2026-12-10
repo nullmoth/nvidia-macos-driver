@@ -55,6 +55,7 @@ static void module(unsigned array, unsigned count, unsigned set, unsigned bindin
     if(kind==2) emit(25,8,3u,1u,1u,0u,0u,0u,2u,4u); // storage image
     if(kind==3) emit(26,1,3u);                         // sampler
     if(kind==4) { emit(29,2,12u,1u); emit(30,2,3u,12u); } // SSBO with internal array
+    if(kind==5) emit(5341,1,3u);
     if(array==1) emit(28,3,4u,3u,2u);
     if(array==2) emit(29,2,4u,3u);
     if(array==3) { emit(50,3,1u,11u,count); emit(28,3,4u,3u,11u); }
@@ -76,10 +77,11 @@ int main(void) {
     module(2,1,2,0,1); assert(nvmtl_spirv_texel_mask(w,nw*4,mask));
     module(0,1,0,0,4); assert(nvmtl_spirv_texel_mask(w,nw*4,mask));
     module(0,1,0,640,4); assert(nvmtl_spirv_texel_mask(w,nw*4,mask));
+    module(0,1,0,7,5); assert(nvmtl_spirv_texel_mask(w,nw*4,mask)); for(unsigned k=0;k<4;k++) assert(!mask[k]);
     module(0,1,0,32,0); assert(!nvmtl_spirv_texel_mask(w,nw*4-1,mask));
     w[nw++]=0; assert(!nvmtl_spirv_texel_mask(w,nw*4,mask));
     module(0,1,0,32,0); w[nw-3]=99; assert(!nvmtl_spirv_texel_mask(w,nw*4,mask));
-    puts("PASS: texel scalar/array-of-one masks, array refusal, set-2 heaps, internal SSBO arrays, malformed declarations");
+    puts("PASS: texel scalar/array-of-one masks, array refusal, set-2 heaps, internal SSBO arrays, acceleration structure declarations, malformed declarations");
 }
 '''
 

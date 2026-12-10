@@ -39,34 +39,80 @@ fn asm_of(spv: &[u8]) -> String {
         .join("\n")
 }
 
-fn structure_variable(asm: &str) -> (String, Option<u32>, Option<u32>) {
-    let ty = asm
+const ADDRESS_TABLE_BINDING: u32 = 640;
+
+fn declares_structure_descriptor(asm: &str) -> bool {
+    let result_id = |line: &str| line.split_whitespace().next().map(str::to_string);
+    let Some(structure_ty) = asm
         .lines()
         .find(|l| l.contains("= OpTypeAccelerationStructureKHR"))
-        .and_then(|l| l.split_whitespace().next())
-        .unwrap_or_else(|| panic!("no OpTypeAccelerationStructureKHR in\n{asm}"))
-        .to_string();
-    let ptr = asm
-        .lines()
-        .find(|l| l.ends_with(&format!("= OpTypePointer UniformConstant {ty}")))
-        .and_then(|l| l.split_whitespace().next())
-        .unwrap_or_else(|| panic!("no UniformConstant pointer to {ty} in\n{asm}"))
-        .to_string();
-    let var = asm
-        .lines()
-        .find(|l| l.ends_with(&format!("= OpVariable {ptr} UniformConstant")))
-        .and_then(|l| l.split_whitespace().next())
-        .unwrap_or_else(|| panic!("no UniformConstant variable of {ptr} in\n{asm}"))
-        .to_string();
-    let decoration = |name: &str| -> Option<u32> {
-        asm.lines()
-            .find(|l| l.starts_with(&format!("OpDecorate {var} {name} ")))
-            .and_then(|l| l.split_whitespace().last())
-            .and_then(|n| n.parse().ok())
+        .and_then(result_id)
+    else {
+        return false;
     };
-    let set = decoration("DescriptorSet");
-    let binding = decoration("Binding");
-    (var, set, binding)
+    let pointer_types: Vec<String> = asm
+        .lines()
+        .filter(|l| l.ends_with(&format!("= OpTypePointer UniformConstant {structure_ty}")))
+        .filter_map(result_id)
+        .collect();
+    asm.lines().any(|l| {
+        l.contains("= OpVariable ")
+            && l.ends_with(" UniformConstant")
+            && pointer_types.iter().any(|p| l.contains(&format!("= OpVariable {p} ")))
+    })
+}
+
+fn address_table_variable(asm: &str) -> String {
+    let decorated = asm
+        .lines()
+        .find(|l| l.ends_with(&format!(" Binding {ADDRESS_TABLE_BINDING}")))
+        .and_then(|l| l.split_whitespace().nth(1))
+        .unwrap_or_else(|| panic!("no address table at binding {ADDRESS_TABLE_BINDING} in\n{asm}"))
+        .to_string();
+    let set = asm
+        .lines()
+        .any(|l| l == format!("OpDecorate {decorated} DescriptorSet 0"));
+    assert!(set, "{decorated} must be in descriptor set 0\n{asm}");
+    decorated
+}
+
+fn converted_structure_address_slots(asm: &str) -> Vec<u32> {
+    let table = address_table_variable(asm);
+    let c0 = uint_constant(asm, 0).unwrap_or_else(|| panic!("no uint 0 in\n{asm}"));
+    let mut slots = Vec::new();
+    for line in asm.lines() {
+        if !line.contains("= OpAccessChain ") {
+            continue;
+        }
+        let operands: Vec<&str> = line.split_whitespace().skip(4).collect();
+        if operands.len() < 3 || operands[0] != table || operands[1] != c0 {
+            continue;
+        }
+        let slot = (0..64u32)
+            .find(|n| uint_constant(asm, *n).as_deref() == Some(operands[2]))
+            .unwrap_or_else(|| panic!("table index {} is not a small constant\n{asm}", operands[2]));
+        if !slots.contains(&slot) {
+            slots.push(slot);
+        }
+    }
+    slots
+}
+
+fn assert_structure_is_read_from_the_address_table(asm: &str, slot: u32) {
+    assert!(asm.contains("OpRayQueryInitializeKHR"), "{asm}");
+    assert!(
+        asm.contains("OpConvertUToAccelerationStructureKHR"),
+        "the structure must come from its device address\n{asm}"
+    );
+    assert!(
+        !declares_structure_descriptor(asm),
+        "no acceleration structure descriptor may be declared\n{asm}"
+    );
+    assert_eq!(
+        converted_structure_address_slots(asm),
+        vec![slot],
+        "the address is read from table entry {slot}\n{asm}"
+    );
 }
 
 fn uint_constant(asm: &str, value: u32) -> Option<String> {
@@ -109,50 +155,77 @@ fn shadow_binding(r: &ShaderReflection, metal_index: u32) -> (Option<u32>, Optio
     )
 }
 
-#[test]
-fn v_rt_vertex_acceleration_structure_at_buffer_0_translates_and_binds_like_a_buffer() {
-    let t = tmp("v_rt");
-    let result = translate(V_RT, Stage::Vertex);
-    assert!(result.is_ok(), "v_rt must translate: {:?}", result.err());
+fn with_structure_at_buffer(ll: &str, buffer: u32) -> String {
+    let declared = "!\"air.location_index\", i32 0, i32 1, !\"air.read\", !\"air.arg_type_name\", !\"acceleration_structure<instancing>\"";
+    assert!(ll.contains(declared), "fixture no longer declares the structure at buffer 0");
+    ll.replace(
+        declared,
+        &declared.replace("i32 0, i32 1", &format!("i32 {buffer}, i32 1")),
+    )
+}
+
+fn assert_stage_reads_structure_from_buffer(
+    ll: &str,
+    stage: Stage,
+    buffer: u32,
+    structure_param: u32,
+) {
+    let t = tmp(&format!("direct_{stage:?}_{buffer}"));
+    let result = translate(ll, stage);
+    assert!(result.is_ok(), "must translate: {:?}", result.err());
     let spv = result.unwrap();
     let asm = asm_of(&spv);
-    let (var, set, binding) = structure_variable(&asm);
-    assert_eq!(set, Some(0), "{var} DescriptorSet\n{asm}");
-    assert_eq!(
-        binding,
-        Some(0),
-        "{var} Binding: the structure is `as [[buffer(0)]]`\n{asm}"
-    );
-    assert!(asm.contains("OpRayQueryInitializeKHR"), "{asm}");
-    let r = reflect(V_RT, Stage::Vertex);
-    let (param, descriptor) = shadow_binding(&r, 0);
-    assert_eq!(param, Some(1));
-    assert_eq!(descriptor, Some((0, 0)));
-    let rk = reflect(RQ, Stage::Kernel);
-    assert_eq!(shadow_binding(&rk, 0).1, descriptor);
-    tools::spirv_val_bytes(&spv, &t).expect("spirv-val v_rt");
+    assert_structure_is_read_from_the_address_table(&asm, buffer);
+    let r = reflect(ll, stage);
+    let (param, descriptor) = shadow_binding(&r, buffer);
+    assert_eq!(param, Some(structure_param));
+    assert_eq!(descriptor, Some((0, buffer)));
+    tools::spirv_val_bytes(&spv, &t).expect("spirv-val");
 }
 
 #[test]
-fn f_rt_fragment_acceleration_structure_at_buffer_0_translates_and_binds_like_a_buffer() {
-    let t = tmp("f_rt");
-    let result = translate(F_RT, Stage::Fragment);
-    assert!(result.is_ok(), "f_rt must translate: {:?}", result.err());
-    let spv = result.unwrap();
-    let asm = asm_of(&spv);
-    let (var, set, binding) = structure_variable(&asm);
-    assert_eq!(set, Some(0), "{var} DescriptorSet\n{asm}");
-    assert_eq!(
-        binding,
-        Some(0),
-        "{var} Binding: the structure is `as [[buffer(0)]]`\n{asm}"
+fn v_rt_vertex_acceleration_structure_at_buffer_0_is_read_from_the_address_table() {
+    assert_stage_reads_structure_from_buffer(V_RT, Stage::Vertex, 0, 1);
+}
+
+#[test]
+fn v_rt_vertex_acceleration_structure_at_buffer_5_is_read_from_the_address_table() {
+    assert_stage_reads_structure_from_buffer(
+        &with_structure_at_buffer(V_RT, 5),
+        Stage::Vertex,
+        5,
+        1,
     );
-    assert!(asm.contains("OpRayQueryInitializeKHR"), "{asm}");
-    let r = reflect(F_RT, Stage::Fragment);
-    let (param, descriptor) = shadow_binding(&r, 0);
-    assert_eq!(param, Some(4));
-    assert_eq!(descriptor, Some((0, 0)));
-    tools::spirv_val_bytes(&spv, &t).expect("spirv-val f_rt");
+}
+
+#[test]
+fn f_rt_fragment_acceleration_structure_at_buffer_0_is_read_from_the_address_table() {
+    assert_stage_reads_structure_from_buffer(F_RT, Stage::Fragment, 0, 4);
+}
+
+#[test]
+fn f_rt_fragment_acceleration_structure_at_buffer_5_is_read_from_the_address_table() {
+    assert_stage_reads_structure_from_buffer(
+        &with_structure_at_buffer(F_RT, 5),
+        Stage::Fragment,
+        5,
+        4,
+    );
+}
+
+#[test]
+fn rq_kernel_acceleration_structure_at_buffer_0_is_read_from_the_address_table() {
+    assert_stage_reads_structure_from_buffer(RQ, Stage::Kernel, 0, 0);
+}
+
+#[test]
+fn rq_kernel_acceleration_structure_at_buffer_5_is_read_from_the_address_table() {
+    assert_stage_reads_structure_from_buffer(
+        &with_structure_at_buffer(RQ, 5),
+        Stage::Kernel,
+        5,
+        0,
+    );
 }
 
 #[test]
@@ -241,17 +314,4 @@ fn rq_unq_unqueried_structure_parameter_mints_no_structure() {
         "{asm}"
     );
     tools::spirv_val_bytes(&spv, &t).expect("spirv-val rq_unq");
-}
-
-#[test]
-fn rq_direct_parameter_keeps_the_load_path() {
-    let t = tmp("rq");
-    let spv = translate(RQ, Stage::Kernel).expect("rq translates");
-    let asm = asm_of(&spv);
-    assert!(asm.contains("OpTypeAccelerationStructureKHR"), "{asm}");
-    assert!(
-        !asm.contains("OpConvertUToAccelerationStructureKHR"),
-        "{asm}"
-    );
-    tools::spirv_val_bytes(&spv, &t).expect("spirv-val rq");
 }

@@ -11534,7 +11534,7 @@ static int nvmtl_spirv_texel_mask(const void *p, size_t n, uint64_t out[4])
     for (size_t i = 5; i < nw; ) {
         uint32_t wc = w[i] >> 16, op = w[i] & 0xffffu;
         if (!wc || wc > nw - i) goto malformed;
-        if ((op >= 19 && op <= 38) || op == 43 || op == 59) {
+        if ((op >= 19 && op <= 38) || op == 43 || op == 59 || op == 5341) {
             uint32_t at = (op == 43 || op == 59) ? 2 : 1;
             if (wc <= at || !w[i + at] || w[i + at] >= bound) goto malformed;
             ids[w[i + at]].offset = (uint32_t)i;
