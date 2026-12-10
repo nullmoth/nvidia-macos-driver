@@ -1,39 +1,71 @@
 --- a/src/nouveau/vulkan/nvk_cmd_dispatch.c
 +++ b/src/nouveau/vulkan/nvk_cmd_dispatch.c
-@@ -424,7 +424,32 @@
-       qmd[b / 32] = (qmd[b / 32] & ~(1u << (b % 32))) | (bit << (b % 32));
+@@ -415,7 +415,7 @@
+    __atomic_fetch_add(&nvk_gdq_stats[s], 1, __ATOMIC_RELAXED);
+ }
+ 
+-/* NVMTL_GDQ: set bits [lo, hi] of a QMD to v (bit positions from clcdc0qmd.h, QMD v5.00) */
++/* NVMTL_GDQ: set bits [lo, hi] of a QMD to v (bit positions from the class's QMD header, nvk_gdq_qmd_bits_for) */
+ static void
+ nvk_gdq_qmd_set(uint32_t *qmd, unsigned lo, unsigned hi, uint32_t v)
+ {
+@@ -425,6 +425,55 @@
     }
  }
-+
+ 
 +struct nvk_gdq_qmd_bits {
++   bool actions;
 +   uint16_t dep_ctr_lo, dep_ctr_hi;
 +   uint16_t dep_en, dep_act_lo, dep_act_hi, dep_pref;
++   uint16_t dep_type;
 +   uint16_t no_autoinv;
 +   uint16_t dep_ptr_lo, dep_ptr_hi;
 +   uint16_t inv_base;
 +   uint16_t membar_lo, membar_hi;
 +};
- 
++
 +static const struct nvk_gdq_qmd_bits *
 +nvk_gdq_qmd_bits_for(uint16_t cls)
 +{
 +   static const struct nvk_gdq_qmd_bits qmd_v5 = {
-+      128, 143, 336, 337, 339, 340, 343, 384, 415, 472, 624, 625
++      .actions = true,
++      .dep_ctr_lo = 128, .dep_ctr_hi = 143,
++      .dep_en = 336, .dep_act_lo = 337, .dep_act_hi = 339, .dep_pref = 340,
++      .no_autoinv = 343,
++      .dep_ptr_lo = 384, .dep_ptr_hi = 415,
++      .inv_base = 472,
++      .membar_lo = 624, .membar_hi = 625,
 +   };
 +   static const struct nvk_gdq_qmd_bits qmd_v3 = {
-+      142, 157, 512, 513, 515, 516, 383, 480, 511, 186, 368, 369
++      .actions = true,
++      .dep_ctr_lo = 142, .dep_ctr_hi = 157,
++      .dep_en = 512, .dep_act_lo = 513, .dep_act_hi = 515, .dep_pref = 516,
++      .no_autoinv = 383,
++      .dep_ptr_lo = 480, .dep_ptr_hi = 511,
++      .inv_base = 186,
++      .membar_lo = 368, .membar_hi = 369,
++   };
++   static const struct nvk_gdq_qmd_bits qmd_v2 = {
++      .actions = false,
++      .dep_en = 141,
++      .dep_type = 142,
++      .dep_ptr_lo = 480, .dep_ptr_hi = 511,
++      .inv_base = 186,
++      .membar_lo = 368, .membar_hi = 369,
 +   };
 +   if (cls >= BLACKWELL_COMPUTE_A)
 +      return &qmd_v5;
 +   if (cls >= AMPERE_COMPUTE_A && cls < HOPPER_COMPUTE_A)
 +      return &qmd_v3;
++   if (cls == TURING_COMPUTE_A)
++      return &qmd_v2;
 +   return NULL;
 +}
 +
  VKAPI_ATTR void VKAPI_CALL
  nvk_CmdDispatchBase(VkCommandBuffer commandBuffer,
                      uint32_t baseGroupX,
-@@ -480,7 +505,8 @@
+@@ -480,7 +529,8 @@
        !memcmp(cs->gdq_saved_bar, cs->gdq_push_after_disp, bar_dw * 4);
     /* k7: a chain holding NVMTL_GDQ_RESCAP residents keeps this barrier; the dispatch heads a new chain */
     const bool gdq_cap = gdq->res && cs->gdq_res_n >= gdq->rescap;
@@ -43,7 +75,7 @@
         cs->gdq_push_after_bar != NULL && !gdq_cap &&
         cmd->push.start == cs->gdq_push_start &&
         cmd->push.end == cs->gdq_push_after_bar &&
-@@ -496,7 +522,7 @@
+@@ -496,13 +546,13 @@
        cmd->push.last_hdr_dw = cs->gdq_last_hdr_dw;
  
        uint32_t *prev = cs->gdq_prev_qmd;
@@ -52,7 +84,14 @@
        /* k7 NVMTL_GDQ_RES: this QMD waits RESIDENT (DEPENDENCE_COUNTER 1) and prev's completion DECREMENTs it.  Its
         * INVALIDATE_COPY_SCHEDULE goes where the head's PCAS was and the head's 3 dwords move after it (push memory up
         * to push_mem_limit; nothing was pushed after the head but the barrier just erased): the push tail stays the head's PCAS, and every resident precedes the head in the push buffer.
-@@ -517,7 +543,7 @@
+        */
+       bool gdq_res = false;
+-      if (gdq->res && cs->gdq_push_after_disp + 3 <= cmd->push_mem_limit) {
++      if (gdq->res && qb->actions && cs->gdq_push_after_disp + 3 <= cmd->push_mem_limit) {
+          uint32_t *tail = cs->gdq_push_after_disp;
+          const uint32_t pcas_a = NVC0_FIFO_PKHDR_SQ(SUBC_NVA0C0, NVA0C0_SEND_PCAS_A, 1);
+          const uint32_t pcas_b = NVC0_FIFO_PKHDR_IL(SUBC_NVC6C0, NVC6C0_SEND_SIGNALING_PCAS2_B, 0);
+@@ -517,7 +567,7 @@
              cmd->push.last_hdr = cs->gdq_last_hdr;
              if (cmd->push.limit < cmd->push.end)
                 cmd->push.limit = cmd->push.end;
@@ -61,15 +100,19 @@
              cs->gdq_res_n++;
              gdq_res = true;
           }
-@@ -525,27 +551,27 @@
+@@ -525,27 +575,31 @@
        if (gdq->res)
           nvk_gdq_stat(gdq_res ? NVK_GDQ_STAT_RESIDENT : NVK_GDQ_STAT_RES_MISS);
        /* DEPENDENT_QMD0_ACTION = 4 DECREMENT_DEPENDENCE (resident successor) or 1 QMD_SCHEDULE (k6) */
 -      nvk_gdq_qmd_set(prev, 337, 339, gdq_res ? 4 : 1);
 -      nvk_gdq_qmd_set(prev, 340, 340, 1);               /* DEPENDENT_QMD0_PREFETCH */
 -      nvk_gdq_qmd_set(prev, 336, 336, 1);               /* DEPENDENT_QMD0_ENABLE */
-+      nvk_gdq_qmd_set(prev, qb->dep_act_lo, qb->dep_act_hi, gdq_res ? 4 : 1);
-+      nvk_gdq_qmd_set(prev, qb->dep_pref, qb->dep_pref, 1);
++      if (qb->actions) {
++         nvk_gdq_qmd_set(prev, qb->dep_act_lo, qb->dep_act_hi, gdq_res ? 4 : 1);
++         nvk_gdq_qmd_set(prev, qb->dep_pref, qb->dep_pref, 1);
++      } else {
++         nvk_gdq_qmd_set(prev, qb->dep_type, qb->dep_type, 1);
++      }
 +      nvk_gdq_qmd_set(prev, qb->dep_en, qb->dep_en, 1);
        if (!gdq->noinv && gdq->invfull) {
           /* k5 control: src side of the barrier: the predecessor's writes leave L1 when it completes */
@@ -93,19 +136,22 @@
 +            nvk_gdq_qmd_set(qmd_map, qb->inv_base + 3, qb->inv_base + 3, 1);
           if (inv & (1u << 5))
 -            nvk_gdq_qmd_set(qmd_map, 477, 477, 1);      /* INVALIDATE_SHADER_CONSTANT_CACHE */
-+            nvk_gdq_qmd_set(qmd_map, qb->inv_base + 5, qb->inv_base + 5, 1);
-       } else if (gdq->noinv >= 2) {
+-      } else if (gdq->noinv >= 2) {
 -         nvk_gdq_qmd_set(qmd_map, 343, 343, 1);         /* DISABLE_AUTO_INVALIDATE (negative arm only) */
++            nvk_gdq_qmd_set(qmd_map, qb->inv_base + 5, qb->inv_base + 5, 1);
++      } else if (gdq->noinv >= 2 && qb->actions) {
 +         nvk_gdq_qmd_set(qmd_map, qb->no_autoinv, qb->no_autoinv, 1);
        }
  
        nvk_gdq_stat(NVK_GDQ_STAT_CHAINED);
-@@ -582,8 +608,7 @@
+@@ -581,9 +635,8 @@
+       __push_immd(p, SUBC_NVC6C0, NVC6C0_SEND_SIGNALING_PCAS2_B, gdq->pcas);
     }
  
-    /* NVMTL_GDQ: this dispatch heads a possible chain (QMD v5 layout only) */
+-   /* NVMTL_GDQ: this dispatch heads a possible chain (QMD v5 layout only) */
 -   cs->gdq_prev_qmd = (gdq->dq &&
 -                       nvk_cmd_buffer_compute_cls(cmd) >= BLACKWELL_COMPUTE_A) ? qmd_map : NULL;
++   /* NVMTL_GDQ: this dispatch heads a possible chain (QMD v2.03, v3.00 and v5.00 layouts) */
 +   cs->gdq_prev_qmd = (gdq->dq && qb != NULL) ? qmd_map : NULL;
     cs->gdq_push_start = cmd->push.start;
     cs->gdq_push_after_disp = cmd->push.end;
