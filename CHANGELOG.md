@@ -97,6 +97,11 @@
   refused. The translator reads the structure's GPU address from the buffer-address table instead of declaring
   an acceleration-structure descriptor that the plugin's storage-buffer layout cannot hold, and the plugin's
   descriptor scan accepts `OpTypeAccelerationStructureKHR`.
+- Metal's convolution fast path for MPS `ndArrayConvolution2D` adds vectorized FP32 tiles and FP32-exact
+  dual-half tensor-core tiles. Every layer is still verified against MPS and timed before one is chosen.
+  Single-half FP16-input tiles and their looser comparison need `NVMTL_NVCONV_TF32=1..3`;
+  `NVMTL_NVCONV_TC64=0` turns the new candidates off
+  ([#56](https://github.com/HighDelay/nvidia-macos-driver-nvk/pull/56)).
 - WindowServer stutters less under heavy desktop load, by akzzc
   ([#30](https://github.com/HighDelay/nvidia-macos-driver-nvk/issues/30)). NVRMFB keeps a small pool of VRAM blocks
   for recently requested surface sizes, zeroed off the display lock (`debug.nvrmfb_vram_prezero=0` turns it off).
