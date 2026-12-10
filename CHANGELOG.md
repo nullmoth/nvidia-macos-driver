@@ -73,6 +73,23 @@
   share map without its lock, fixing a page fault under concurrent client creation and teardown on Ampere and
   newer (`kexts/NVRM/patches/620-kdisp-notify-no-sharemap-race.patch`)
   ([#51](https://github.com/HighDelay/nvidia-macos-driver-nvk/pull/51)).
+- NVK reports a process's GPU heap usage across all of its Vulkan instances on the same GPU, so DXGI no longer
+  shows 0 MB in use while another instance holds gigabytes (`nvk/nvk-process-heap-budget.patch`)
+  ([#46](https://github.com/HighDelay/nvidia-macos-driver-nvk/pull/46)).
+- NVK keeps each allocation's CPU mapping records on the allocation instead of in an unsynchronized device-wide
+  table, so threads mapping different allocations no longer lose each other's records
+  (`nvk/nvk-owned-cpu-mappings.patch`) ([#47](https://github.com/HighDelay/nvidia-macos-driver-nvk/pull/47)).
+- NVK on NVRM requests a bounded 512 GiB GPU address space and passes it to the descriptor-buffer texel-view
+  cache, which encoded a null image for every texel buffer before (`nvk/nvk-nvrm-texel-va.patch`)
+  ([#48](https://github.com/HighDelay/nvidia-macos-driver-nvk/pull/48)).
+- Mesa's queue drain destroys its barrier only after every worker has left it, fixing a use after destroy on macOS
+  (`nvk/nvk-queue-finish-barrier.patch`) ([#49](https://github.com/HighDelay/nvidia-macos-driver-nvk/pull/49)).
+- `sudo ./install.sh --dlss=wine` also compiles the pinned Windows DLSS super-resolution model's kernels, which
+  SM 12.0 cards need for Wine. Later installs keep the choice
+  ([#52](https://github.com/HighDelay/nvidia-macos-driver-nvk/pull/52)).
+- NVK's pipeline-cache UUID and disk-cache key include `NVK_HWRT_QUERY`, so hardware and software ray-query
+  shaders are never served from each other's caches (`nvk/hwrt/cache-key.patch`)
+  ([#53](https://github.com/HighDelay/nvidia-macos-driver-nvk/pull/53)).
 
 ## Fork integration of upstream 3.3 (unreleased)
 
