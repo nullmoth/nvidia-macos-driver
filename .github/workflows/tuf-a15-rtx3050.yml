@@ -202,7 +202,7 @@ jobs:
           # Expose only non-compiler tools from conda env so Apple Xcode clang/ld/ar are never shadowed
           TBIN="$GITHUB_WORKSPACE/nvk-tools-bin"
           mkdir -p "$TBIN"
-          for t in llvm-config llvm-spirv glslangValidator glslang ninja pkg-config pkgconf spirv-as spirv-dis spirv-opt spirv-val spirv-link; do
+          for t in llvm-config llvm-spirv glslangValidator glslang ninja spirv-as spirv-dis spirv-opt spirv-val spirv-link; do
             [ -e "$ENV/bin/$t" ] && ln -sf "$ENV/bin/$t" "$TBIN/$t"
           done
           export PATH="$GITHUB_WORKSPACE/pyvenv/bin:$TBIN:$HOME/.cargo/bin:/usr/local/bin:$PATH"
@@ -214,6 +214,7 @@ jobs:
             echo "--- $tool ($(command -v "$tool")) ---"
             "$tool" --version
           done
+          echo "--- pkg-config ($(command -v pkg-config)) ---"
           pkg-config --modversion SPIRV-Tools LLVMSPIRVLib
       - name: Fetch Mesa base and open-gpu-kernel-modules 610.57.04
         run: |
