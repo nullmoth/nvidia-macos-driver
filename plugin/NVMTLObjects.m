@@ -6690,6 +6690,7 @@ static BOOL nvmtl_nvconv_ready(id<MTLDevice> dev) {
                                          @"nvconv_cmp_tf32" };
                 for (int i = 0; i < 31 && tlib; i++) {
                     if (i >= 9 && i < 27 && !nvmtl_nvconv_mma_on()) continue;
+                    if (i >= 15 && i < 27 && !nvmtl_nvconv_tf32_mode()) continue;
                     if (i == 30 && !nvmtl_nvconv_tf32_mode()) continue;
                     id<MTLFunction> f = [tlib newFunctionWithName:vnames[i]];
                     g_nvc_ps[17 + i] = f ? [dev newComputePipelineStateWithFunction:f error:&err] : nil;
@@ -6866,6 +6867,7 @@ static int nvmtl_nvconv_try(NVMTLComputeCommandEncoder *e, MTLSize grid, MTLSize
     const uint64_t partBytes = (uint64_t)nsplit * M * cout * 4;
     const BOOL canK = nar >= 4 && shuf == 1 && nsplit >= 2 && partBytes <= (256ull << 20) && g_nvc_ps[14 + (nar - 4)] && g_nvc_ps[16];
     const BOOL mmaOn = nvmtl_nvconv_mma_on() != 0;
+    const BOOL halfIn = mmaOn && nvmtl_nvconv_tf32_mode() > 0;
     const NSUInteger offMask = [bi[1] unsignedLongValue] | [bw[1] unsignedLongValue] | [bo[1] unsignedLongValue] |
                                (bb ? [bb[1] unsignedLongValue] : 0u);
     const BOOL src4 = (([bi[1] unsignedLongValue] & 15u) == 0) && (((kp[9] | kp[10] | kp[11]) & 3u) == 0) && ((cin & 3u) == 0);
@@ -6886,8 +6888,8 @@ static int nvmtl_nvconv_try(NVMTLComputeCommandEncoder *e, MTLSize grid, MTLSize
         (vec16 && cout >= 96 && !small) ? g_nvc_ps[20 + (nar - 3)] : nil,
         (vec4 && cout >= 64) ? g_nvc_ps[23 + (nar - 3)] : nil,
         (mmaOn && vec4) ? g_nvc_ps[(KK <= 32 ? 26 : 29) + (nar - 3)] : nil,
-        (mmaOn && vec4) ? g_nvc_ps[(vec32 ? 35 : 32) + (nar - 3)] : nil,
-        canC4 ? g_nvc_ps[44 + (nar - 3)] : ((mmaOn && vec4 && cout >= 32) ? g_nvc_ps[(vec32 ? 41 : 38) + (nar - 3)] : nil)
+        (halfIn && vec4) ? g_nvc_ps[(vec32 ? 35 : 32) + (nar - 3)] : nil,
+        canC4 ? g_nvc_ps[44 + (nar - 3)] : ((halfIn && vec4 && cout >= 32) ? g_nvc_ps[(vec32 ? 41 : 38) + (nar - 3)] : nil)
     };
     const MTLSize cg[NVC_NC] = {
         og,
