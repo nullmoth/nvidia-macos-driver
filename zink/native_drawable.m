@@ -4,6 +4,7 @@
 #import <Metal/Metal.h>
 #import <IOKit/IOKitLib.h>
 #include "native_drawable.h"
+#include <os/lock.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
@@ -115,6 +116,47 @@ static id<MTLDevice> metal_device(uint32_t vendor, uint32_t deviceID)
    for (id<MTLDevice> device in MTLCopyAllDevices())
       if (device.registryID == selected) return device;
    return nil;
+}
+
+static bool device_generation_is_turing(uint32_t deviceID)
+{
+   io_iterator_t iterator = 0;
+   if (IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching("IOPCIDevice"), &iterator)) return false;
+   bool turing = false;
+   for (io_service_t service; !turing && (service = IOIteratorNext(iterator)); IOObjectRelease(service)) {
+      CFTypeRef profile = IORegistryEntryCreateCFProperty(service, CFSTR("nvrm-gpu-profile"), NULL, 0);
+      if (!profile) continue;
+      CFTypeRef data = IORegistryEntryCreateCFProperty(service, CFSTR("device-id"), NULL, 0);
+      uint32_t candidate = 0;
+      if (data && CFGetTypeID(data) == CFDataGetTypeID() && CFDataGetLength(data) >= 4)
+         memcpy(&candidate, CFDataGetBytePtr(data), 4);
+      if (data) CFRelease(data);
+      if ((candidate & 0xffff) == deviceID && CFGetTypeID(profile) == CFDictionaryGetTypeID()) {
+         CFTypeRef generation = CFDictionaryGetValue((CFDictionaryRef)profile, CFSTR("generation"));
+         turing = generation && CFGetTypeID(generation) == CFStringGetTypeID() &&
+                  CFStringHasPrefix((CFStringRef)generation, CFSTR("Turing"));
+      }
+      CFRelease(profile);
+   }
+   IOObjectRelease(iterator);
+   return turing;
+}
+
+bool nvk_native_device_is_turing(uint32_t vendor, uint32_t deviceID)
+{
+   static os_unfair_lock lock = OS_UNFAIR_LOCK_INIT;
+   static bool known, turing;
+   static uint32_t known_vendor, known_device;
+   os_unfair_lock_lock(&lock);
+   bool hit = known && known_vendor == vendor && known_device == deviceID;
+   bool result = turing;
+   os_unfair_lock_unlock(&lock);
+   if (hit) return result;
+   result = vendor == 0x10de && device_generation_is_turing(deviceID);
+   os_unfair_lock_lock(&lock);
+   known = true; known_vendor = vendor; known_device = deviceID; turing = result;
+   os_unfair_lock_unlock(&lock);
+   return result;
 }
 
 void nvk_native_bind_view(CGLContextObj context, void *pointer)

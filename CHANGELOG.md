@@ -15,6 +15,9 @@
 - Zink copies VSync-off frames to the window on a background thread and submits skipped frames in batches.
   Mesa glthread is available as an opt-in (`mesa_glthread=1`). See
   [Zink OpenGL](docs/ZINK-OPENGL.md) ([#26](https://github.com/HighDelay/nvidia-macos-driver-nvk/pull/26)).
+  Turing cards keep copying on the application thread and submit every skipped frame by default. On an RTX 2060
+  SUPER the background copy made Minecraft flicker with shaders, and batching skipped frames cut it from
+  1000–1500 FPS to 800–900 without shaders (`NVKZINK_ASYNC_PRESENT=1` and `NVKZINK_SKIP_FLUSH_EVERY` restore them).
 - NVK carries upstream Mesa NAK fixes and NIR optimizations from November 2026 plus constant-exponent `pow`
   and matrix-product reassociation (`nvk/nvk-upstream-nak-nov2026.patch`, `nvk/nvk-nir-nak-opt.patch`;
   `NAK_NO_OPT_FPOW=1` disables the `pow` lowering)

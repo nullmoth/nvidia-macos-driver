@@ -18,6 +18,7 @@ enum { NVK_NATIVE_NO_VIEW = 3, NVK_NATIVE_SKIPPED = 4, NVK_NATIVE_USE_CARRIER = 
 int nvk_native_acquire(CGLContextObj, uint32_t vendor, uint32_t device,
                        unsigned width, unsigned height, int opaque, bool can_skip,
                        void **frame, IOSurfaceRef *surface);
+bool nvk_native_device_is_turing(uint32_t vendor, uint32_t device);
 int nvk_native_publish(void *frame);
 void nvk_native_release(void *frame);
 #endif

@@ -49,6 +49,11 @@ waits for that copy, so a busy copy does not drop frames. Swaps that find no
 ready drawable submit their rendering in batches, every 16 skipped frames by
 default (`NVKZINK_SKIP_FLUSH_EVERY=<frames>`, `0` submits only with a
 presented frame). `NVKZINK_ASYNC_PRESENT=0` copies on the application thread.
+Turing cards (RTX 20, GTX 16) copy on the application thread by default because
+the background copy made Minecraft flicker on an RTX 2060 SUPER;
+`NVKZINK_ASYNC_PRESENT=1` turns it back on. They also submit every skipped frame,
+which kept Minecraft without shaders at 1000–1500 FPS instead of 800–900 there;
+setting `NVKZINK_SKIP_FLUSH_EVERY` restores batching.
 `NVKZINK_MAILBOX_MIN_US=<microseconds>` presents at most one VSync-off frame per
 interval; it is off by default because skipped frames are not shown later.
 Mesa's glthread is off by default. `mesa_glthread=1` or `NVKZINK_GLTHREAD=1`

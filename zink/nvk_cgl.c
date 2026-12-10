@@ -165,6 +165,12 @@ static int native_viewport(void *engine, void *caller, GLint x, GLint y,
    return 1;
 }
 
+static bool env_is_set(const char *name)
+{
+   const char *value = getenv(name);
+   return value && *value;
+}
+
 static struct nvk_cgl_bridge *bridge_for_context(void *engine, CGLContextObj context)
 {
    unsigned current_generation = atomic_load_explicit(&generation, memory_order_acquire);
@@ -967,11 +973,15 @@ static int present_drawable(CGLContextObj context)
       GLint interval = 1;
       CGLGetParameter(context, kCGLCPSwapInterval, &interval);
       const char *mailbox = getenv("NULLMOTH_PRESENT_MAILBOX");
-      bool async_eligible = can_skip && interval == 0 && (!mailbox || strcmp(mailbox, "0") != 0);
+      bool turing = nvk_native_device_is_turing(vendor, device);
+      bool async_eligible = can_skip && interval == 0 && (!mailbox || strcmp(mailbox, "0") != 0) &&
+                            (!turing || env_is_set("NVKZINK_ASYNC_PRESENT"));
       void *frame = NULL; IOSurfaceRef surface = NULL;
       int acquired = nvk_native_acquire(context, vendor, device, b->width, b->height, opaque_drawable(context),
                                         can_skip, &frame, &surface);
-      if (acquired == NVK_NATIVE_SKIPPED) return nvk_zink_swap_deferred(b->zink, 0);
+      if (acquired == NVK_NATIVE_SKIPPED)
+         return turing && !env_is_set("NVKZINK_SKIP_FLUSH_EVERY") ? nvk_zink_swap(b->zink)
+                                                                 : nvk_zink_swap_deferred(b->zink, 0);
       if (acquired == 2) return 2; /* Main-thread setup/resize or minimized window. */
       if (acquired != 1) {
          if (acquired == NVK_NATIVE_NO_VIEW) {
