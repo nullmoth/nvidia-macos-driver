@@ -150,6 +150,16 @@ renderer plus **8-bit BGRA SDR capture**. Other apps continue using Zink.
 Select your display in **macOS Screen Capture**.
 [Details and opt-out](docs/ZINK-OPENGL.md#obs-display-capture-compatibility).
 
+## Control panel: NVControl
+
+For more control over the driver, use [NVControl](https://github.com/xnpty/NVControl)
+by xnpty: a native macOS control panel and menu bar GPU monitor for this driver.
+It shows live temperature, power, clocks and load, switches resolution and refresh
+rate, and edits the driver's settings in your own block of `nvrm610.conf` and
+boot-args, with a backup and rollback before every change. Download it from its
+[releases](https://github.com/xnpty/NVControl/releases/latest). NVControl is a
+separate app and is not part of the driver package.
+
 ## Activity Monitor GPU usage
 
 Per-process **GPU %** and **GPU Time** for Metal applications are optional and
