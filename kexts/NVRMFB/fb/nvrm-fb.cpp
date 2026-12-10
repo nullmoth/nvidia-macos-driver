@@ -809,6 +809,7 @@ class NVRMNVDAFramebuffer : public IOFramebuffer {
     volatile SInt32 fWillSleepOff = 0;
     static IOReturn sleepTap(OSObject *self, void *, IOFramebuffer *, IOIndex event, void *info);
     bool fDpyLost = false;   // the connector is disconnected; re-sense after its EDID is restored
+    bool fStandby = false;   // nvfbstandby: this instance started on a forced connection
     // macOS pushes an all-black output LUT right after a display comes back; only that window is ignored so a
     // deliberate fade or blackout still applies.
     UInt64 fBlackLutDeadline = 0;
@@ -937,6 +938,7 @@ OSDefineMetaClassAndStructors(NVRMNVDAFramebuffer, IOFramebuffer)
 struct nvrm_dpy_rec {
     NvKmsKapiDisplay handle; NvKmsKapiConnector connector; NvU32 headMask; NvBool internal;
     NvU32 hdaConnectorType; NvBool mst, connected, vrr; NvU32 edidSize; NvU8 edid[NVKMS_KAPI_EDID_BUFFER_SIZE];
+    NvBool standby;   // nvfbstandby: started at boot on a forced connection, nothing is plugged in
 };
 static NvU32 nvrmHdaConnectorType(const struct NvKmsKapiConnectorInfo *info)
 {
@@ -955,6 +957,21 @@ static NvU32 nvrmQueryHdaConnectorType(struct NvKmsKapiFunctionsTable *kms, stru
 static struct NvKmsKapiDevice *gDev;
 static struct nvrm_dpy_rec gDpy[NVKMS_KAPI_MAX_CONNECTORS * 2];
 static int gNDpy = -1;
+// nvfbstandby=<display handle, e.g. 0x400>. A display plugged in after boot gets a new
+// framebuffer that WindowServer never opens and the accelerator has no pipe for (issues #581, #704): it stays dark until
+// WindowServer restarts. With this boot-arg the named connector, when empty at boot, is started anyway on a forced
+// connection with a built-in 1920x1080 EDID, so its framebuffer exists before the arm and before WindowServer opens
+// the framebuffers. It reports itself disconnected to macOS from the start. A real monitor then takes the existing
+// 'known display is back with a different EDID' path (hotplugFire), which works without a WindowServer restart.
+// nvfbstandbyshow=1 leaves the forced display visible to macOS until the first real sense (fallback for testing).
+static const NvU8 kStandbyEdid[128] = { 0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00, 0x39, 0xb3, 0x01, 0x5b, 0x00, 0x00, 0x00, 0x00, 0x32, 0x24, 0x01, 0x03, 0x80, 0x35, 0x1e, 0x78, 0x0a, 0xee, 0x91, 0xa3, 0x54, 0x4c, 0x99, 0x26, 0x0f, 0x50, 0x54, 0x00, 0x00, 0x00, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x02, 0x3a, 0x80, 0x18, 0x71, 0x38, 0x2d, 0x40, 0x58, 0x2c, 0x45, 0x00, 0x13, 0x2b, 0x21, 0x00, 0x00, 0x1e, 0x00, 0x00, 0x00, 0xfc, 0x00, 0x48, 0x44, 0x4d, 0x49, 0x20, 0x65, 0x73, 0x70, 0x65, 0x72, 0x61, 0x0a, 0x20, 0x00, 0x00, 0x00, 0xfd, 0x00, 0x32, 0x4b, 0x1e, 0x50, 0x0f, 0x00, 0x0a, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x00, 0x00, 0x00, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xe2 };
+static NvKmsKapiDisplay gStandbyDpy = 0;
+static NvU32 nvrmStandbyWanted()
+{
+    static int read_; static UInt32 want;
+    if (!read_) { read_ = 1; UInt32 v = 0; if (PE_parse_boot_argn("nvfbstandby", &v, sizeof v)) want = v; }
+    return want;
+}
 // How many displays the boot enumeration found. A framebuffer whose display index is >= this exists because a display
 // appeared after boot (hotplugFire adds it to gDpy and re-registers the idle nub), and that instance is the one that
 // has to tell the framework its connection is new -- see connectNotifyFire/enableController.
@@ -1328,6 +1345,37 @@ bool NVRMNVDAFramebuffer::kapiInit()
             r->edidSize = dd->edid.bufferSize > sizeof r->edid ? (NvU32)sizeof r->edid : dd->edid.bufferSize;
             nvu_copy(r->edid, dd->edid.buffer, r->edidSize);
         }
+        if (const NvU32 sb = nvrmStandbyWanted()) {
+            bool listed = false, known = false;
+            for (NvU32 i = 0; i < n; i++) if (handles[i] == sb) listed = true;
+            for (int k = 0; k < gNDpy; k++) if (gDpy[k].handle == sb) known = true;
+            if (!listed) FBLOG("standby: nvfbstandby=0x%x is not one of this card's display handles -- ignored", (unsigned)sb);
+            else if (known) FBLOG("standby: display 0x%x is connected at boot -- nothing to force", (unsigned)sb);
+            else if (gNDpy <= 0) FBLOG("standby: no real display at boot -- not forcing 0x%x (it would become the only head)", (unsigned)sb);
+            else if (gNDpy >= (int)(sizeof gDpy / sizeof gDpy[0])) FBLOG("standby: dpy table full");
+            else {
+                nvu_zero(dd, sizeof *dd); dd->handle = sb;
+                dd->forceConnected = NV_TRUE; dd->overrideEdid = NV_TRUE;
+                dd->edid.bufferSize = sizeof kStandbyEdid; nvu_copy(dd->edid.buffer, kStandbyEdid, sizeof kStandbyEdid);
+                struct NvKmsKapiStaticDisplayInfo si = {};
+                if (!fKms->getDynamicDisplayInfo(fDev, dd) || !dd->connected) FBLOG("standby: NVKMS refused the forced connection on 0x%x", (unsigned)sb);
+                else if (!fKms->getStaticDisplayInfo(fDev, sb, &si)) FBLOG("standby: no static info for 0x%x", (unsigned)sb);
+                else if (si.internal) FBLOG("standby: 0x%x is the internal panel -- ignored", (unsigned)sb);
+                else if (nvrmQueryHdaConnectorType(fKms, fDev, si.connectorHandle) != 0x800) FBLOG("standby: 0x%x is not an HDMI connector (DisplayPort needs a sink to train its link) -- ignored", (unsigned)sb);
+                else {
+                    struct nvrm_dpy_rec *r = &gDpy[gNDpy];
+                    nvu_zero(r, sizeof *r);
+                    r->connected = NV_TRUE; r->mst = si.isDpMST; r->vrr = NV_FALSE; r->standby = NV_TRUE;
+                    r->handle = sb; r->connector = si.connectorHandle; r->headMask = si.headMask; r->internal = NV_FALSE;
+                    r->hdaConnectorType = nvrmQueryHdaConnectorType(fKms, fDev, si.connectorHandle);
+                    r->edidSize = sizeof kStandbyEdid; nvu_copy(r->edid, kStandbyEdid, sizeof kStandbyEdid);
+                    gStandbyDpy = sb;
+                    FBLOG("standby: display 0x%x connector 0x%x headMask 0x%x forced connected with the built-in EDID -> index %d",
+                          (unsigned)sb, (unsigned)si.connectorHandle, (unsigned)si.headMask, gNDpy);
+                    gNDpy++;
+                }
+            }
+        }
         IOFree(dd, sizeof *dd);
         if (getProvider()) getProvider()->setProperty("connected-displays", (unsigned long long)gNDpy, 32);
         FBLOG("ENUMERATED: %d connected display(s) of %u handle(s), %u heads available",
@@ -1413,6 +1461,7 @@ bool NVRMNVDAFramebuffer::kapiInit()
     {
         struct nvrm_dpy_rec *r = &gDpy[fIndex];
         fDisplay = r->handle; fConnector = r->connector; fInternal = r->internal; fVrrSupported = r->vrr && vrrAllowed();
+        fStandby = r->standby;
         if (fInternal) FBLOG("fb%u: display 0x%x is internal -- reporting kIOConnectionBuiltIn", fIndex, fDisplay);
         takeEdid(r->edid, r->edidSize);
         FBLOG("fb%u: EDID %u B, panel %ux%u mm (imageWidth/imageHeight)", fIndex, (unsigned)fEdidSize,
@@ -3387,6 +3436,13 @@ bool NVRMNVDAFramebuffer::start(IOService *provider)
     registerPowerDriver(this, kFBPowerStates, 2);
     FBLOG("registerPowerDriver(2 states) done");
     FBLOG("started on %s", provider->getName());
+    if (fStandby) {
+        UInt32 show = 0; PE_parse_boot_argn("nvfbstandbyshow", &show, sizeof show);
+        if (!show) { fDpyLost = true; fEdidSize = 0; clearDisplayAudioProperties(); }
+        FBLOG("fb%u: STANDBY on display 0x%x head %u -- %s; real sense in 20 s", fIndex, (unsigned)fDisplay, fHead,
+              show ? "shown to macOS until the first real sense (nvfbstandbyshow)" : "reported disconnected to macOS");
+        if (gHotplug) { uint64_t d; clock_interval_to_deadline(20000, kMillisecondScale, &d); thread_call_enter_delayed(gHotplug, d); }
+    }
     fbGuardCleared("the framebuffer has its scanout memory and a display mode");
     return true;
 }
