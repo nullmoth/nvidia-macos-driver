@@ -445,7 +445,8 @@ private:
     struct Gate {
         IOLock *l;
         explicit Gate(IOLock *g) : l(g) { if (l) IOLockLock(l); }
-        ~Gate() { if (l) IOLockUnlock(l); }
+        void unlock() { if (l) { IOLock *u = l; l = nullptr; IOLockUnlock(u); } }
+        ~Gate() { unlock(); }
     };
     IOReturn esc(uint32_t cmd, void *data, uint32_t size);
     static IOReturn sGo(OSObject *target, void *reference, IOExternalMethodArguments *args);
@@ -3365,11 +3366,27 @@ IOReturn NVRMUserClient::esc(uint32_t cmd, void *data, uint32_t size)
         }
     }
     Gate g(fGate);
-    NvMapPendingScope pendingScope;   // a mapping-length slot never outlives this escape
     if (!fOwner || fOwner->fPassDone < 2) { static bool once; if (!once) { once = true; kprintf("NVRM-xnu: esc 0x%x refused: adapter not up (run nvrmctl go 2)\n", cmd); } return kIOReturnNotReady; }
     nv_state_t *nv = nvState();
     NvXnuPmUse pmUse;
     if (!pmUse.allowed()) return kIOReturnNotReady;
+    if (cmd == NVRM_ESC_SURF_DIRTY || cmd == NVRM_ESC_SURF_VRAM) {
+        {
+            NvMapPendingScope pendingScope;
+            if (__atomic_load_n(&fCleaned, __ATOMIC_ACQUIRE)) return kIOReturnNotAttached;
+            if (!data || size != sizeof(struct NVRMSurfShareEsc)) return kIOReturnBadArgument;
+            struct NVRMSurfShareEsc *ss = (struct NVRMSurfShareEsc *)data;
+            if (cmd == NVRM_ESC_SURF_VRAM && !nvrm_root_owned(fRoots, ss->hClient)) {
+                ss->hSrcClient = ss->hSrcMemory = 0;
+                ss->status = NVRM_SS_OFF;
+                static int logged; if (logged < 8) { logged++; kprintf("NVRM-xnu: surface share refused for pid %d: client %#x is not this connection's [%d/8]\n", fPid, ss->hClient, logged); }
+                return kIOReturnSuccess;
+            }
+        }
+        g.unlock();
+        return nvrmSurfaceEscape((struct NVRMSurfShareEsc *)data, cmd);
+    }
+    NvMapPendingScope pendingScope;
     switch (cmd) {
     case NV_ESC_CARD_INFO: {
         if (!fIsCtl) return kIOReturnBadArgument;
@@ -3396,20 +3413,6 @@ IOReturn NVRMUserClient::esc(uint32_t cmd, void *data, uint32_t size)
         if (!fIsCtl) return kIOReturnBadArgument;
         NV_STATUS st = rm_perform_version_check(NULL, data, size);
         return st == NV_OK ? kIOReturnSuccess : kIOReturnBadArgument;
-    }
-    case NVRM_ESC_SURF_DIRTY:
-    case NVRM_ESC_SURF_VRAM: {
-        if (size != sizeof(struct NVRMSurfShareEsc)) return kIOReturnBadArgument;
-        struct NVRMSurfShareEsc *ss = (struct NVRMSurfShareEsc *)data;
-        // The share is made by the accelerator's kernel RM client, which the RM does not hold to the caller's file, so
-        // the target must be a client this connection allocated itself.
-        if (cmd == NVRM_ESC_SURF_VRAM && !nvrm_root_owned(fRoots, ss->hClient)) {
-            ss->hSrcClient = ss->hSrcMemory = 0;
-            ss->status = NVRM_SS_OFF;
-            static int logged; if (logged < 8) { logged++; kprintf("NVRM-xnu: surface share refused for pid %d: client %#x is not this connection's [%d/8]\n", fPid, ss->hClient, logged); }
-            return kIOReturnSuccess;
-        }
-        return nvrmSurfaceEscape(ss, cmd);
     }
     default: {
         NV_STATUS st = rm_ioctl(NULL, nv, &fNvfp, cmd, data, size);
