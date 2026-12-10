@@ -177,8 +177,10 @@ Metal plugin:
 - Asynchronous `replaceRegion:` uploads are on for non-IOSurface textures, with
   all-commands barriers and pooled staging. Switches: `NVMTL_ASYNC_TEX_UPLOAD=0`,
   `NVMTL_ASYNC_STAGE_POOL=0`.
-- Changed IOSurface uploads are coalesced per command buffer at seal, outside
-  WindowServer. Switch: `NVMTL_SURFIN_BATCH=0`.
+- Changed IOSurface uploads are coalesced per command buffer at seal, including
+  in WindowServer. Surfaces without a cached host-page import are packed into one
+  staging buffer and copied in one submit. Switches: `NVMTL_SURFIN_BATCH=0`,
+  `NVMTL_SURFIN_STAGE_BATCH=0`.
 - Shader-cache writes no longer request `F_FULLFSYNC`. Switch: `NVMTL_CACHE_FSYNC=1`.
 
 Not adopted: `STORE_OP_DONT_CARE`, which gives no gain on NVK and is unsafe with

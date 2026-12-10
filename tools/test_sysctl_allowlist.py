@@ -28,7 +28,8 @@ WRITABLE = {"nvaccel_igpu", "nvaccel_iop", "nvaccelfb", "nvaccel_vm_sticky", "nv
             # Fork Intel-panel controls: root-only; copy/blank options default off,
             # and RAM scanout still requires an explicit lease/activation choice.
             "nvaccel_iop_memcpy", "nvaccel_iop_direct", "nvaccel_iop_blank_hold",
-            "nmintelfb_agdc", "nmintelfb_ram"}
+            "nmintelfb_agdc", "nmintelfb_ram",
+            "nvrmfb_vram_prezero"}
 # Read-only diagnostics that print physical addresses or memory: registered only with boot-arg nvrmdiag=1, root only.
 PHYSICAL = {"nvrm_watchpage", "nvrm_physmap", "nvrm_pvsentinel", "nvrm_winwhy", "nvrm_pvchain", "nvrm_winraw"}
 DECL = re.compile(r"SYSCTL_(?:INT|UINT|QUAD|PROC|STRING|OPAQUE|LONG|ULONG)\s*\(\s*_debug\s*,\s*OID_AUTO\s*,\s*(\w+)\s*,(.*?)\)\s*;", re.S)

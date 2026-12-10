@@ -1451,13 +1451,15 @@ static void nvmtl_surface_overwrite_recorded(NVMTLCommandBuffer *cb, NVMTLTextur
 }
 static BOOL nvmtl_surface_pending_write(NVMTLCommandBuffer *cb, NVMTLTexture *t);
 static bool nvmtl_surfin_import(void);
+static pthread_once_t g_surfin_batch_once = PTHREAD_ONCE_INIT;
+static int g_surfin_batch_enabled;
+static void nvmtl_surfin_batch_init(void) {
+    const char *e = getenv("NVMTL_SURFIN_BATCH");
+    g_surfin_batch_enabled = !(e && e[0] == '0');
+}
 static int nvmtl_surfin_batch_on(void) {
-    static int on = -1;
-    if (on < 0) {
-        const char *e = getenv("NVMTL_SURFIN_BATCH"), *me = getprogname();
-        on = e ? e[0] != '0' : !(me && !strcmp(me, "WindowServer"));
-    }
-    return on;
+    pthread_once(&g_surfin_batch_once, nvmtl_surfin_batch_init);
+    return g_surfin_batch_enabled;
 }
 static uint32_t nvmtl_vram_gen(IOSurfaceRef s, NSUInteger plane);
 static int nvmtl_vram_tag_current(IOSurfaceRef s, NSUInteger plane, uint32_t seed);

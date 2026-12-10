@@ -10393,54 +10393,156 @@ int nvmtl_vk_image_write_host(nvk_queue *q, nvk_image *img, void *base, size_t r
     nvmtl_host_pages_done(cache, hp);
     return rc;
 }
-int nvmtl_vk_image_write_host_batch(nvk_queue *q, const nvmtl_host_upload_item *items, unsigned count, int *per_rc)
+// Synchronous pooled-staging batch upload for uncached small/medium IOSurfaces:
+// packs eligible items into the thread-local nvmtl_upstage buffer and submits
+// one synchronous copy batch, avoiding per-surface RM host-page pin/VA/GMMU
+// import and teardown while keeping completion strictly before IOSurfaceUnlock
+// and nvmtl_vram_tag_set. NVMTL_SURFIN_STAGE_BATCH=0 restores host-import only.
+#define NVMTL_SURFIN_STAGE_ITEM_MAX  (8u << 20)
+#define NVMTL_SURFIN_STAGE_BATCH_MAX (24u << 20)
+static pthread_once_t g_surfin_stage_batch_once = PTHREAD_ONCE_INIT;
+static int g_surfin_stage_batch_enabled;
+static void nvmtl_surfin_stage_batch_init(void)
 {
-    if (!items || !count || count > 64u) return -1;
+    const char *e = getenv("NVMTL_SURFIN_STAGE_BATCH");
+    g_surfin_stage_batch_enabled = !(e && e[0] == '0');
+    nvlog("vk: staged surface-in batch %s (NVMTL_SURFIN_STAGE_BATCH=%s)",
+          g_surfin_stage_batch_enabled ? "ON" : "OFF", e ? e : "unset");
+}
+static int nvmtl_surfin_stage_batch_on(void)
+{
+    pthread_once(&g_surfin_stage_batch_once, nvmtl_surfin_stage_batch_init);
+    return g_surfin_stage_batch_enabled;
+}
+static int nvmtl_surfin_item_stageable(const nvmtl_host_upload_item *it, size_t *tight_out, size_t *pack_out, size_t *align_out)
+{
+    nvk_image *img = it->img;
+    if (!img || !img->img || !it->base || img->samples > 1 || img->bw > 1 || img->bh > 1) return 0;
+    // Already-cached host-page imports incur no RM setup; keep them on the zero-copy host path.
+    if (it->cache && it->cache->buf) return 0;
+    const size_t bpp = img->bpp ? img->bpp : 4;
+    if (!img->w || !img->h || img->w > SIZE_MAX / bpp) return 0;
+    const size_t tight = (size_t)img->w * bpp;
+    if (it->row_bytes < tight || img->h > SIZE_MAX / tight) return 0;
+    if ((size_t)(img->h - 1) > (SIZE_MAX - tight) / it->row_bytes) return 0;
+    const size_t src_span = (size_t)(img->h - 1) * it->row_bytes + tight;
+    if (src_span > it->bytes) return 0;
+    const size_t pack = tight * (size_t)img->h;
+    if (!pack || pack > NVMTL_SURFIN_STAGE_ITEM_MAX) return 0;
+    size_t align = 16;
+    if (bpp > 16) align = (bpp + 15u) & ~(size_t)15u;
+    while (align % bpp) align += 16;
+    *tight_out = tight;
+    *pack_out = pack;
+    *align_out = align;
+    return 1;
+}
+// Returns: 0 on success, 1 if staging buffer allocation failed (caller may fall back to host path), -1 on submit error.
+static int nvmtl_surfin_run_staged(nvk_queue *q, const nvmtl_host_upload_item *items,
+                                   const unsigned *idxs, const size_t *offs, const size_t *tights,
+                                   unsigned n, size_t total_stage, int *per_rc)
+{
+    nvmtl_upstage *sl = nvmtl_upstage_get(total_stage);
+    if (!sl || !sl->buf.map) return 1;
+    for (unsigned j = 0; j < n; j++) {
+        const unsigned k = idxs[j];
+        nvk_image *img = items[k].img;
+        nvmtl_vk_image_upload_barrier(img);
+        uint8_t *dst = (uint8_t *)sl->buf.map + offs[j];
+        const uint8_t *src = (const uint8_t *)items[k].base;
+        const size_t tight = tights[j];
+        if (items[k].row_bytes == tight) nvmtl_copy_from_surface(dst, src, tight * (size_t)img->h);
+        else for (uint32_t y = 0; y < img->h; y++)
+            nvmtl_copy_from_surface(dst + (size_t)y * tight, src + (size_t)y * items[k].row_bytes, tight);
+    }
+    int rc = -1;
+    if (!nvmtl_vk_cmd_begin(q, &sl->cb)) {
+        VkImageMemoryBarrier toDst[64], toRead[64];
+        const int ordered = nvmtl_surfin_ordered_on();
+        for (unsigned j = 0; j < n; j++) {
+            const unsigned k = idxs[j];
+            nvk_image *img = items[k].img;
+            VkImageSubresourceRange range = { nvmtl_barrier_aspect(img), 0, 1, 0, 1 };
+            toDst[j] = (VkImageMemoryBarrier){
+                VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, NULL,
+                ordered ? (VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT) : 0, VK_ACCESS_TRANSFER_WRITE_BIT,
+                VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, (VkImage)img->img, range
+            };
+            toRead[j] = (VkImageMemoryBarrier){
+                VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, NULL,
+                VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT,
+                VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, (VkImage)img->img, range
+            };
+        }
+        pvkCmdPipelineBarrier(sl->cb.cb, ordered ? VK_PIPELINE_STAGE_ALL_COMMANDS_BIT : VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                              VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, n, toDst);
+        for (unsigned j = 0; j < n; j++) {
+            const unsigned k = idxs[j];
+            nvk_image *img = items[k].img;
+            VkBufferImageCopy bic = { (VkDeviceSize)offs[j], 0, 0,
+                                      { nvmtl_copy_aspect(img), 0, 0, 1 }, { 0, 0, 0 }, { img->w, img->h, 1 } };
+            pvkCmdCopyBufferToImage(sl->cb.cb, (VkBuffer)sl->buf.buf, (VkImage)img->img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &bic);
+        }
+        pvkCmdPipelineBarrier(sl->cb.cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                              0, 0, NULL, 0, NULL, n, toRead);
+        rc = nvmtl_vk_submit_wait_at(&sl->cb, "surface upload batch (staged)");
+    }
+    if (sl->buf.size > NVMTL_UPSTAGE_KEEP) { nvmtl_vk_buffer_destroy(&sl->buf); memset(&sl->buf, 0, sizeof sl->buf); }
+    for (unsigned j = 0; j < n; j++)
+        if (per_rc) per_rc[idxs[j]] = rc;
+    return rc ? -1 : 0;
+}
+static int nvmtl_surfin_run_host(nvk_queue *q, const nvmtl_host_upload_item *items,
+                                 const unsigned *idxs, unsigned n, int *per_rc, unsigned *submitted_out)
+{
     nvk_buffer tmps[64];
     nvk_buffer *hps[64];
     size_t ats[64];
     unsigned valid[64];
     unsigned nvalid = 0;
-    for (unsigned k = 0; k < count; k++) {
-        hps[k] = NULL; ats[k] = 0;
-        if (per_rc) per_rc[k] = -1;
+    for (unsigned j = 0; j < n; j++) {
+        const unsigned k = idxs[j];
+        hps[j] = NULL; ats[j] = 0;
         nvk_image *img = items[k].img;
-        if (!img || nvmtl_copy_into_multisample("image_write_host_batch", img)) continue;
+        if (!img || !img->img || nvmtl_copy_into_multisample("image_write_host_batch", img)) continue;
         const size_t bpp = img->bpp ? img->bpp : 4;
         void *base = items[k].base;
         size_t bytes = items[k].bytes;
         size_t at = 0;
         if (img->bw > 1 || img->bh > 1 || nvmtl_host_page_span(&base, &bytes, bpp, items[k].row_bytes, img->w, img->h, &at)) continue;
-        nvk_buffer *hp = nvmtl_host_pages(items[k].cache, base, bytes, &tmps[k]);
+        nvmtl_vk_image_upload_barrier(img);
+        nvk_buffer *hp = nvmtl_host_pages(items[k].cache, base, bytes, &tmps[j]);
         if (!hp) continue;
-        hps[k] = hp; ats[k] = at;
-        valid[nvalid++] = k;
+        hps[j] = hp; ats[j] = at;
+        valid[nvalid++] = j;
         if (per_rc) per_rc[k] = 0;
     }
-    if (!nvalid) return -1;
+    if (!nvalid) return 0;
+    if (submitted_out) *submitted_out += nvalid;
     nvk_cmdbuf c;
     if (nvmtl_vk_cmd_begin(q, &c)) {
-        for (unsigned j = 0; j < nvalid; j++) {
-            const unsigned k = valid[j];
-            nvmtl_host_pages_done(items[k].cache, hps[k]);
+        for (unsigned m = 0; m < nvalid; m++) {
+            const unsigned j = valid[m], k = idxs[j];
+            nvmtl_host_pages_done(items[k].cache, hps[j]);
             if (per_rc) per_rc[k] = -1;
         }
         return -1;
     }
-    VkImageMemoryBarrier toDst[64];
-    VkImageMemoryBarrier toRead[64];
+    VkImageMemoryBarrier toDst[64], toRead[64];
     const int ordered = nvmtl_surfin_ordered_on();
-    for (unsigned j = 0; j < nvalid; j++) {
-        const unsigned k = valid[j];
+    for (unsigned m = 0; m < nvalid; m++) {
+        const unsigned j = valid[m], k = idxs[j];
         nvk_image *img = items[k].img;
         VkImageSubresourceRange range = { nvmtl_barrier_aspect(img), 0, 1, 0, 1 };
-        toDst[j] = (VkImageMemoryBarrier){
+        toDst[m] = (VkImageMemoryBarrier){
             VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, NULL,
             ordered ? (VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT) : 0, VK_ACCESS_TRANSFER_WRITE_BIT,
             VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
             VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, (VkImage)img->img, range
         };
-        toRead[j] = (VkImageMemoryBarrier){
+        toRead[m] = (VkImageMemoryBarrier){
             VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, NULL,
             VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT,
             VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
@@ -10449,23 +10551,102 @@ int nvmtl_vk_image_write_host_batch(nvk_queue *q, const nvmtl_host_upload_item *
     }
     pvkCmdPipelineBarrier(c.cb, ordered ? VK_PIPELINE_STAGE_ALL_COMMANDS_BIT : VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
                           VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, nvalid, toDst);
-    for (unsigned j = 0; j < nvalid; j++) {
-        const unsigned k = valid[j];
+    for (unsigned m = 0; m < nvalid; m++) {
+        const unsigned j = valid[m], k = idxs[j];
         nvk_image *img = items[k].img;
         const size_t bpp = img->bpp ? img->bpp : 4;
-        VkBufferImageCopy bic = { (VkDeviceSize)ats[k], (uint32_t)(items[k].row_bytes / bpp), 0,
+        VkBufferImageCopy bic = { (VkDeviceSize)ats[j], (uint32_t)(items[k].row_bytes / bpp), 0,
                                   { nvmtl_copy_aspect(img), 0, 0, 1 }, { 0, 0, 0 }, { img->w, img->h, 1 } };
-        pvkCmdCopyBufferToImage(c.cb, (VkBuffer)hps[k]->buf, (VkImage)img->img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &bic);
+        pvkCmdCopyBufferToImage(c.cb, (VkBuffer)hps[j]->buf, (VkImage)img->img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &bic);
     }
     pvkCmdPipelineBarrier(c.cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
                           0, 0, NULL, 0, NULL, nvalid, toRead);
     const int rc = nvmtl_vk_submit_wait_at(&c, "surface upload batch (imported pages)");
-    for (unsigned j = 0; j < nvalid; j++) {
-        const unsigned k = valid[j];
-        nvmtl_host_pages_done(items[k].cache, hps[k]);
+    for (unsigned m = 0; m < nvalid; m++) {
+        const unsigned j = valid[m], k = idxs[j];
+        nvmtl_host_pages_done(items[k].cache, hps[j]);
         if (rc && per_rc) per_rc[k] = rc;
     }
     return rc;
+}
+int nvmtl_vk_image_write_host_batch(nvk_queue *q, const nvmtl_host_upload_item *items, unsigned count, int *per_rc)
+{
+    if (!items || !count || count > 64u) return -1;
+    uint8_t dup_target[64];
+    memset(dup_target, 0, sizeof dup_target);
+    for (unsigned k = 0; k < count; k++) if (per_rc) per_rc[k] = -1;
+
+    // Detect duplicate underlying VkImage handles across the entire batch before grouping.
+    // Any repeated VkImage targets are serialized in input order so cross-group batching
+    // can never reorder two uploads to the same VkImage (even across distinct nvk_image*).
+    for (unsigned a = 0; a < count; a++) {
+        if (!items[a].img || !items[a].img->img) continue;
+        const void *vk_img = items[a].img->img;
+        for (unsigned b = a + 1; b < count; b++) {
+            if (items[b].img && items[b].img->img == vk_img) {
+                dup_target[a] = 1;
+                dup_target[b] = 1;
+            }
+        }
+    }
+
+    unsigned s_idx[64], h_idx[64];
+    size_t s_offs[64], s_tights[64];
+    unsigned nstaged = 0, nhost = 0;
+    size_t total_stage = 0;
+    const int stage_on = nvmtl_surfin_stage_batch_on();
+
+    for (unsigned k = 0; k < count; k++) {
+        if (dup_target[k]) continue;
+        size_t tight = 0, pack = 0, align = 0;
+        if (stage_on && nvmtl_surfin_item_stageable(&items[k], &tight, &pack, &align)) {
+            const size_t rem = total_stage % align;
+            const size_t pad = rem ? (align - rem) : 0;
+            if (pad <= NVMTL_SURFIN_STAGE_BATCH_MAX - total_stage &&
+                pack <= NVMTL_SURFIN_STAGE_BATCH_MAX - (total_stage + pad)) {
+                s_idx[nstaged] = k;
+                s_offs[nstaged] = total_stage + pad;
+                s_tights[nstaged] = tight;
+                total_stage += pad + pack;
+                nstaged++;
+                continue;
+            }
+        }
+        h_idx[nhost++] = k;
+    }
+
+    int overall_rc = 0;
+    unsigned submitted = 0;
+    if (nstaged) {
+        const int sr = nvmtl_surfin_run_staged(q, items, s_idx, s_offs, s_tights, nstaged, total_stage, per_rc);
+        if (sr == 1) {
+            for (unsigned j = 0; j < nstaged; j++) h_idx[nhost++] = s_idx[j];
+        } else {
+            submitted += nstaged;
+            if (sr) overall_rc = sr;
+        }
+    }
+    if (nhost) {
+        const int hr = nvmtl_surfin_run_host(q, items, h_idx, nhost, per_rc, &submitted);
+        if (hr && !overall_rc) overall_rc = hr;
+    }
+    // Serialize any duplicate VkImage targets strictly in input order.
+    for (unsigned k = 0; k < count; k++) {
+        if (!dup_target[k]) continue;
+        size_t tight = 0, pack = 0, align = 0;
+        if (stage_on && nvmtl_surfin_item_stageable(&items[k], &tight, &pack, &align)) {
+            const size_t off0 = 0;
+            const int sr = nvmtl_surfin_run_staged(q, items, &k, &off0, &tight, 1, pack, per_rc);
+            if (sr != 1) {
+                submitted += 1;
+                if (sr && !overall_rc) overall_rc = sr;
+                continue;
+            }
+        }
+        const int hr = nvmtl_surfin_run_host(q, items, &k, 1, per_rc, &submitted);
+        if (hr && !overall_rc) overall_rc = hr;
+    }
+    return submitted ? overall_rc : -1;
 }
 
 // A CPU-written IOSurface is uploaded at bind time (nvmtlSurfaceIn). Waiting for that copy put one GPU round trip
