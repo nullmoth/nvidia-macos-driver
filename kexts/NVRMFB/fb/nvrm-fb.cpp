@@ -720,6 +720,43 @@ class NVRMNVDAFramebuffer : public IOFramebuffer {
                         bool waitForLatch = false, IOIndex modeDepth = -1);
     thread_call_t fReflip = nullptr;
     unsigned fReflips = 0; int fReflipRc = -99;
+    enum {
+        kPrezeroMaxBuckets = 8,
+        kPrezeroPerBucket  = 4,
+        kPrezeroMaxSlots   = 32,
+    };
+    static constexpr NvU64 kPrezeroMinBar1  = 512ull << 20;
+    static constexpr NvU64 kPrezeroMaxBlock = 8ull << 20;
+    static constexpr NvU64 kPrezeroMaxBytes = 64ull << 20;
+    struct NVPrezeroSlot {
+        struct NvKmsKapiFunctionsTable *kms;
+        struct NvKmsKapiDevice *dev;
+        struct NvKmsKapiMemory *mem;
+        void *kva;
+        NvU64 phys;
+        NvU64 size;
+    };
+    struct NVPrezeroBucket {
+        NvU64 size;
+        uint64_t stamp;
+    };
+    IOLock *fPrezeroLock = nullptr;
+    IORecursiveLock *fPrezeroGateLock = nullptr;
+    thread_call_t fPrezeroCall = nullptr;
+    NVPrezeroSlot fPrezeroSlots[kPrezeroMaxSlots] = {};
+    unsigned fPrezeroCount = 0;
+    NvU64 fPrezeroBytes = 0;
+    NVPrezeroBucket fPrezeroBuckets[kPrezeroMaxBuckets] = {};
+    uint64_t fPrezeroTick = 0;
+    bool fPrezeroSuspended = false;
+    bool fPrezeroWorking = false;
+    static void prezeroFire(thread_call_param_t p0, thread_call_param_t);
+    bool prezeroIsHotSizeLocked(NvU64 sz) const;
+    void prezeroCountColdLocked(unsigned *coldSlotsOut, NvU64 *coldBytesOut) const;
+    NvU64 prezeroPickNextLocked(bool *needEvictOut, bool recordBlocked) const;
+    bool prezeroEvictOneLocked(NVPrezeroSlot *victimOut);
+    bool prezeroDrain(bool suspendAndWait);
+    bool prezeroDrainUnderGate(NvU64 minBytes = 0);
     unsigned fVblReg = 0;
     unsigned long long fVblCalls = 0;
     unsigned fApertureLogged = 0;
@@ -3406,6 +3443,8 @@ bool NVRMNVDAFramebuffer::start(IOService *provider)
     FBLOG("hw vblank on head %u: %s", fHead, !hwvblArg ? "OFF (boot-arg nvhwvbl=0) - the timer is the VBL"
                                        : fHwVblWanted ? "deferred until NVKMS latches a flip on this head" : "not available - the timer stays the VBL");
     fReflip = nvrmfbCall(reflipFire, this);
+    fPrezeroLock = IOLockAlloc();
+    fPrezeroCall = nvrmfbCall(prezeroFire, this);
     fGpuWake = nvrmfbCall(gpuWakeFire, this);
     FBLOG("reflip keep-alive NOT armed: enableController's modeset owns the head, no boot-time re-syncs");
     fBars = nvrmfbCall(barsFire, this);
@@ -3499,7 +3538,8 @@ void NVRMNVDAFramebuffer::stop(IOService *provider)
         thread_call_free(fCursorCall);
         fCursorCall = nullptr;
     }
-    thread_call_t *calls[] = {&fHwVblCall, &fReflip, &fGpuWake, &fBars, &fVblTimer, &fSampler, &fHeadProbe, &fConnectNotify, &fAudioCall};
+    bool prezeroDrained = prezeroDrain(true);
+    thread_call_t *calls[] = {&fHwVblCall, &fReflip, &fGpuWake, &fBars, &fVblTimer, &fSampler, &fHeadProbe, &fConnectNotify, &fAudioCall, &fPrezeroCall};
     for (unsigned i = 0; i < sizeof calls / sizeof calls[0]; ++i) {
         thread_call_t call = *calls[i];
         if (!call) continue;
@@ -3509,6 +3549,10 @@ void NVRMNVDAFramebuffer::stop(IOService *provider)
             IOSleep(1);
         }
         *calls[i] = nullptr;
+    }
+    if (!prezeroDrained) {
+        prezeroDrained = prezeroDrain(false);
+        if (!prezeroDrained) FBLOG("prezero: drain still pending after stop worker teardown");
     }
     // vblFire retries a refused registration; one that passed its stopping check before fStopping was set can register
     // after the unregister above. The timer is drained now, so a callback registered that way is removed here.
@@ -3575,6 +3619,8 @@ void NVRMNVDAFramebuffer::free()
     // cursorInit runs before super::start; an unsuccessful start can go straight to free without stop.
     if (fCursorCall && thread_call_free(fCursorCall)) fCursorCall = nullptr;
     if (fConnectNotify && thread_call_free(fConnectNotify)) fConnectNotify = nullptr;
+    if (fPrezeroCall && thread_call_free(fPrezeroCall)) fPrezeroCall = nullptr;
+    if (fPrezeroLock) { IOLockFree(fPrezeroLock); fPrezeroLock = nullptr; }
     if (fFlipCacheLock) { IOSimpleLockFree(fFlipCacheLock); fFlipCacheLock = nullptr; }
     if (fCurStateLock) { IOSimpleLockFree(fCurStateLock); fCurStateLock = nullptr; }
     fConsKva = nullptr; OSSafeReleaseNULL(fConsMap); OSSafeReleaseNULL(fConsMem);
@@ -4711,6 +4757,25 @@ SYSCTL_INT(_debug, OID_AUTO, nvrmfb_flip_interval, CTLFLAG_RW | CTLFLAG_LOCKED, 
 SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_flip_us_sum, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gFlipUsSum, "microseconds spent in pure-flip applyModeSetConfig");
 SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_flip_n, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gFlipN, "pure flips timed");
 SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_flip_us_max, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gFlipUsMax, "the slowest pure flip, us");
+static int gVramPrezero = 1;
+static SInt64 gCntPrezeroHits, gCntPrezeroMisses, gCntPrezeroRefills, gCntPrezeroDrained, gCntPrezeroEvicted;
+static SInt64 gCntPrezeroBlocked, gCntPrezeroBlockedZeroCold;
+static SInt64 gLastPrezeroBlockedColdSlots, gLastPrezeroBlockedColdBytes;
+static SInt64 gPrezeroPoolSlots, gPrezeroPoolBytes, gPrezeroMaxSlotsSeen, gPrezeroMaxBytesSeen;
+SYSCTL_INT(_debug, OID_AUTO, nvrmfb_vram_prezero, CTLFLAG_RW | CTLFLAG_LOCKED, &gVramPrezero, 0, "1 = pre-zero fresh VRAM blocks off-lock for hot surface sizes (0 disables and drains)");
+SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_vram_prezero_hits, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gCntPrezeroHits, "vramGrant hits served from fresh pre-zeroed supply");
+SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_vram_prezero_misses, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gCntPrezeroMisses, "eligible vramGrant misses that ran foreground zeroing");
+SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_vram_prezero_refills, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gCntPrezeroRefills, "fresh blocks pre-zeroed off-lock by background worker");
+SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_vram_prezero_drained, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gCntPrezeroDrained, "unused pre-zeroed supply blocks freed on standby, stop, pressure, cold eviction, or disable");
+SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_vram_prezero_evicted, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gCntPrezeroEvicted, "cold pre-zeroed supply blocks evicted by background worker to make room for hot sizes");
+SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_vram_prezero_blocked, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gCntPrezeroBlocked, "times hot refill was blocked by the slot or byte cap");
+SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_vram_prezero_blocked_cold_slots, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gLastPrezeroBlockedColdSlots, "cold slots (sizes outside the 8 hot buckets) observed at the last blocked refill");
+SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_vram_prezero_blocked_cold_bytes, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gLastPrezeroBlockedColdBytes, "cold slot bytes observed at the last blocked refill");
+SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_vram_prezero_blocked_zero_cold, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gCntPrezeroBlockedZeroCold, "times hot refill was blocked with zero cold slots in the pool");
+SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_vram_prezero_pool_slots, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gPrezeroPoolSlots, "current pre-zeroed supply slots held in pool");
+SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_vram_prezero_pool_bytes, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gPrezeroPoolBytes, "current pre-zeroed supply bytes held in pool");
+SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_vram_prezero_max_slots, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gPrezeroMaxSlotsSeen, "high-water mark of pre-zeroed supply slots in a single framebuffer");
+SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_vram_prezero_max_bytes, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gPrezeroMaxBytesSeen, "high-water mark of pre-zeroed supply bytes in a single framebuffer");
 static bool gFbSysctl = false;
 static void nvrmfbInstallSysctl(void)
 {
@@ -4721,6 +4786,18 @@ static void nvrmfbInstallSysctl(void)
     sysctl_register_oid(&sysctl__debug_nvrmfb_vram_refused_rm);
     sysctl_register_oid(&sysctl__debug_nvrmfb_vram_mapped_bytes); sysctl_register_oid(&sysctl__debug_nvrmfb_vram_budget_bytes);
     sysctl_register_oid(&sysctl__debug_nvrmfb_vram_display_bytes); sysctl_register_oid(&sysctl__debug_nvrmfb_vram_display_aware);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_vram_prezero);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_vram_prezero_hits); sysctl_register_oid(&sysctl__debug_nvrmfb_vram_prezero_misses);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_vram_prezero_refills); sysctl_register_oid(&sysctl__debug_nvrmfb_vram_prezero_drained);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_vram_prezero_evicted);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_vram_prezero_blocked);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_vram_prezero_blocked_cold_slots);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_vram_prezero_blocked_cold_bytes);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_vram_prezero_blocked_zero_cold);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_vram_prezero_pool_slots);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_vram_prezero_pool_bytes);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_vram_prezero_max_slots);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_vram_prezero_max_bytes);
     sysctl_register_oid(&sysctl__debug_nvrmfb_vramtest); sysctl_register_oid(&sysctl__debug_nvrmfb_vramtest_mode);
     sysctl_register_oid(&sysctl__debug_nvrmfb_flip_interval); sysctl_register_oid(&sysctl__debug_nvrmfb_flip_us_sum);
     sysctl_register_oid(&sysctl__debug_nvrmfb_flip_n); sysctl_register_oid(&sysctl__debug_nvrmfb_flip_us_max);
@@ -4729,6 +4806,351 @@ static void nvrmfbInstallSysctl(void)
     sysctl_register_oid(&sysctl__debug_nvrmfb_flip_latch_timeouts); sysctl_register_oid(&sysctl__debug_nvrmfb_flip_latch_max_us);
     sysctl_register_oid(&sysctl__debug_nvrmfb_flip_latch_late); sysctl_register_oid(&sysctl__debug_nvrmfb_flip_latch_deferred);
     sysctl_register_oid(&sysctl__debug_nvrmfb_flip_latch_auto);
+}
+
+static inline void prezeroUpdateMax(SInt64 *slot, SInt64 val)
+{
+    SInt64 cur = __atomic_load_n(slot, __ATOMIC_RELAXED);
+    while (val > cur && !__atomic_compare_exchange_n(slot, &cur, val, true, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+    }
+}
+
+bool NVRMNVDAFramebuffer::prezeroIsHotSizeLocked(NvU64 sz) const
+{
+    for (unsigned b = 0; b < kPrezeroMaxBuckets; b++) {
+        if (fPrezeroBuckets[b].size == sz) return true;
+    }
+    return false;
+}
+
+void NVRMNVDAFramebuffer::prezeroCountColdLocked(unsigned *coldSlotsOut, NvU64 *coldBytesOut) const
+{
+    unsigned slots = 0;
+    NvU64 bytes = 0;
+    for (unsigned i = 0; i < fPrezeroCount; i++) {
+        if (!prezeroIsHotSizeLocked(fPrezeroSlots[i].size)) {
+            slots++;
+            bytes += fPrezeroSlots[i].size;
+        }
+    }
+    if (coldSlotsOut) *coldSlotsOut = slots;
+    if (coldBytesOut) *coldBytesOut = bytes;
+}
+
+NvU64 NVRMNVDAFramebuffer::prezeroPickNextLocked(bool *needEvictOut, bool recordBlocked) const
+{
+    if (needEvictOut) *needEvictOut = false;
+    if (fPrezeroSuspended || !gVramPrezero || OSAddAtomic(0, (volatile SInt32 *)&fStopping)) return 0;
+
+    NvU64 hottestWant = 0;
+    uint64_t hottestStamp = 0;
+    NvU64 fitWant = 0;
+    uint64_t fitStamp = 0;
+    for (unsigned b = 0; b < kPrezeroMaxBuckets; b++) {
+        const NvU64 sz = fPrezeroBuckets[b].size;
+        if (!sz || sz > kPrezeroMaxBlock) continue;
+        unsigned have = 0;
+        for (unsigned i = 0; i < fPrezeroCount; i++) if (fPrezeroSlots[i].size == sz) have++;
+        if (have >= kPrezeroPerBucket) continue;
+        const uint64_t st = fPrezeroBuckets[b].stamp;
+        if (!hottestWant || st > hottestStamp) {
+            hottestWant = sz;
+            hottestStamp = st;
+        }
+        if (fPrezeroCount < kPrezeroMaxSlots && fPrezeroBytes + sz <= kPrezeroMaxBytes) {
+            if (!fitWant || st > fitStamp) {
+                fitWant = sz;
+                fitStamp = st;
+            }
+        }
+    }
+
+    if (!hottestWant) return 0;
+    if (fPrezeroCount < kPrezeroMaxSlots && fPrezeroBytes + hottestWant <= kPrezeroMaxBytes) {
+        return hottestWant;
+    }
+
+    unsigned coldSlots = 0;
+    NvU64 coldBytes = 0;
+    prezeroCountColdLocked(&coldSlots, &coldBytes);
+    if (recordBlocked || !coldSlots) {
+        OSAddAtomic64(1, &gCntPrezeroBlocked);
+        __atomic_store_n(&gLastPrezeroBlockedColdSlots, (SInt64)coldSlots, __ATOMIC_RELAXED);
+        __atomic_store_n(&gLastPrezeroBlockedColdBytes, (SInt64)coldBytes, __ATOMIC_RELAXED);
+        if (!coldSlots) OSAddAtomic64(1, &gCntPrezeroBlockedZeroCold);
+    }
+    if (!coldSlots || !needEvictOut) {
+        return fitWant;
+    }
+    *needEvictOut = true;
+    return 0;
+}
+
+bool NVRMNVDAFramebuffer::prezeroEvictOneLocked(NVPrezeroSlot *victimOut)
+{
+    if (!victimOut) return false;
+    if (fPrezeroSuspended || !gVramPrezero || OSAddAtomic(0, (volatile SInt32 *)&fStopping)) return false;
+
+    NvU64 hottestWant = 0;
+    uint64_t hottestStamp = 0;
+    for (unsigned b = 0; b < kPrezeroMaxBuckets; b++) {
+        const NvU64 sz = fPrezeroBuckets[b].size;
+        if (!sz || sz > kPrezeroMaxBlock) continue;
+        unsigned have = 0;
+        for (unsigned i = 0; i < fPrezeroCount; i++) if (fPrezeroSlots[i].size == sz) have++;
+        if (have >= kPrezeroPerBucket) continue;
+        if (!hottestWant || fPrezeroBuckets[b].stamp > hottestStamp) {
+            hottestWant = sz;
+            hottestStamp = fPrezeroBuckets[b].stamp;
+        }
+    }
+    if (!hottestWant) return false;
+    if (fPrezeroCount < kPrezeroMaxSlots && fPrezeroBytes + hottestWant <= kPrezeroMaxBytes) return false;
+
+    for (unsigned i = 0; i < fPrezeroCount; i++) {
+        if (!prezeroIsHotSizeLocked(fPrezeroSlots[i].size)) {
+            const NVPrezeroSlot s = fPrezeroSlots[i];
+            *victimOut = s;
+            fPrezeroSlots[i] = fPrezeroSlots[--fPrezeroCount];
+            fPrezeroBytes -= s.size;
+            OSAddAtomic64(-1, &gPrezeroPoolSlots);
+            OSAddAtomic64(-(SInt64)s.size, &gPrezeroPoolBytes);
+            return true;
+        }
+    }
+    return false;
+}
+
+bool NVRMNVDAFramebuffer::prezeroDrain(bool suspendAndWait)
+{
+    if (!fPrezeroLock) return true;
+    IORecursiveLock *gateLock = nullptr;
+    bool empty = false;
+    IOLockLock(fPrezeroLock);
+    if (suspendAndWait) {
+        fPrezeroSuspended = true;
+        while (fPrezeroWorking) IOLockSleep(fPrezeroLock, &fPrezeroWorking, THREAD_UNINT);
+    }
+    empty = (fPrezeroCount == 0);
+    gateLock = fPrezeroGateLock;
+    IOLockUnlock(fPrezeroLock);
+    if (empty) return true;
+    if (!gateLock) gateLock = startLock();
+    if (!gateLock) return false;
+    IORecursiveLockLock(gateLock);
+    const bool ok = prezeroDrainUnderGate();
+    IORecursiveLockUnlock(gateLock);
+    return ok;
+}
+
+bool NVRMNVDAFramebuffer::prezeroDrainUnderGate(NvU64 minBytes)
+{
+    if (!fPrezeroLock) return true;
+    NVPrezeroSlot gone[kPrezeroMaxSlots];
+    unsigned n = 0;
+    NvU64 drainedBytes = 0;
+    IOLockLock(fPrezeroLock);
+    if (minBytes == 0) {
+        n = fPrezeroCount;
+        drainedBytes = fPrezeroBytes;
+        for (unsigned i = 0; i < n; i++) gone[i] = fPrezeroSlots[i];
+        fPrezeroCount = 0;
+        fPrezeroBytes = 0;
+    } else if (minBytes > fPrezeroBytes) {
+        IOLockUnlock(fPrezeroLock);
+        return false;
+    } else {
+        unsigned i = 0;
+        while (i < fPrezeroCount && drainedBytes < minBytes) {
+            if (!prezeroIsHotSizeLocked(fPrezeroSlots[i].size)) {
+                const NVPrezeroSlot s = fPrezeroSlots[i];
+                gone[n++] = s;
+                fPrezeroSlots[i] = fPrezeroSlots[--fPrezeroCount];
+                fPrezeroBytes -= s.size;
+                drainedBytes += s.size;
+            } else {
+                i++;
+            }
+        }
+        while (fPrezeroCount > 0 && drainedBytes < minBytes) {
+            const NVPrezeroSlot s = fPrezeroSlots[--fPrezeroCount];
+            gone[n++] = s;
+            fPrezeroBytes -= s.size;
+            drainedBytes += s.size;
+        }
+    }
+    if (n) {
+        OSAddAtomic64(-(SInt64)n, &gPrezeroPoolSlots);
+        OSAddAtomic64(-(SInt64)drainedBytes, &gPrezeroPoolBytes);
+    }
+    IOLockUnlock(fPrezeroLock);
+    for (unsigned i = 0; i < n; i++) {
+        if (gone[i].kva) gone[i].kms->unmapMemory(gone[i].dev, gone[i].mem, NVKMS_KAPI_MAPPING_TYPE_KERNEL, gone[i].kva);
+        gone[i].kms->freeMemory(gone[i].dev, gone[i].mem);
+        OSAddAtomic64(-(SInt64)gone[i].size, &gVramMappedBytes);
+        OSAddAtomic64(1, &gCntPrezeroDrained);
+    }
+    return (minBytes == 0) || (drainedBytes >= minBytes);
+}
+
+void NVRMNVDAFramebuffer::prezeroFire(thread_call_param_t p0, thread_call_param_t)
+{
+    NVRMNVDAFramebuffer *me = (NVRMNVDAFramebuffer *)p0;
+    if (!me) return;
+    NVRMCallReference callRef(me);
+    if (!me->fPrezeroLock) return;
+
+    bool needEvict = false;
+    NvU64 want = 0;
+    IORecursiveLock *gateLock = nullptr;
+
+    IOLockLock(me->fPrezeroLock);
+    if (me->fPrezeroWorking) { IOLockUnlock(me->fPrezeroLock); return; }
+    want = me->prezeroPickNextLocked(&needEvict, true);
+    if (!want && !needEvict) { IOLockUnlock(me->fPrezeroLock); return; }
+    gateLock = me->fPrezeroGateLock;
+    me->fPrezeroWorking = true;
+    IOLockUnlock(me->fPrezeroLock);
+
+    if (!gateLock) gateLock = startLock();
+    if (!gateLock) {
+        IOLockLock(me->fPrezeroLock);
+        me->fPrezeroWorking = false;
+        IOLockWakeup(me->fPrezeroLock, &me->fPrezeroWorking, false);
+        IOLockUnlock(me->fPrezeroLock);
+        return;
+    }
+
+    unsigned evictAttempts = 0;
+    bool havePlan = true;
+    bool blockedRecorded = needEvict;
+    for (unsigned step = 0; step < kPrezeroMaxSlots; step++) {
+        for (;;) {
+            if (!havePlan) {
+                needEvict = false;
+                IOLockLock(me->fPrezeroLock);
+                want = me->prezeroPickNextLocked(&needEvict, !blockedRecorded);
+                IOLockUnlock(me->fPrezeroLock);
+                if (needEvict) blockedRecorded = true;
+            }
+            havePlan = false;
+            if (!needEvict) break;
+            if (evictAttempts >= kPrezeroMaxSlots) {
+                IOLockLock(me->fPrezeroLock);
+                want = me->prezeroPickNextLocked(nullptr, false);
+                IOLockUnlock(me->fPrezeroLock);
+                break;
+            }
+
+            evictAttempts++;
+            IORecursiveLockLock(gateLock);
+            NVPrezeroSlot victim = {};
+            bool gotVictim = false;
+            IOLockLock(me->fPrezeroLock);
+            gotVictim = me->prezeroEvictOneLocked(&victim);
+            IOLockUnlock(me->fPrezeroLock);
+            if (gotVictim) {
+                if (victim.kva) victim.kms->unmapMemory(victim.dev, victim.mem, NVKMS_KAPI_MAPPING_TYPE_KERNEL, victim.kva);
+                victim.kms->freeMemory(victim.dev, victim.mem);
+                OSAddAtomic64(-(SInt64)victim.size, &gVramMappedBytes);
+                OSAddAtomic64(1, &gCntPrezeroDrained);
+                OSAddAtomic64(1, &gCntPrezeroEvicted);
+            }
+            IORecursiveLockUnlock(gateLock);
+        }
+        blockedRecorded = false;
+        if (!want) break;
+
+        const NvU64 allocSize = want;
+        struct NvKmsKapiFunctionsTable *allocKms = nullptr;
+        struct NvKmsKapiDevice *allocDev = nullptr;
+        struct NvKmsKapiMemory *mem = nullptr;
+        void *kva = nullptr;
+        NvU64 phys = 0;
+        {
+            IORecursiveLockLock(gateLock);
+            bool ok = false;
+            if (!OSAddAtomic(0, &me->fStopping) && !me->fSysSlept && me->fKms && me->fDev
+                && me->fBarLen >= kPrezeroMinBar1 && gVramPrezero) {
+                const SInt64 budget = (SInt64)nvrmSurfaceBudget(me->fBarLen, gVramDisplayBytes);
+                const SInt64 cap = (budget * 3) / 4;
+                const SInt64 before = OSAddAtomic64((SInt64)allocSize, &gVramMappedBytes) + gVramParkedBytes;
+                if (before + (SInt64)allocSize > cap) {
+                    OSAddAtomic64(-(SInt64)allocSize, &gVramMappedBytes);
+                } else {
+                    struct NvKmsKapiAllocateMemoryParams mp; nvu_zero(&mp, sizeof mp);
+                    NvU8 compressible = 0;
+                    mp.layout = NvKmsSurfaceMemoryLayoutPitch;
+                    mp.type   = NVKMS_KAPI_ALLOCATION_TYPE_SCANOUT;
+                    mp.size   = allocSize;
+                    mp.useVideoMemory = NV_TRUE;
+                    mp.compressible   = &compressible;
+                    struct NvKmsKapiMemory *m = me->fKms->allocateMemory(me->fDev, &mp);
+                    if (!m) {
+                        OSAddAtomic64(-(SInt64)allocSize, &gVramMappedBytes);
+                    } else {
+                        void *k = nullptr;
+                        if (!me->fKms->mapMemory(me->fDev, m, NVKMS_KAPI_MAPPING_TYPE_KERNEL, &k) || !k) {
+                            me->fKms->freeMemory(me->fDev, m);
+                            OSAddAtomic64(-(SInt64)allocSize, &gVramMappedBytes);
+                        } else {
+                            const NvU64 p = me->fPhysForVa ? me->fPhysForVa(k) : 0;
+                            const bool onScanout = p && me->fPhys && me->fSize && p < (me->fPhys + me->fSize) && (p + allocSize) > me->fPhys;
+                            const bool onConsole = p && me->fConsPhys && me->fConsSize && p < (me->fConsPhys + me->fConsSize) && (p + allocSize) > me->fConsPhys;
+                            if (!p || onScanout || onConsole) {
+                                me->fKms->unmapMemory(me->fDev, m, NVKMS_KAPI_MAPPING_TYPE_KERNEL, k);
+                                me->fKms->freeMemory(me->fDev, m);
+                                OSAddAtomic64(-(SInt64)allocSize, &gVramMappedBytes);
+                            } else {
+                                allocKms = me->fKms; allocDev = me->fDev;
+                                mem = m; kva = k; phys = p;
+                                ok = true;
+                            }
+                        }
+                    }
+                }
+            }
+            IORecursiveLockUnlock(gateLock);
+            if (!ok) break;
+        }
+
+        nvu_zero_wide(kva, (size_t)allocSize);
+        volatile NvU64 *q = (volatile NvU64 *)kva;
+        q[0] = 0x5A5AA5A5C0FFEE01ull;
+        const NvU64 back = q[0];
+        q[0] = 0;
+        const bool live = (back == 0x5A5AA5A5C0FFEE01ull);
+
+        bool stored = false;
+        IOLockLock(me->fPrezeroLock);
+        if (live && !me->fPrezeroSuspended && gVramPrezero && !OSAddAtomic(0, &me->fStopping)
+            && me->fPrezeroCount < kPrezeroMaxSlots && me->fPrezeroBytes + allocSize <= kPrezeroMaxBytes) {
+            me->fPrezeroGateLock = gateLock;
+            me->fPrezeroSlots[me->fPrezeroCount++] = {allocKms, allocDev, mem, kva, phys, allocSize};
+            me->fPrezeroBytes += allocSize;
+            OSAddAtomic64(1, &gCntPrezeroRefills);
+            OSAddAtomic64(1, &gPrezeroPoolSlots);
+            OSAddAtomic64((SInt64)allocSize, &gPrezeroPoolBytes);
+            prezeroUpdateMax(&gPrezeroMaxSlotsSeen, (SInt64)me->fPrezeroCount);
+            prezeroUpdateMax(&gPrezeroMaxBytesSeen, (SInt64)me->fPrezeroBytes);
+            stored = true;
+        }
+        IOLockUnlock(me->fPrezeroLock);
+
+        if (!stored) {
+            IORecursiveLockLock(gateLock);
+            allocKms->unmapMemory(allocDev, mem, NVKMS_KAPI_MAPPING_TYPE_KERNEL, kva);
+            allocKms->freeMemory(allocDev, mem);
+            OSAddAtomic64(-(SInt64)allocSize, &gVramMappedBytes);
+            IORecursiveLockUnlock(gateLock);
+            break;
+        }
+    }
+
+    IOLockLock(me->fPrezeroLock);
+    me->fPrezeroWorking = false;
+    IOLockWakeup(me->fPrezeroLock, &me->fPrezeroWorking, false);
+    IOLockUnlock(me->fPrezeroLock);
 }
 
 bool NVRMNVDAFramebuffer::vramGrant(struct NVRMVramRequest *r)
@@ -4740,6 +5162,93 @@ bool NVRMNVDAFramebuffer::vramGrant(struct NVRMVramRequest *r)
     NvU64 want = (r->size + 0xFFFFull) & ~0xFFFFull;
     if (!want) return false;
 
+    if (!gVramPrezero) {
+        prezeroDrainUnderGate();
+    } else if (fBarLen >= kPrezeroMinBar1 && want <= kPrezeroMaxBlock && fPrezeroLock) {
+        NVPrezeroSlot hit = {};
+        bool gotHit = false;
+        bool needRefill = false;
+        IOLockLock(fPrezeroLock);
+        if (!fPrezeroSuspended) {
+            const uint64_t tick = ++fPrezeroTick;
+            int bIdx = -1, emptyIdx = -1, oldestIdx = 0;
+            for (unsigned b = 0; b < kPrezeroMaxBuckets; b++) {
+                if (fPrezeroBuckets[b].size == want) { bIdx = (int)b; break; }
+                if (!fPrezeroBuckets[b].size && emptyIdx < 0) emptyIdx = (int)b;
+                if (fPrezeroBuckets[b].stamp < fPrezeroBuckets[oldestIdx].stamp) oldestIdx = (int)b;
+            }
+            const int useIdx = bIdx >= 0 ? bIdx : (emptyIdx >= 0 ? emptyIdx : oldestIdx);
+            fPrezeroBuckets[useIdx].size = want;
+            fPrezeroBuckets[useIdx].stamp = tick;
+
+            unsigned sameAfter = 0;
+            for (unsigned i = 0; i < fPrezeroCount; i++) {
+                if (!gotHit && fPrezeroSlots[i].size == want) {
+                    hit = fPrezeroSlots[i];
+                    fPrezeroSlots[i] = fPrezeroSlots[--fPrezeroCount];
+                    fPrezeroBytes -= hit.size;
+                    OSAddAtomic64(-1, &gPrezeroPoolSlots);
+                    OSAddAtomic64(-(SInt64)hit.size, &gPrezeroPoolBytes);
+                    gotHit = true;
+                    if (i < fPrezeroCount && fPrezeroSlots[i].size == want) sameAfter++;
+                } else if (fPrezeroSlots[i].size == want) {
+                    sameAfter++;
+                }
+            }
+            if (!fPrezeroWorking && sameAfter < kPrezeroPerBucket) {
+                if (fPrezeroCount < kPrezeroMaxSlots && fPrezeroBytes + want <= kPrezeroMaxBytes) {
+                    needRefill = true;
+                } else {
+                    unsigned coldSlots = 0;
+                    NvU64 coldBytes = 0;
+                    prezeroCountColdLocked(&coldSlots, &coldBytes);
+                    if (coldSlots > 0) {
+                        needRefill = true;
+                    } else {
+                        OSAddAtomic64(1, &gCntPrezeroBlocked);
+                        __atomic_store_n(&gLastPrezeroBlockedColdSlots, 0, __ATOMIC_RELAXED);
+                        __atomic_store_n(&gLastPrezeroBlockedColdBytes, 0, __ATOMIC_RELAXED);
+                        OSAddAtomic64(1, &gCntPrezeroBlockedZeroCold);
+                    }
+                }
+            }
+        }
+        IOLockUnlock(fPrezeroLock);
+
+        if (needRefill && fPrezeroCall && !OSAddAtomic(0, &fStopping)) scheduleCall(fPrezeroCall, 0);
+        if (gotHit) {
+            const bool onScanout = hit.phys && fPhys && fSize && hit.phys < (fPhys + fSize) && (hit.phys + hit.size) > fPhys;
+            const bool onConsole = hit.phys && fConsPhys && fConsSize && hit.phys < (fConsPhys + fConsSize) && (hit.phys + hit.size) > fConsPhys;
+            if (onScanout || onConsole) {
+                fKms->unmapMemory(fDev, hit.mem, NVKMS_KAPI_MAPPING_TYPE_KERNEL, hit.kva);
+                fKms->freeMemory(fDev, hit.mem);
+                OSAddAtomic64(-(SInt64)hit.size, &gVramMappedBytes);
+                OSAddAtomic64(1, &gCntPrezeroDrained);
+            } else {
+                const UInt64 allocationCookie = gAllocations.insert(hit.mem, hit.size);
+                if (!allocationCookie) {
+                    fKms->unmapMemory(fDev, hit.mem, NVKMS_KAPI_MAPPING_TYPE_KERNEL, hit.kva);
+                    fKms->freeMemory(fDev, hit.mem);
+                    OSAddAtomic64(-(SInt64)hit.size, &gVramMappedBytes);
+                    OSAddAtomic64(1, &gCntPrezeroDrained);
+                    return false;
+                }
+                r->allocationCookie = allocationCookie;
+                if (fBar1Base && hit.phys >= fBar1Base) nvrmHolesAdd(&gVramHoles, hit.phys - fBar1Base, hit.size);
+                advanceFlipEpoch();
+                r->handle = hit.mem; r->kva = hit.kva; r->phys = (unsigned long long)hit.phys;
+                r->actualSize = (unsigned long long)hit.size;
+                r->mappedTotal = (unsigned long long)(OSAddAtomic64(0, &gVramMappedBytes) + gVramParkedBytes);
+                fVramGrants++;
+                OSAddAtomic64(1, &gCntGrant); OSAddAtomic64((SInt64)hit.size, &gCntGrantBytes);
+                OSAddAtomic64(1, &gCntPrezeroHits);
+                return true;
+            }
+        } else {
+            OSAddAtomic64(1, &gCntPrezeroMisses);
+        }
+    }
+
     const SInt64 budget = (SInt64)nvrmSurfaceBudget(fBarLen, gVramDisplayBytes);
     gVramBudgetBytes = budget;
     // Parked blocks keep their BAR1 mapping (see below), so they count against the budget. On a 256 MB BAR1 (every
@@ -4747,6 +5256,15 @@ bool NVRMNVDAFramebuffer::vramGrant(struct NVRMVramRequest *r)
     SInt64 before = OSAddAtomic64((SInt64)want, &gVramMappedBytes) + gVramParkedBytes;
     if (before + (SInt64)want > budget) {
         OSAddAtomic64(-(SInt64)want, &gVramMappedBytes);
+        if (fPrezeroLock) {
+            const NvU64 deficit = (NvU64)((before + (SInt64)want) - budget);
+            if (prezeroDrainUnderGate(deficit)) {
+                before = OSAddAtomic64((SInt64)want, &gVramMappedBytes) + gVramParkedBytes;
+                if (before + (SInt64)want > budget) OSAddAtomic64(-(SInt64)want, &gVramMappedBytes);
+            }
+        }
+    }
+    if (before + (SInt64)want > budget) {
         // A full 256 MB window is refused thousands of times in a session (one size, retried every frame: 1,413 lines in
         // one user log), and each line costs a kernel log write on the path that is already out of room. Log the first
         // eight, then every 256th with the running count, and say once who holds the window: grants against releases
@@ -4937,6 +5455,7 @@ IOReturn NVRMNVDAFramebuffer::callPlatformFunction(const OSSymbol *functionName,
         invalidateDdc();
         const uintptr_t st = (uintptr_t)param1;
         if (st == 0) {
+            prezeroDrain(true);
             // RM publishes its suspended state and then waits here. Drain
             // a managed copy before NVKMS suspend and the BAR1 transition.
             if (managesScanoutCopy()) {
@@ -4950,8 +5469,18 @@ IOReturn NVRMNVDAFramebuffer::callPlatformFunction(const OSSymbol *functionName,
             fSysSlept = true;                            // the next power-on is a system wake (familyDidWake)
             FBLOG("GPU going to standby: head %u off with it", fHead);
         } else if (st == 1) {
+            if (fPrezeroLock && !OSAddAtomic(0, &fStopping)) {
+                if (prezeroDrain(false)) {
+                    IOLockLock(fPrezeroLock);
+                    if (!OSAddAtomic(0, &fStopping) && fPrezeroCount == 0) {
+                        fPrezeroSuspended = false;
+                    }
+                    IOLockUnlock(fPrezeroLock);
+                }
+            }
             if (fGpuWake) scheduleCall(fGpuWake, 0);
         } else {
+            prezeroDrain(true);
             FBLOG("GPU lost on wake: head %u stays dark (restart needed)", fHead);
         }
         return kIOReturnSuccess;
