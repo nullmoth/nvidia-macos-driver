@@ -94,6 +94,12 @@
   refused. The translator reads the structure's GPU address from the buffer-address table instead of declaring
   an acceleration-structure descriptor that the plugin's storage-buffer layout cannot hold, and the plugin's
   descriptor scan accepts `OpTypeAccelerationStructureKHR`.
+- WindowServer stutters less under heavy desktop load, by akzzc
+  ([#30](https://github.com/HighDelay/nvidia-macos-driver-nvk/issues/30)). NVRMFB keeps a small pool of VRAM blocks
+  for recently requested surface sizes, zeroed off the display lock (`debug.nvrmfb_vram_prezero=0` turns it off).
+  CPU-written surfaces without a cached import are uploaded together through one staging buffer
+  (`NVMTL_SURFIN_STAGE_BATCH=0` opts out), and per-command-buffer upload batching now also runs in WindowServer
+  (`NVMTL_SURFIN_BATCH=0` opts out).
 
 ## Fork integration of upstream 3.3 (unreleased)
 
