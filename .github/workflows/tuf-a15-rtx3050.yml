@@ -160,35 +160,20 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with: { fetch-depth: 0 }
-      - name: Pick Xcode and prepare NVK build tools (preinstalled llvm@18, zero brew source build)
+      - name: Pick Xcode and install prebuilt LLVM 22 + Clang 22 + SPIRV toolchain (conda-forge osx-64)
         run: |
           X=$(ls -d /Applications/Xcode_*.app | sort -V | tail -1); echo "using $X"
           sudo xcode-select -s "$X/Contents/Developer"
           export PATH="/usr/local/bin:$HOME/.cargo/bin:$PATH"
-          LLVM_PREFIX=$(brew --prefix llvm@18)
-          echo "LLVM_PREFIX=$LLVM_PREFIX"
-          "$LLVM_PREFIX/bin/llvm-config" --version
 
-          # Install spirv-tools (~16s, proven fast on macos-15-intel; provides SPIRV-Tools.pc for mesa_clc)
-          HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK=1 brew install spirv-tools
-
-          # Prebuilt universal macOS glslangValidator (Khronos official release, ~2s)
-          mkdir -p "$GITHUB_WORKSPACE/tools-bin"
-          curl -fsSL -o /tmp/glslang.zip https://github.com/KhronosGroup/glslang/releases/download/16.7.0/glslang-16.7.0-macos-universal-release.zip
-          unzip -q -o /tmp/glslang.zip -d "$GITHUB_WORKSPACE/tools-bin"
-          chmod +x "$GITHUB_WORKSPACE/tools-bin/bin/glslangValidator"
-
-          # Build SPIRV-LLVM-Translator matching preinstalled llvm@18 (~2m)
-          git clone -q --depth 1 --branch llvm_release_180 https://github.com/KhronosGroup/SPIRV-LLVM-Translator.git "$GITHUB_WORKSPACE/spirv-src"
-          cmake -G Ninja -S "$GITHUB_WORKSPACE/spirv-src" -B "$GITHUB_WORKSPACE/spirv-build" \
-            -DCMAKE_BUILD_TYPE=Release \
-            -DLLVM_DIR="$LLVM_PREFIX/lib/cmake/llvm" \
-            -DCMAKE_INSTALL_PREFIX="$GITHUB_WORKSPACE/spirv-llvm" \
-            -DCMAKE_INSTALL_RPATH="$LLVM_PREFIX/lib;$GITHUB_WORKSPACE/spirv-llvm/lib" \
-            -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON \
-            -DLLVM_SPIRV_INCLUDE_TESTS=OFF \
-            -DBUILD_SHARED_LIBS=ON
-          ninja -C "$GITHUB_WORKSPACE/spirv-build" -j4 install
+          # Fetch static micromamba (~2s) and install matched prebuilt osx-64 LLVM 22 + Clang 22 + SPIRV-LLVM-Translator + spirv-tools + glslang (~45s)
+          mkdir -p "$GITHUB_WORKSPACE/mm"
+          curl -fsSL https://micro.mamba.pm/api/micromamba/osx-64/latest | tar -xj -C "$GITHUB_WORKSPACE/mm" bin/micromamba
+          MM="$GITHUB_WORKSPACE/mm/bin/micromamba"
+          ENV="$GITHUB_WORKSPACE/nvk-env"
+          "$MM" create -y -p "$ENV" -c conda-forge --override-channels \
+            "llvmdev=22.*" "clangdev=22.*" "libclang=22.*" "libllvmspirv=22.*" "llvm-spirv=22.*" \
+            spirv-tools glslang ninja pkg-config
 
           # Install cbindgen and bindgen via preinstalled Rust/Cargo (~2m)
           cargo install --locked -j4 cbindgen bindgen-cli
@@ -208,11 +193,11 @@ jobs:
           Version: 1.2.12
           Libs: -lz
           EOF
-          export PATH="$GITHUB_WORKSPACE/pyvenv/bin:$GITHUB_WORKSPACE/tools-bin/bin:$LLVM_PREFIX/bin:$GITHUB_WORKSPACE/spirv-llvm/bin:$HOME/.cargo/bin:/usr/local/bin:$PATH"
-          export LIBCLANG_PATH="$LLVM_PREFIX/lib"
-          export DYLD_LIBRARY_PATH="$LLVM_PREFIX/lib:$GITHUB_WORKSPACE/spirv-llvm/lib:$GITHUB_WORKSPACE/tools-bin/lib"
-          SPIRV_TOOLS_PREFIX=$(brew --prefix spirv-tools)
-          export PKG_CONFIG_PATH="$GITHUB_WORKSPACE/spirv-llvm/lib/pkgconfig:$SPIRV_TOOLS_PREFIX/lib/pkgconfig:$LLVM_PREFIX/lib/pkgconfig"
+          export PATH="$GITHUB_WORKSPACE/pyvenv/bin:$ENV/bin:$HOME/.cargo/bin:/usr/local/bin:$PATH"
+          export PKG_CONFIG_PATH="$ENV/lib/pkgconfig"
+          export LIBCLANG_PATH="$ENV/lib"
+          export DYLD_LIBRARY_PATH="$ENV/lib"
+          test -f "$ENV/include/clang/Options/OptionUtils.h"
           for tool in meson ninja glslangValidator llvm-config llvm-spirv rustc cbindgen bindgen; do
             echo "--- $tool ---"
             "$tool" --version
@@ -230,16 +215,13 @@ jobs:
             | tar --strip-components=1 -xz -C "$GITHUB_WORKSPACE/ogkm-610"
       - name: Build nitro-perf libvulkan_nouveau.dylib
         run: |
-          export PATH="/usr/local/bin:$HOME/.cargo/bin:$PATH"
-          LLVM_PREFIX=$(brew --prefix llvm@18)
-          SPIRV_PREFIX="$GITHUB_WORKSPACE/spirv-llvm"
-          SPIRV_TOOLS_PREFIX=$(brew --prefix spirv-tools)
-          GLSLANG_PREFIX="$GITHUB_WORKSPACE/tools-bin"
+          ENV="$GITHUB_WORKSPACE/nvk-env"
           SDK=$(xcrun --sdk macosx --show-sdk-path)
-          export NVK_PATH="$GITHUB_WORKSPACE/pyvenv/bin:$GLSLANG_PREFIX/bin:$LLVM_PREFIX/bin:$SPIRV_PREFIX/bin:$SPIRV_TOOLS_PREFIX/bin:$HOME/.cargo/bin:/usr/local/bin"
-          export PKG_CONFIG_PATH="$SPIRV_PREFIX/lib/pkgconfig:$SPIRV_TOOLS_PREFIX/lib/pkgconfig:$LLVM_PREFIX/lib/pkgconfig"
-          export LIBCLANG_PATH="$LLVM_PREFIX/lib"
-          export DYLD_LIBRARY_PATH="$LLVM_PREFIX/lib:$SPIRV_PREFIX/lib:$SPIRV_TOOLS_PREFIX/lib:$GLSLANG_PREFIX/lib"
+          export PATH="$ENV/bin:$HOME/.cargo/bin:/usr/local/bin:$PATH"
+          export NVK_PATH="$GITHUB_WORKSPACE/pyvenv/bin:$ENV/bin:$HOME/.cargo/bin:/usr/local/bin"
+          export PKG_CONFIG_PATH="$ENV/lib/pkgconfig"
+          export LIBCLANG_PATH="$ENV/lib"
+          export DYLD_LIBRARY_PATH="$ENV/lib"
           export NVK_SYSROOT="$GITHUB_WORKSPACE/sysroot"
           export BINDGEN_EXTRA_CLANG_ARGS="-isysroot $SDK"
           export NVK_EXTRA_PATCHES="nvk-upstream-nak nvk-loq-ada-perf nvk-nitro-perf"
@@ -253,7 +235,7 @@ jobs:
           fi
           D="$GITHUB_WORKSPACE/out/libvulkan_nouveau.dylib"
           codesign -f -s - "$D"
-          otool -L "$D" | grep -qE '/usr/local/|/opt/homebrew/' && { echo "STOP: Homebrew dep"; exit 5; } || true
+          otool -L "$D" | grep -qE '/usr/local/|/opt/homebrew/|nvk-env' && { echo "STOP: external dep"; exit 5; } || true
           file "$D" | grep -q "x86_64"
           vtool -show-build "$D" | grep -q "minos 15.0"
           shasum -a 256 "$D"
