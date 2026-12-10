@@ -1,0 +1,162 @@
+--- a/src/nouveau/vulkan/nvkmd/nvrm/nvkmd_nvrm.h
++++ b/src/nouveau/vulkan/nvkmd/nvrm/nvkmd_nvrm.h
+@@ -282,6 +282,8 @@
+                                  struct vk_object_base *log_obj);
+ void nvkmd_nvrm_wait_backoff(int64_t waited_ns);
+ bool nvkmd_nvrm_event_wait_on(void);
++bool nvkmd_nvrm_is_compressed_kind(uint8_t pte_kind);
++bool nvkmd_nvrm_fill_compressed_kind(NV_MEMORY_ALLOCATION_PARAMS *params, uint8_t pte_kind, bool is_physical);
+ /* b73: sleep on the first pending GRAPHICS head's completion event (<= 2 ms); falls back to the backoff */
+ void nvkmd_nvrm_wait_block(int64_t waited_ns, unsigned n, const uint32_t *slot, const uint32_t *gen, const uint64_t *want);
+ int64_t nvrm_xnu_wait_event(int fd, uint32_t seen, uint32_t timeout_us);
+--- a/src/nouveau/vulkan/nvkmd/nvrm/nvkmd_nvrm_mem.c
++++ b/src/nouveau/vulkan/nvkmd/nvrm/nvkmd_nvrm_mem.c
+@@ -282,25 +282,19 @@
+ 	/* nvk-compress — NVIDIA 610's physical recipe for a GB206 render target (rtsurf/nvtrace):
+ 	 * attr COMPR_REQUIRED + FORMAT_BLOCK_LINEAR, attr2 ZBC_PREFER_ZBC + GPU_CACHEABLE_YES, format = kind 0x8.
+ 	 * Compressed memory is VRAM only; a system-memory request refuses here and the caller falls back. */
+-	if (pte_kind == 0x8 /* NV_MMU_PTE_KIND_GENERIC_MEMORY_COMPRESSIBLE */) {
++	if (nvkmd_nvrm_is_compressed_kind(pte_kind)) {
+ 		if (isSystemMem)
+ 			return vk_errorf(log_obj, VK_ERROR_OUT_OF_DEVICE_MEMORY,
+ 			                 "nvk-compress: compressible kind %#x refused in system memory", pte_kind);
+-		params.attr &= ~(0x3u << 12);   /* NVOS32_ATTR_COMPR 13:12 */
+-		params.attr |= DRF_DEF(OS32, _ATTR, _COMPR, _REQUIRED);
+-		params.attr &= ~(0x3u << 16);   /* NVOS32_ATTR_FORMAT 17:16 */
+-		params.attr |= DRF_DEF(OS32, _ATTR, _FORMAT, _BLOCK_LINEAR);
+-		params.attr2 &= ~0x3u;          /* NVOS32_ATTR2_ZBC 1:0 */
+-		params.attr2 |= DRF_DEF(OS32, _ATTR2, _ZBC, _PREFER_ZBC);
+-		params.attr2 &= ~(0x3u << 2);   /* NVOS32_ATTR2_GPU_CACHEABLE 3:2 */
+-		params.attr2 |= DRF_DEF(OS32, _ATTR2, _GPU_CACHEABLE, _YES);
+-		params.format = pte_kind;
++		if (!nvkmd_nvrm_fill_compressed_kind(&params, pte_kind, true))
++			return vk_errorf(log_obj, VK_ERROR_OUT_OF_DEVICE_MEMORY,
++			                 "nvk-compress: compressible kind %#x disabled", pte_kind);
+ 	}
+ 
+ 	NvHandle hMemoryPhys = 0;
+    const NV_MEMORY_ALLOCATION_PARAMS params_in = params;
+    NV_STATUS nvRes = nvRmApiAlloc(&rm, pdev->hDevice, &hMemoryPhys, hClass, &params);
+-   if (nvRes == NV_ERR_NO_MEMORY && !isSystemMem && pte_kind != 0x8) {
++   if (nvRes == NV_ERR_NO_MEMORY && !isSystemMem && !nvkmd_nvrm_is_compressed_kind(pte_kind)) {
+       if (nvkmd_nvrm_reap_deferred_count() > 0) {
+          hMemoryPhys = 0;
+          params = params_in;
+--- a/src/nouveau/vulkan/nvkmd/nvrm/nvkmd_nvrm_va.c
++++ b/src/nouveau/vulkan/nvkmd/nvrm/nvkmd_nvrm_va.c
+@@ -14,6 +14,94 @@
+ #include <stdio.h>
+ 
+ #include "class/cl50a0.h" // NV50_MEMORY_VIRTUAL
++#include "../../nvmtl_cfg.h"
++
++static bool
++nvkmd_nvrm_depth_compr_enabled(void)
++{
++   static int on = -1;
++   if (on < 0) {
++      const char *e = nvmtl_cfg_getenv("NVK_NVRM_DEPTH_COMPR");
++      on = !(e && e[0] == '0');
++   }
++   return on != 0;
++}
++
++bool
++nvkmd_nvrm_is_compressed_kind(uint8_t pte_kind)
++{
++   return pte_kind >= 0x8 && pte_kind <= 0xE;
++}
++
++bool
++nvkmd_nvrm_fill_compressed_kind(NV_MEMORY_ALLOCATION_PARAMS *params, uint8_t pte_kind, bool is_physical)
++{
++   if (pte_kind != 0x8 && !nvkmd_nvrm_depth_compr_enabled())
++      return false;
++
++   params->attr &= ~((0x7u << 0) | (0x3u << 12) | (0x3u << 16) | (0x1u << 18) | (0x7u << 19));
++   switch (pte_kind) {
++   case 0x8:
++      params->type = NVOS32_TYPE_IMAGE;
++      params->attr |= DRF_DEF(OS32, _ATTR, _FORMAT, _BLOCK_LINEAR);
++      params->attr |= DRF_DEF(OS32, _ATTR, _COMPR, _REQUIRED);
++      break;
++   case 0x9:
++      params->type = NVOS32_TYPE_IMAGE;
++      params->attr |= DRF_DEF(OS32, _ATTR, _FORMAT, _BLOCK_LINEAR);
++      params->attr |= DRF_DEF(OS32, _ATTR, _COMPR, _DISABLE_PLC_ANY);
++      break;
++   case 0xA:
++      params->type = NVOS32_TYPE_STENCIL;
++      params->attr |= DRF_DEF(OS32, _ATTR, _DEPTH, _8);
++      params->attr |= DRF_DEF(OS32, _ATTR, _FORMAT, _BLOCK_LINEAR);
++      params->attr |= DRF_DEF(OS32, _ATTR, _Z_TYPE, _FIXED);
++      params->attr |= DRF_DEF(OS32, _ATTR, _ZS_PACKING, _S8);
++      params->attr |= DRF_DEF(OS32, _ATTR, _COMPR, _REQUIRED);
++      break;
++   case 0xB:
++      params->type = NVOS32_TYPE_DEPTH;
++      params->attr |= DRF_DEF(OS32, _ATTR, _DEPTH, _16);
++      params->attr |= DRF_DEF(OS32, _ATTR, _FORMAT, _BLOCK_LINEAR);
++      params->attr |= DRF_DEF(OS32, _ATTR, _Z_TYPE, _FIXED);
++      params->attr |= DRF_DEF(OS32, _ATTR, _ZS_PACKING, _Z16);
++      params->attr |= DRF_DEF(OS32, _ATTR, _COMPR, _REQUIRED);
++      break;
++   case 0xC:
++      params->type = NVOS32_TYPE_STENCIL;
++      params->attr |= DRF_DEF(OS32, _ATTR, _DEPTH, _32);
++      params->attr |= DRF_DEF(OS32, _ATTR, _FORMAT, _BLOCK_LINEAR);
++      params->attr |= DRF_DEF(OS32, _ATTR, _Z_TYPE, _FIXED);
++      params->attr |= DRF_DEF(OS32, _ATTR, _ZS_PACKING, _S8Z24);
++      params->attr |= DRF_DEF(OS32, _ATTR, _COMPR, _REQUIRED);
++      break;
++   case 0xD:
++      params->type = NVOS32_TYPE_DEPTH;
++      params->attr |= DRF_DEF(OS32, _ATTR, _DEPTH, _64);
++      params->attr |= DRF_DEF(OS32, _ATTR, _FORMAT, _BLOCK_LINEAR);
++      params->attr |= DRF_DEF(OS32, _ATTR, _Z_TYPE, _FLOAT);
++      params->attr |= DRF_DEF(OS32, _ATTR, _ZS_PACKING, _Z32_X24S8);
++      params->attr |= DRF_DEF(OS32, _ATTR, _COMPR, _REQUIRED);
++      break;
++   case 0xE:
++      params->type = NVOS32_TYPE_STENCIL;
++      params->attr |= DRF_DEF(OS32, _ATTR, _DEPTH, _32);
++      params->attr |= DRF_DEF(OS32, _ATTR, _FORMAT, _BLOCK_LINEAR);
++      params->attr |= DRF_DEF(OS32, _ATTR, _Z_TYPE, _FIXED);
++      params->attr |= DRF_DEF(OS32, _ATTR, _ZS_PACKING, _Z24S8);
++      params->attr |= DRF_DEF(OS32, _ATTR, _COMPR, _REQUIRED);
++      break;
++   default:
++      return false;
++   }
++   if (is_physical) {
++      params->attr2 &= ~((0x3u << 0) | (0x3u << 2));
++      params->attr2 |= DRF_DEF(OS32, _ATTR2, _ZBC, _PREFER_ZBC);
++      params->attr2 |= DRF_DEF(OS32, _ATTR2, _GPU_CACHEABLE, _YES);
++   }
++   params->format = pte_kind;
++   return true;
++}
+ 
+ 
+ VkResult
+@@ -102,11 +190,15 @@
+ 			params.attr |= DRF_DEF(OS32, _ATTR, _ZS_PACKING, _Z24S8);
+ 			params.attr |= DRF_DEF(OS32, _ATTR, _COMPR, _NONE);
+ 			break;
+-		case 0x8:   /* nvk-compress: NVIDIA's virtual recipe for kind 0x8 (rtsurf) */
+-			params.type = NVOS32_TYPE_IMAGE;
+-			params.attr |= DRF_DEF(OS32, _ATTR, _FORMAT, _BLOCK_LINEAR);
+-			params.attr |= DRF_DEF(OS32, _ATTR, _COMPR, _REQUIRED);
+-			params.format = pte_kind;
++		case 0x8:
++		case 0x9:
++		case 0xA:
++		case 0xB:
++		case 0xC:
++		case 0xD:
++		case 0xE:
++			if (!nvkmd_nvrm_fill_compressed_kind(&params, pte_kind, false))
++				return vk_errorf(log_obj, VK_ERROR_OUT_OF_DEVICE_MEMORY, "NV50_MEMORY_VIRTUAL: compressed pte_kind %#x disabled", pte_kind);
+ 			break;
+ 		case 0:
+ 		case 0x6:
