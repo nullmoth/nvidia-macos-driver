@@ -8,10 +8,11 @@
  #include "ctrl/ctrl0080/ctrl0080gpu.h" // NV0080_CTRL_CMD_GPU_GET_CLASSLIST_V2
  #include "ctrl/ctrl2080/ctrl2080gr.h" // NV2080_CTRL_CMD_GR_GET_GPC_MASK
  #include "ctrl/ctrl2080/ctrl2080mc.h" // NV2080_CTRL_CMD_MC_GET_ARCH_INFO
-@@ -433,8 +434,64 @@
+@@ -432,6 +433,62 @@
+    } else {
        info->max_smem_per_wg_kB =
           info->sm_smem_sizes_kB[info->sm_smem_size_count - 1];
-    }
++   }
 +}
 +
 +static bool
@@ -21,8 +22,8 @@
 +      return false;
 +   const char *e = nvmtl_cfg_getenv("NVK_NVRM_ZCULL");
 +   return !(e && e[0] == '0');
- }
- 
++}
++
 +static void
 +nvkmd_nvrm_init_zcull_info(struct nvkmd_nvrm_pdev *pdev, struct NvRmApi *rm)
 +{
@@ -67,13 +68,16 @@
 +      fprintf(stderr, "nvrm: zcull info ON (aliquots %u, subregions %u, align %ux%u, ctxsw %u B)\n",
 +              zi.aliquotTotal, zi.subregionCount, zi.subregionWidthAlignPixels,
 +              zi.subregionHeightAlignPixels, zp.size);
-+   }
-+}
-+
- static VkResult   /* only nvkmd_nvrm_enum_pdev below calls it (26.3 builds with -Werror=missing-prototypes) */
- nvkmd_nvrm_create_pdev(struct vk_object_base *log_obj,
-                        enum nvk_debug debug_flags,
-@@ -586,7 +643,7 @@
+    }
+ }
+ 
+@@ -581,12 +638,11 @@
+    pdev->base.dev_info.nc_atom_size_B = util_cache_granularity();
+    /* Not yet over NVRM (each one a logged gap, off = the live driver's behaviour):
+     * - video: NVK's NVDEC decode (needs an NVDEC channel class from RM; our VideoToolbox path is separate)
+-    * - transfer queue: a copy-engine-only queue family (ctx->ceOnly exists; needs its own gate)
+-    * - zcull: RM has NV2080_CTRL_CMD_GR_GET_ZCULL_INFO + a ctxsw zcull bind; NVIDIA's driver uses it */
++    * - transfer queue: a copy-engine-only queue family (ctx->ceOnly exists; needs its own gate) */
     pdev->base.dev_info.cls_vdec = 0;
     pdev->base.dev_info.has_video = false;
     pdev->base.dev_info.has_transfer_queue = false;
