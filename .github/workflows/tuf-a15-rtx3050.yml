@@ -181,6 +181,8 @@ jobs:
             -DCMAKE_BUILD_TYPE=Release \
             -DLLVM_DIR="$LLVM_PREFIX/lib/cmake/llvm" \
             -DCMAKE_INSTALL_PREFIX="$GITHUB_WORKSPACE/spirv-llvm" \
+            -DCMAKE_INSTALL_RPATH="$LLVM_PREFIX/lib;$GITHUB_WORKSPACE/spirv-llvm/lib" \
+            -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON \
             -DLLVM_SPIRV_INCLUDE_TESTS=OFF \
             -DBUILD_SHARED_LIBS=ON
           ninja -C "$GITHUB_WORKSPACE/spirv-build" -j4 install
@@ -204,7 +206,12 @@ jobs:
           Libs: -lz
           EOF
           export PATH="$GITHUB_WORKSPACE/pyvenv/bin:$GITHUB_WORKSPACE/tools-bin/bin:$LLVM_PREFIX/bin:$GITHUB_WORKSPACE/spirv-llvm/bin:$HOME/.cargo/bin:/usr/local/bin:$PATH"
-          meson --version; ninja --version; glslangValidator --version; llvm-config --version; llvm-spirv --version; rustc --version; cbindgen --version; bindgen --version
+          export LIBCLANG_PATH="$LLVM_PREFIX/lib"
+          export DYLD_LIBRARY_PATH="$LLVM_PREFIX/lib:$GITHUB_WORKSPACE/spirv-llvm/lib:$GITHUB_WORKSPACE/tools-bin/lib"
+          for tool in meson ninja glslangValidator llvm-config llvm-spirv rustc cbindgen bindgen; do
+            echo "--- $tool ---"
+            "$tool" --version
+          done
       - name: Fetch Mesa base and open-gpu-kernel-modules 610.57.04
         run: |
           BASE=$(cat nvk/MESA_BASE)
@@ -225,7 +232,7 @@ jobs:
           export NVK_PATH="$GITHUB_WORKSPACE/pyvenv/bin:$GLSLANG_PREFIX/bin:$LLVM_PREFIX/bin:$SPIRV_PREFIX/bin:$HOME/.cargo/bin:/usr/local/bin"
           export PKG_CONFIG_PATH="$SPIRV_PREFIX/lib/pkgconfig:$LLVM_PREFIX/lib/pkgconfig"
           export LIBCLANG_PATH="$LLVM_PREFIX/lib"
-          export DYLD_LIBRARY_PATH="$LLVM_PREFIX/lib:$SPIRV_PREFIX/lib"
+          export DYLD_LIBRARY_PATH="$LLVM_PREFIX/lib:$SPIRV_PREFIX/lib:$GLSLANG_PREFIX/lib"
           export NVK_SYSROOT="$GITHUB_WORKSPACE/sysroot"
           export BINDGEN_EXTRA_CLANG_ARGS="-isysroot $SDK"
           export NVK_EXTRA_PATCHES="nvk-upstream-nak nvk-loq-ada-perf nvk-nitro-perf"
