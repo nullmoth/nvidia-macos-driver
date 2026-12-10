@@ -38,6 +38,18 @@ int main(void) {
   /* hard ceiling, 8 GiB RAM = 2097152 pages: an unprivileged total stops at 3/4 (1572864); root is never stopped */
   printf("hard-user-at %d hard-user-over %d hard-root-over %d\n", nvrm_pin_hard_admit(1572864, 8 * GIB, 0),
          nvrm_pin_hard_admit(1572865, 8 * GIB, 0), nvrm_pin_hard_admit(2097152, 8 * GIB, 1));
+  printf("syscap2g %llu syscap24g %llu syscap-ovr %llu\n",
+         (unsigned long long)nvrm_sysmem_cap_pages(2 * GIB, 0),
+         (unsigned long long)nvrm_sysmem_cap_pages(24 * GIB, 0),
+         (unsigned long long)nvrm_sysmem_cap_pages(24 * GIB, 4096));
+  uint64_t scap = nvrm_sysmem_cap_pages(24 * GIB, 0), slive = 0;
+  while (nvrm_sysmem_admit(slive, 2048, scap, 0)) { slive += 2048; }
+  printf("sys-user-stops-at %llu of %llu (3/4 = %llu)\n",
+         (unsigned long long)slive, (unsigned long long)scap, (unsigned long long)(scap - scap / 4));
+  printf("sys-priv-admitted %d\n", nvrm_sysmem_admit(slive, 2048, scap, 1));
+  slive -= 2048;
+  printf("sys-after-free-user %d\n", nvrm_sysmem_admit(slive, 2048, scap, 0));
+  printf("sys-overflow %d\n", nvrm_sysmem_admit(~(uint64_t)0 - 5, 100, scap, 1));
   return 0; }
 '''
 
@@ -61,6 +73,11 @@ class CallerPolicy(unittest.TestCase):
         self.assertIn("huge-add 0 overflow-add 0", out)
         # the ceiling nvrmpincap cannot switch off: an ordinary process cannot wire past 3/4 of RAM
         self.assertIn("hard-user-at 1 hard-user-over 0 hard-root-over 1", out)
+        self.assertIn("syscap2g 262144 syscap24g 2097152 syscap-ovr 1048576", out)
+        self.assertIn("sys-user-stops-at 1572864 of 2097152 (3/4 = 1572864)", out)
+        self.assertIn("sys-priv-admitted 1", out)
+        self.assertIn("sys-after-free-user 1", out)
+        self.assertIn("sys-overflow 0", out)
 
 
 if __name__ == "__main__":

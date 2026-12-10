@@ -1,0 +1,88 @@
+--- a/src/nouveau/vulkan/nvkmd/nvrm/nvkmd_nvrm_pdev.c
++++ b/src/nouveau/vulkan/nvkmd/nvrm/nvkmd_nvrm_pdev.c
+@@ -99,6 +99,7 @@
+ 
+ #include "ctrl/ctrl0000/ctrl0000gpu.h" // NV0000_CTRL_CMD_GPU_GET_ID_INFO_V2
+ #include "ctrl/ctrl0080/ctrl0080gr.h" // NV0080_CTRL_GR_GET_INFO_V2
++#include "ctrl/ctrl0080/ctrl0080fifo.h"
+ #include "ctrl/ctrl0080/ctrl0080gpu.h" // NV0080_CTRL_CMD_GPU_GET_CLASSLIST_V2
+ #include "ctrl/ctrl2080/ctrl2080gr.h" // NV2080_CTRL_CMD_GR_GET_GPC_MASK
+ #include "ctrl/ctrl2080/ctrl2080mc.h" // NV2080_CTRL_CMD_MC_GET_ARCH_INFO
+@@ -432,6 +433,62 @@
+    } else {
+       info->max_smem_per_wg_kB =
+          info->sm_smem_sizes_kB[info->sm_smem_size_count - 1];
++   }
++}
++
++static bool
++nvkmd_nvrm_zcull_enabled(void)
++{
++   if (!nvrm610_on("ZCULL"))
++      return false;
++   const char *e = nvmtl_cfg_getenv("NVK_NVRM_ZCULL");
++   return !(e && e[0] == '0');
++}
++
++static void
++nvkmd_nvrm_init_zcull_info(struct nvkmd_nvrm_pdev *pdev, struct NvRmApi *rm)
++{
++   pdev->base.dev_info.has_zcull_info = false;
++   if (!nvkmd_nvrm_zcull_enabled())
++      return;
++
++   NV2080_CTRL_GR_GET_ZCULL_INFO_PARAMS zi = { 0 };
++   if (nvRmApiControl(rm, pdev->hSubdevice, NV2080_CTRL_CMD_GR_GET_ZCULL_INFO, &zi, sizeof zi) != NV_OK)
++      return;
++
++   NV0080_CTRL_FIFO_GET_ENGINE_CONTEXT_PROPERTIES_PARAMS zp = {
++      .engineId = NV0080_CTRL_FIFO_GET_ENGINE_CONTEXT_PROPERTIES_ENGINE_ID_GRAPHICS_ZCULL,
++   };
++   if (nvRmApiControl(rm, pdev->hDevice, NV0080_CTRL_CMD_FIFO_GET_ENGINE_CONTEXT_PROPERTIES, &zp, sizeof zp) != NV_OK)
++      return;
++
++   if (!zi.widthAlignPixels || !zi.heightAlignPixels ||
++       !zi.subregionWidthAlignPixels || !zi.subregionHeightAlignPixels ||
++       !zi.pixelSquaresByAliquots || !zi.aliquotTotal ||
++       !zi.zcullRegionByteMultiplier ||
++       !zi.subregionCount || zi.subregionCount > 16 ||
++       !zp.size || !zp.alignment)
++      return;
++
++   pdev->base.dev_info.zcull_info = (struct nv_zcull_device_info) {
++      .width_align_pixels = zi.widthAlignPixels,
++      .height_align_pixels = zi.heightAlignPixels,
++      .pixel_squares_by_aliquots = zi.pixelSquaresByAliquots,
++      .aliquot_total = zi.aliquotTotal,
++      .zcull_region_byte_multiplier = zi.zcullRegionByteMultiplier,
++      .zcull_region_header_size = zi.zcullRegionHeaderSize,
++      .zcull_subregion_header_size = zi.zcullSubregionHeaderSize,
++      .subregion_count = zi.subregionCount,
++      .subregion_width_align_pixels = zi.subregionWidthAlignPixels,
++      .subregion_height_align_pixels = zi.subregionHeightAlignPixels,
++      .ctxsw_size = zp.size,
++      .ctxsw_align = zp.alignment,
++   };
++   pdev->base.dev_info.has_zcull_info = true;
++   if (nvkmd_nvrm_diag_on() || nvmtl_cfg_getenv("NVRM_XNU_TRACE")) {
++      fprintf(stderr, "nvrm: zcull info ON (aliquots %u, subregions %u, align %ux%u, ctxsw %u B)\n",
++              zi.aliquotTotal, zi.subregionCount, zi.subregionWidthAlignPixels,
++              zi.subregionHeightAlignPixels, zp.size);
+    }
+ }
+ 
+@@ -581,12 +638,11 @@
+    pdev->base.dev_info.nc_atom_size_B = util_cache_granularity();
+    /* Not yet over NVRM (each one a logged gap, off = the live driver's behaviour):
+     * - video: NVK's NVDEC decode (needs an NVDEC channel class from RM; our VideoToolbox path is separate)
+-    * - transfer queue: a copy-engine-only queue family (ctx->ceOnly exists; needs its own gate)
+-    * - zcull: RM has NV2080_CTRL_CMD_GR_GET_ZCULL_INFO + a ctxsw zcull bind; NVIDIA's driver uses it */
++    * - transfer queue: a copy-engine-only queue family (ctx->ceOnly exists; needs its own gate) */
+    pdev->base.dev_info.cls_vdec = 0;
+    pdev->base.dev_info.has_video = false;
+    pdev->base.dev_info.has_transfer_queue = false;
+-   pdev->base.dev_info.has_zcull_info = false;
++   nvkmd_nvrm_init_zcull_info(pdev, &rm);
+ 
+    /* The resource manager's names are 64-byte fields with no guaranteed terminator, and chipset_name holds 16:
+     * copy at most what fits and what the source holds, always terminated. */
