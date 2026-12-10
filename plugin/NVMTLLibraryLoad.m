@@ -1372,7 +1372,13 @@ static void nvmtl_pre_run(void *ctx) {
 }
 void nvmtl_pretranslate_library(NVMTLLibrary *lib) {
     const char *on = getenv("NVMTL_PRETRANSLATE");
-    if (!on || strcmp(on, "1") || !lib || !lib->_fns.count || !lib->_airs || !nvmtl_xlate_ready()) return;
+    if (!on || (strcmp(on, "1") && on[0] != 'a' && on[0] != 'A')) return;
+    const char *me = getprogname();
+    if (me && !strcmp(me, "WindowServer")) {
+        const char *ws = getenv("NVMTL_WS_PRETRANSLATE");
+        if (strcmp(on, "1") || !(ws && ws[0] == '1')) return;
+    }
+    if (!lib || !lib->_fns.count || !lib->_airs || !nvmtl_xlate_ready()) return;
     unsigned long n = 0;
     for (NSString *name in lib->_fns) {
         nvmtl_pre_job *j = malloc(sizeof *j); if (!j) break;

@@ -106,4 +106,17 @@ static inline int nvmtl_swc_wants(int enabled, int storage_is_shared, size_t len
 {
     return enabled && storage_is_shared && len >= lo && len <= hi;
 }
+static inline int nvmtl_shared_vram_enabled(const char *env, const char *ws_env, const char *proc)
+{
+    if (!env || !*env)
+        return 0;
+    const int is_ws = proc && !strcmp(proc, "WindowServer");
+    if (env[0] == 'a' || env[0] == 'A')
+        return !is_ws;
+    if (env[0] != '1')
+        return 0;
+    if (is_ws)
+        return ws_env && ws_env[0] == '1';
+    return 1;
+}
 #endif

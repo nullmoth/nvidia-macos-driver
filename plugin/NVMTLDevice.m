@@ -1241,7 +1241,7 @@ static int nvmtl_shared_vram_wants(NSUInteger len) {
     static int on = -1; static size_t lo = 4096, hi = (size_t)64 << 20;
     if (on < 0) {
         const char *e = getenv("NVMTL_SHARED_VRAM"), *a = getenv("NVMTL_SHARED_VRAM_MIN"), *z = getenv("NVMTL_SHARED_VRAM_MAX");
-        on = e && e[0] == '1';
+        on = nvmtl_shared_vram_enabled(e, getenv("NVMTL_WS_SHARED_VRAM"), getprogname());
         if (a && *a) lo = (size_t)strtoull(a, NULL, 0);
         if (z && *z) hi = (size_t)strtoull(z, NULL, 0);
         nvlog("buffers: Shared buffers of %zu..%zu bytes %s (NVMTL_SHARED_VRAM=%s)", lo, hi, on ? "get a VRAM working copy" : "stay in system memory", e ? e : "unset");
