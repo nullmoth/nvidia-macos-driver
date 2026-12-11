@@ -89,8 +89,9 @@ typedef struct {
     double tIn, tEngine, tPool, tCopy, tEmit, tOut, tLast;   // ms: inside decodeFrame, engine wait, pool, untile, emit; between calls
     uint8_t *tmp; size_t tmpCap;    // a non-contiguous sample, flattened
     // asynchronous output (T8.09): pictures waiting for the output thread (copy, emit, release), in decode order
-    struct OutJob { VTVideoDecoderFrame frame; OSStatus res; VTDecodeInfoFlags fl; CVPixelBufferRef pb; int surf, rel; unsigned w, h, cx, cy, usCopy, usEmit; } q[4];
+    struct OutJob { VTVideoDecoderFrame frame; OSStatus res; VTDecodeInfoFlags fl; CVPixelBufferRef pb; int surf, rel; unsigned w, h, cx, cy, usCopy, usUntile, usEmit; } q[4];
     unsigned qh, qt; bool async, thrOn, stop; pthread_t thr; pthread_cond_t cv;
+    double producerBlockedMs;       // first full-queue wait while the current output can use parallel untile
 } DState;
 typedef struct OutJob OutJob;
 
@@ -564,7 +565,7 @@ static OSStatus output_buffer(DState *s, unsigned w, unsigned h, CVPixelBufferRe
 // asynchronous decompression (kVTDecodeFrame_EnableAsynchronousDecompression: AVFoundation) get that from an output
 // thread while the engine decodes the next picture; synchronous ones (ffmpeg) inside decodeFrame. Every frame of an
 // asynchronous run goes through the queue (errors and dropped frames too), so they come out in decode order.
-static void out_copy(DState *s, OutJob *j)
+static void out_copy(DState *s, OutJob *j, bool parallel)
 {
     if (!j->pb || j->surf < 0 || j->res) return;
     const double tc = nowms();
@@ -574,7 +575,8 @@ static void out_copy(DState *s, OutJob *j)
     const size_t ys = CVPixelBufferGetBytesPerRowOfPlane(pb, 0), uvs = CVPixelBufferGetBytesPerRowOfPlane(pb, 1);
     if (s->codec == CODEC_VP9) vp9dec_read_nv12(s->vp9, j->surf, y, ys, uv, uvs, j->w, j->h);
     else if (s->codec == CODEC_AV1) av1dec_read_nv12(s->av1, j->surf, y, ys, uv, uvs, j->w, j->h);
-    else if (s->codec == kCMVideoCodecType_HEVC) hevcdec_read_nv12(s->hevc, j->surf, y, ys, uv, uvs, j->w, j->h, j->cx, j->cy);
+    else if (s->codec == kCMVideoCodecType_HEVC)
+        j->usUntile = hevcdec_read_nv12(s->hevc, j->surf, y, ys, uv, uvs, j->w, j->h, j->cx, j->cy, parallel);
     else if (is_mpeg12(s->codec)) mpeg2dec_read_nv12(s->m2, j->surf, y, ys, uv, uvs, j->w, j->h);
     else if (s->codec == kCMVideoCodecType_MPEG4Video) mpeg4dec_read_nv12(s->m4, j->surf, y, ys, uv, uvs, j->w, j->h);
     else h264dec_read_nv12(&s->dec, j->surf, y, ys, uv, uvs, j->w, j->h);
@@ -602,18 +604,32 @@ static void out_emit(DState *s, OutJob *j)
     j->pb = NULL; j->usEmit = (unsigned)((nowms() - te) * 1000);
 }
 
+enum { MAIN10_UNTILE_BUDGET_US = 4000, MAIN10_PARALLEL_RETRY_FRAMES = 8 };
+
 static void *out_thread(void *arg)
 {
     DState *s = arg;
     pthread_mutex_lock(&s->lock);
+    unsigned parallelFrames = 0;
     for (;;) {
         while (s->qh == s->qt && !s->stop) pthread_cond_wait(&s->cv, &s->lock);
         if (s->qh == s->qt) break;
         OutJob j = s->q[s->qh % 4];
+        const bool parallel = parallelFrames != 0;
         pthread_mutex_unlock(&s->lock);
         const bool copied = j.pb && j.surf >= 0 && !j.res;
-        out_copy(s, &j); out_emit(s, &j);
+        out_copy(s, &j, parallel);
+        const bool slowSerial = !parallel && j.usUntile > MAIN10_UNTILE_BUDGET_US;
+        const double copiedAt = slowSerial ? nowms() : 0;
+        out_emit(s, &j);
         pthread_mutex_lock(&s->lock);
+        // The queue contains this frame until release, so a second entry is ordinary prefetch.
+        // Retry with two workers only when a slow serial untile held back the producer too.
+        const bool retry = slowSerial && s->producerBlockedMs &&
+                           (copiedAt - s->producerBlockedMs) * 1000 >= MAIN10_UNTILE_BUDGET_US;
+        s->producerBlockedMs = 0;
+        if (parallel) parallelFrames--;
+        else if (retry) parallelFrames = MAIN10_PARALLEL_RETRY_FRAMES;
         out_release(s, &j);
         if (copied) s->tCopy += j.usCopy / 1000.0;
         s->tEmit += j.usEmit / 1000.0;
@@ -632,7 +648,12 @@ static void out_deliver(DState *s, OutJob *j)
     if (s->async) {
         if (!s->thrOn) { s->stop = false; s->thrOn = pthread_create(&s->thr, NULL, out_thread, s) == 0; }
         if (s->thrOn) {
-            while (s->qt - s->qh >= 2) pthread_cond_wait(&s->cv, &s->lock);   // at most two pictures waiting
+            while (s->qt - s->qh >= 2) {   // at most two pictures waiting
+                if (!s->producerBlockedMs && s->codec == kCMVideoCodecType_HEVC && s->hevc->bit_depth == 10 &&
+                    s->hevc->chroma_format == 1 && j->w == 3840 && j->h == 2160 && !j->cx && !j->cy)
+                    s->producerBlockedMs = nowms();
+                pthread_cond_wait(&s->cv, &s->lock);
+            }
             s->q[s->qt % 4] = *j; s->qt++;
             pthread_cond_broadcast(&s->cv);
             return;
@@ -640,7 +661,7 @@ static void out_deliver(DState *s, OutJob *j)
     }
     out_drain(s);
     const bool copied = j->pb && j->surf >= 0 && !j->res;
-    out_copy(s, j); out_release(s, j); out_emit(s, j);
+    out_copy(s, j, true); out_release(s, j); out_emit(s, j);
     if (copied) s->tCopy += j->usCopy / 1000.0;
     s->tEmit += j->usEmit / 1000.0;
 }
