@@ -816,6 +816,7 @@ mod table_ubo;
 mod g2_inline;
 mod linearize;
 mod uniform_cbuf;
+mod storage_offset;
 
 // Pipeline-local GL optimization. The caller identifies the Metal slot from AIR;
 // failure leaves its already compiled physical-address pipeline available.
@@ -842,6 +843,46 @@ pub unsafe extern "C" fn nvmtl_promote_gl_uniform(
         }
     }
 }) }
+
+#[no_mangle]
+pub unsafe extern "C" fn nvmtl_rebase_storage16(
+    data: *const u8, len: usize, out: *mut *mut u8, out_len: *mut usize, mask: *mut u32,
+) -> i32 {
+    guarded!(-1, std::ptr::null_mut::<c_char>(), 0usize, {
+        if mask.is_null() { return -1; }
+        let mut masks = [0; 3];
+        let result = nvmtl_rebase_storage(data, len, out, out_len, masks.as_mut_ptr(), 0);
+        if result == 0 { *mask = masks[1]; }
+        result
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn nvmtl_rebase_storage(
+    data: *const u8, len: usize, out: *mut *mut u8, out_len: *mut usize, masks: *mut u32,
+    include_image_formats: u32,
+) -> i32 {
+    guarded!(-1, std::ptr::null_mut::<c_char>(), 0usize, {
+        if data.is_null() || out.is_null() || out_len.is_null() || masks.is_null() {
+            return -1;
+        }
+        match storage_offset::rebase(
+            std::slice::from_raw_parts(data, len),
+            include_image_formats != 0,
+        ) {
+            Ok(Some((bytes, bindings))) => {
+                let mut bytes = bytes.into_boxed_slice();
+                *out = bytes.as_mut_ptr();
+                *out_len = bytes.len();
+                std::ptr::copy_nonoverlapping(bindings.as_ptr(), masks, bindings.len());
+                std::mem::forget(bytes);
+                0
+            }
+            Ok(None) => 1,
+            Err(_) => -1,
+        }
+    })
+}
 
 #[cfg(test)]
 mod gl_translation_tests {
