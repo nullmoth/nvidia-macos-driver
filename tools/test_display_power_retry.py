@@ -56,6 +56,7 @@ struct NVRMNVDAFramebuffer {
     void wakeRetry();
     bool headOff() { sleeps++; return sleepOK; }
     bool reflip() { wakes++; return wakeOK; }
+    void removeProperty(const char *) {}
     void handleEvent(int event) { if(event==kIOFBNotifyDidPowerOn) notifications++; }
     bool rmGpuReady() { return gpuReady; }
     void familyDidWake() { familyWakes++; notifications++; pagingState=true; }
