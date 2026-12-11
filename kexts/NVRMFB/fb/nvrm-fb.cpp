@@ -1934,7 +1934,10 @@ static bool nvrmEdidSerialString(const NvU8 *edid, char *out, unsigned outSize)
 }
 void NVRMNVDAFramebuffer::takeEdid(const NvU8 *src, NvU32 size)
 {
-    fEdidSize = (NvU16)(size > sizeof fEdid ? sizeof fEdid : size);
+    const NvU16 nextSize = (NvU16)(size > sizeof fEdid ? sizeof fEdid : size);
+    if (nextSize != fEdidSize || (nextSize && memcmp(fEdid, src, nextSize)))
+        removeProperty("NVRMLastModeLinkBpc");
+    fEdidSize = nextSize;
     nvu_copy(fEdid, src, fEdidSize);
     nvrmEdidPanelSizeMm(fEdid, fEdidSize, &fEdidMmW, &fEdidMmH);
     if (!nvrmEdidVerticalRange(fEdid, fEdidSize, &fVrrMinHz, &fVrrMaxHz)) fVrrMinHz = fVrrMaxHz = 0;
@@ -2084,6 +2087,7 @@ void NVRMNVDAFramebuffer::hotplugFire(thread_call_param_t, thread_call_param_t)
                         FBLOG("hot-plug: display 0x%x went away (fb %u)", handles[i], fb->fIndex);
                         fb->fDpyLost = true;
                         fb->fEdidSize = 0;
+                        fb->removeProperty("NVRMLastModeLinkBpc");
                         fb->clearDisplayAudioProperties();
                         if (nnotify < sizeof notify / sizeof notify[0]) { fb->retain(); notify[nnotify++] = fb; }
                     }
@@ -2132,6 +2136,7 @@ void NVRMNVDAFramebuffer::hotplugFire(thread_call_param_t, thread_call_param_t)
                   gDpy[k].handle, fb->fIndex);
             fb->fDpyLost = true;
             fb->fEdidSize = 0;
+            fb->removeProperty("NVRMLastModeLinkBpc");
             fb->clearDisplayAudioProperties();
             if (nnotify < sizeof notify / sizeof notify[0]) { fb->retain(); notify[nnotify++] = fb; }
         }
@@ -2459,6 +2464,27 @@ NvBool NVRMNVDAFramebuffer::submitConfig(struct NvKmsKapiRequestedModeSetConfig 
         return NV_FALSE;
     }
     if (cursorOnly) return NV_TRUE;
+    const auto &head = cfg->headRequestedConfig[fHead];
+    const bool modeset = head.modeSetConfig.bActive &&
+                         (head.flags.modeChanged || head.flags.activeChanged);
+    if (modeset || head.flags.colorBpcChanged || head.flags.displaysChanged || head.flags.activeChanged) {
+        removeProperty("NVRMLastModeLinkBpc");
+        if (!fSurActive && head.modeSetConfig.bActive &&
+            head.modeSetConfig.numDisplays == 1 && head.modeSetConfig.displays[0] == fDisplay) {
+            IOService *rm = getProvider();
+            while (rm && strcmp(rm->getMetaClass()->getClassName(), "NVRM") != 0)
+                rm = rm->getProvider();
+            const OSSymbol *fn = OSSymbol::withCString("nvReadLinkBpc");
+            NvU32 bpc = 0;
+            if (rm && fn && rm->callPlatformFunction(fn, false, fDev, &fDisplay, &fHead, &bpc)
+                      == kIOReturnSuccess && bpc) {
+                setProperty("NVRMLastModeLinkBpc", (unsigned long long)bpc, 32);
+                FBLOG("link head %u display 0x%x: requested %u bpc, current %u bpc",
+                      fHead, fDisplay, head.modeSetConfig.colorBpc, bpc);
+            }
+            OSSafeReleaseNULL(fn);
+        }
+    }
     if (!tracked) { fSubmissionSeen = false; return NV_TRUE; }
     if (!fFirstPrimaryLogged) {
         fFirstPrimaryLogged = true;
@@ -5545,11 +5571,15 @@ bool NVRMNVDAFramebuffer::setHeadPower(bool awake)
     if (!dpms || !fModeSet || !fSurf || fHeadSlept) return true;
     if (!rmGpuReady()) {   // NVRM already put the GPU in standby, and NVKMS turned every head off with it
         fHeadSlept = true;
+        removeProperty("NVRMLastModeLinkBpc");
         FBLOG("display sleep: GPU already in standby - NVKMS turned head %u off", fHead);
         return true;
     }
     const bool ok = headOff();
-    if (ok) fHeadSlept = true;
+    if (ok) {
+        fHeadSlept = true;
+        removeProperty("NVRMLastModeLinkBpc");
+    }
     FBLOG("display sleep: head %u off -> %s", fHead, ok ? "ok (monitor goes to standby)" : "FAILED (last frame stays)");
     return ok;
 }
