@@ -1351,6 +1351,17 @@ static BOOL nvmtl_desc_fbo(MTLTextureDescriptor *d) {
     SEL s = sel_registerName("framebufferOnly");
     return d && [d respondsToSelector:s] && ((BOOL (*)(id, SEL))objc_msgSend)(d, s);
 }
+// Unknown usage permits shader writes too. Allocate native storage support up front for optimal images:
+// the lazy storage twin only covers a single 2D level/layer, so an Unknown array otherwise loses its writes
+// (for example, Blender 3.5's EEVEE lighting LUT upload). Use the same decision for heap sizing and allocation.
+// Formats requiring conversion and linear/IOSurface textures retain their existing storage-twin paths.
+static BOOL nvmtl_optimal_storage_requested(MTLTextureDescriptor *d, uint32_t vkf, int a8)
+{
+    if (d.usage & MTLTextureUsageShaderWrite) return YES;
+    return d.usage == MTLTextureUsageUnknown && !a8 && d.sampleCount == 1 &&
+           d.textureType != MTLTextureType2DMultisample && d.textureType != MTLTextureType2DMultisampleArray &&
+           nvmtl_vk_format_is_storage(vkf);
+}
 // BGR10A2Unorm (VkFormat 58) cannot be a storage image on NVIDIA; a writable private texture of it is created as
 // R10G10B10A2 (VkFormat 64): same bits per channel, storage-capable. YES when the format was swapped. Without this a
 // kernel's stores to such a texture went to the dummy storage image (Cyberpunk's tonemapped output is BGR10A2).
@@ -1486,7 +1497,7 @@ static id<MTLTexture> nvmtl_make_y422_texture(MTLTextureDescriptor *d, NVMTLText
     uint32_t vkf = 0, bpp = 0; int a8 = 0;
     if (nvmtl_pixfmt(d.pixelFormat, &vkf, &bpp, &a8)) return nil;
     const BOOL rbSwap = nvmtl_bgr10_storage_remap(d, &vkf);
-    int wantStex = (d.usage & MTLTextureUsageShaderWrite) != 0;
+    int wantStex = nvmtl_optimal_storage_requested(d, vkf, a8);
     if (d.textureType == MTLTextureType2DMultisample || d.textureType == MTLTextureType2DMultisampleArray) {
         if (d.mipmapLevelCount != 1 || d.depth != 1) { nvlog("newTextureWithDescriptor: invalid multisample color descriptor"); return nil; }
         if (wantStex) { static _Atomic unsigned long msw; const unsigned long k = atomic_fetch_add(&msw, 1) + 1;
@@ -3064,7 +3075,7 @@ static BOOL nvmtl_family_answer(NSInteger f, BOOL yes, const char *why)
     uint32_t mtl_type = (uint32_t)d.textureType;
     uint32_t layers = nvmtl_vk_layers_for_desc(mtl_type, (uint32_t)d.arrayLength, (uint32_t)d.depth);
     if (nvmtl_vk_image_size_align((uint32_t)d.width, (uint32_t)d.height, depth ? dvk : vkf, (uint32_t)d.mipmapLevelCount, mtl_type, layers, depth,
-                                  (d.usage & MTLTextureUsageShaderWrite) != 0 && !a8, &sz, &al)) { sz = d.width * d.height * (bpp ? bpp : 4); al = 256; }
+                                  !depth && !a8 && nvmtl_optimal_storage_requested(d, vkf, a8), &sz, &al)) { sz = d.width * d.height * (bpp ? bpp : 4); al = 256; }
     MTLSizeAndAlign r = { sz, al }; return r;
 }
 - (id<MTLIndirectCommandBuffer>)newIndirectCommandBufferWithDescriptor:(MTLIndirectCommandBufferDescriptor *)d
