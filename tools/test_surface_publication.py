@@ -6,11 +6,42 @@ import tempfile
 
 root = pathlib.Path(__file__).resolve().parents[1]
 source = (root / 'plugin/NVMTLObjects.m').read_text()
+events = (root / 'plugin/NVMTLEventSync.m').read_text()
+
+def function(text, signature):
+    start = text.index(signature)
+    brace = text.index('{', start)
+    depth, end = 1, brace + 1
+    while depth:
+        depth += (text[end] == '{') - (text[end] == '}')
+        end += 1
+    return text[start:end]
+
+# Deferred WindowServer publication may be performed by a later command
+# buffer's completion thread. Keep the trace attached to the original owner,
+# part and accepted queue sequence, and fail closed when ownership is mixed or
+# has already disappeared.
+settled_publication = function(events, 'static BOOL nvmtl_ws_publish_settled(')
+assert 'publishedTextures' not in settled_publication
+assert 'nvmtl_ws_trace_unambiguous_owner(d, settled)' in settled_publication
+assert 'nvmtl_frame_trace_publish(owner, d->part, @[d->texture])' in settled_publication
+assert 'NVMTLCommandBuffer *owner = d->owner' in settled_publication
+trace_owner = function(events, 'static BOOL nvmtl_ws_trace_unambiguous_owner(')
+assert 'if (!owner || !d->texture->_surf) return NO' in trace_owner
+assert 'other->owner != owner || other->part != d->part' in trace_owner
+assert 'BOOL nvmtl_frame_trace_source_writer_lookup(' in events
+trace_publish = function(source, 'void nvmtl_frame_trace_publish(')
+assert 'cb->_frameTraceSubmits[partKey] ?: @0' in trace_publish
+assert 'submit_seq"' in trace_publish
+assert 'nvmtl_frame_trace_submit(self, submitPartIndex, part->commands.fx_seq)' in events
+assert 'nvmtl_frame_trace_submit(self, _nextPart, part->commands.fx_seq)' in events
+
 start = source.index('static id nvmtl_surface_sync(')
 end = source.index('- (NSUInteger)width ', start)
 methods = source[start:end]
 fixture = r'''
 #import <Foundation/Foundation.h>
+#include "nvmtl_p010_fence_trace.h"
 #include <assert.h>
 #include <dispatch/dispatch.h>
 #include <stdint.h>
@@ -18,7 +49,7 @@ fixture = r'''
 #include <string.h>
 #include <time.h>
 #import <objc/runtime.h>
-typedef struct __IOSurface { unsigned seed; unsigned char cpu[4]; } Surface;
+typedef struct __IOSurface { unsigned seed, format, planes; unsigned char cpu[4]; } Surface;
 typedef int IOReturn;
 enum { kIOSurfaceLockReadOnly = 1 };
 typedef struct { unsigned w,h,bpp; unsigned char gpu[4]; void *img; } Image;
@@ -30,6 +61,8 @@ static unsigned uploads, gpu_seed, vram_generation=1, gpu_copies; static int cop
 static unsigned long long g_surfin_skip, g_surfin_copy;
 static uint32_t IOSurfaceGetSeed(IOSurfaceRef s) { return s->seed; }
 static unsigned IOSurfaceGetID(IOSurfaceRef s) { return 1; }
+static uint32_t IOSurfaceGetPixelFormat(IOSurfaceRef s) { return s->format; }
+static uint32_t IOSurfaceGetPlaneCount(IOSurfaceRef s) { return s->planes; }
 static IOReturn IOSurfaceLock(IOSurfaceRef s, unsigned opts, uint32_t *seed) {
     if (!opts) s->seed++;
     if (seed) *seed=s->seed;
@@ -67,6 +100,7 @@ static int nvmtl_vk_copy_image(void *q, Image *src, unsigned sx, unsigned sy, Im
 static int nvmtl_vk_image_write(void *q, Image *i, void *base, size_t row) {
     memcpy(i->gpu,base,4); uploads++; return 0;
 }
+static int nvmtl_p010_fence_trace_on(void) { return 0; }
 static int nvmtl_vk_image_read(void *q, Image *i, void *base, size_t row) {
     dispatch_semaphore_signal(entered);
     assert(!dispatch_semaphore_wait(release_read,dispatch_time(DISPATCH_TIME_NOW,5*NSEC_PER_SEC)));
@@ -77,6 +111,12 @@ static int nvmtl_vk_image_read(void *q, Image *i, void *base, size_t row) {
 static int nvmtl_vk_image_write_host(void *q, Image *img, void *base, size_t row, size_t bytes, HostPages *cache) {
     if (!hostPagesAvailable) return -1;
     cache->imported=YES; return nvmtl_vk_image_write(q,img,base,row);
+}
+static int nvmtl_vk_image_write_traced(void *q, Image *img, const void *base, size_t row, const nvmtl_surface_upload_trace *trace) {
+    return nvmtl_vk_image_write(q,img,(void *)base,row);
+}
+static int nvmtl_vk_image_write_host_traced(void *q, Image *img, void *base, size_t row, size_t bytes, HostPages *cache, const nvmtl_surface_upload_trace *trace) {
+    return nvmtl_vk_image_write_host(q,img,base,row,bytes,cache);
 }
 static int nvmtl_vk_image_read_host(void *q, Image *img, void *base, size_t row, size_t bytes, HostPages *cache) {
     if (!hostPagesAvailable) return -1;
@@ -91,7 +131,23 @@ static int nvmtl_vk_image_read_host(void *q, Image *img, void *base, size_t row,
 - (void)nvmtlSurfaceIn;
 - (BOOL)nvmtlSurfaceOut;
 - (BOOL)nvmtlSurfaceOutDirtied:(BOOL)dirtied;
+- (BOOL)nvmtlSurfaceOutDirtied:(BOOL)dirtied confirmedVRAM:(BOOL *)confirmed;
 @end
+// The extracted production methods now include opt-in P010 lineage logging.
+// Keep that diagnostic path disabled here so this test still isolates surface
+// publication ordering without introducing a kernel/sysctl dependency.
+static int nvmtl_frame_trace_on(void) { return 0; }
+#define VK_NULL_HANDLE ((void *)0)
+static BOOL nvmtl_p010_windowserver_texture(NVMTLTexture *texture) { (void)texture; return NO; }
+static void nvmtl_frame_p010_upload(NVMTLTexture *texture, uint32_t seed,
+        nvmtl_surface_upload_plane plane, const char *route, const uint32_t generations[2],
+        const char *stage) {
+    (void)texture; (void)seed; (void)plane; (void)route; (void)generations; (void)stage;
+}
+static void nvmtl_frame_p010_cache_use(NVMTLTexture *texture, uint32_t seed, BOOL pair,
+        const char *route, const char *stage) {
+    (void)texture; (void)seed; (void)pair; (void)route; (void)stage;
+}
 @implementation NVMTLTexture
 - (BOOL)nvmtlSurfaceCopyable { return YES; }
 '''
@@ -175,7 +231,7 @@ int main(int argc, char **argv) { @autoreleasepool {
 with tempfile.TemporaryDirectory() as directory:
     path = pathlib.Path(directory)
     (path / 'test.m').write_text(fixture + methods + checks)
-    subprocess.run(['clang', '-fobjc-arc', '-framework', 'Foundation',
+    subprocess.run(['clang', '-fobjc-arc', '-I', str(root / 'plugin'), '-framework', 'Foundation',
                     str(path / 'test.m'), '-o', str(path / 'test')], check=True)
     subprocess.run([str(path / 'test')], check=True)
     subprocess.run([str(path / 'test'), 'shared'], check=True)

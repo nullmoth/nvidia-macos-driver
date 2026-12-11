@@ -98,6 +98,9 @@ static const char *fixture_program(void) { return program; }
 #define MTLCommandBufferStatusError 5
 // an NVAccel without frame marks: WindowServer keeps its own wait for each composite
 static BOOL nvmtl_ws_kernel_waits(void) { return NO; }
+static BOOL nvmtl_ws_waits_for_gpu_completion(void) {
+    return getprogname() && !strcmp(getprogname(), "WindowServer") && !nvmtl_ws_kernel_waits();
+}
 @interface Command : NSObject
 @property int status;
 @property int completed, scheduled, commits;

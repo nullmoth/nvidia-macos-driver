@@ -23,7 +23,7 @@ def function(start):
     return source[i:j]
 dispatch = '\n'.join(function(name) for name in (
     'void nvmtl_vk_get_host_copy_bindings(', 'void nvmtl_vk_note_host_copy_binding(',
-    'void nvmtl_vk_cmd_dispatch_threads(', 'void nvmtl_vk_cmd_dispatch_indirect_tg(',
+    'int nvmtl_vk_cmd_dispatch_threads(', 'void nvmtl_vk_cmd_dispatch_indirect_tg(',
     'void nvmtl_vk_cmd_dispatch(', 'void nvmtl_vk_cmd_dispatch_indirect(',
     'int nvmtl_vk_cmd_sum_occlusion(', 'int nvmtl_vk_cmd_convert_instances('))
 assert source.count('pvkCmdBindPipeline(c->cb, VK_PIPELINE_BIND_POINT_COMPUTE,') == 1
@@ -187,9 +187,9 @@ int main(void) {
     nvmtl_compute_bindings_invalidate(&c); // SASS entry, including failed hooks
     nvmtl_vk_cmd_dispatch_threads(&c,&p,threads,tg); assert(pipeline_calls==pipelines+5 && set_calls==++n);
     unsigned draws=dispatch_calls;
-    fail_snapshot=1; nvmtl_vk_cmd_dispatch_threads(&c,&p,threads,tg);
+    fail_snapshot=1; assert(!nvmtl_vk_cmd_dispatch_threads(&c,&p,threads,tg));
     assert(c.nobind && dispatch_calls==draws);
-    fail_snapshot=0; nvmtl_vk_cmd_dispatch_threads(&c,&p,threads,tg); assert(!c.nobind && dispatch_calls==draws+1);
+    fail_snapshot=0; assert(nvmtl_vk_cmd_dispatch_threads(&c,&p,threads,tg)); assert(!c.nobind && dispatch_calls==draws+1);
     memset(&c,0,sizeof c);
     nvmtl_vk_cmd_dispatch_threads(&c,&p,threads,tg); assert(pipeline_calls==pipelines+6 && set_calls==++n);
     nvk_cmdbuf other={0};

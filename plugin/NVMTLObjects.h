@@ -54,6 +54,12 @@ static inline void *nvmtl_buf_cpu(NVMTLBuffer *b) { nvmtl_buf_settle(b); if (b->
   uint32_t _viewType, _viewSlices, _relativeLevel, _relativeSlice;
   uint32_t _baseSlice, _baseLevel;
   uint32_t _surfSeed, _surfGen; BOOL _surfSynced, _surfOwned;
+  __weak NVMTLTexture *_biplanarCompanion;
+  __weak id _p010HostMapping;
+  uint64_t _frameTraceDescribedCB;
+  uint64_t _frameTracePrivateTex, _frameTracePrivateGeneration;
+  uint64_t _frameTracePrivateWriterCB, _frameTracePrivateWriterDraw;
+  NSUInteger _frameTracePrivateWriterPart; BOOL _frameTracePrivatePoisoned;
   nvk_buffer _vramBuf; BOOL _vramOn; uint64_t _vramBorn;   // _vramBorn: when _vramBuf was imported (nvmtl_vram_keep_put)
   nvk_image _surfaceLinear;   // Managed IOSurface: shared publication image; _i is its coherent tiled GPU backing
   nvk_buffer _hostPages;   // this surface's pages imported for the host copies (nvmtl_host_pages), kept while they hold
@@ -66,9 +72,13 @@ static inline void *nvmtl_buf_cpu(NVMTLBuffer *b) { nvmtl_buf_settle(b); if (b->
 - (void *)nvview;
 - (void *)nvsampleview;
 - (void)nvmtlSurfaceIn;
+- (BOOL)nvmtlSurfaceCopyable;
 - (BOOL)nvmtlSurfaceOut;
 - (BOOL)nvmtlSurfaceOutDirtied:(BOOL)dirtied;
+- (BOOL)nvmtlSurfaceOutDirtied:(BOOL)dirtied confirmedVRAM:(BOOL *)confirmed;
 @end
+BOOL nvmtl_p010_windowserver_texture(NVMTLTexture *texture);
+
 @interface NVMTLFunction : NSObject <MTLFunction> { @public NSData *_spirv; NSString *_fname; NSString *_stage; NSString *_air; NSDictionary *_fc; NSArray *_embedded; unsigned char _bcHash[32]; BOOL _bcHashed;
   NSDictionary *_refl; NSDictionary *_airNames; NSArray *_arguments;
   uint8_t _bindingMetadataEmpty; // Atomic, monotonic cache of empty immutable binding metadata.
@@ -147,6 +157,9 @@ extern id gNVMTLMainDevice;
   CFTimeInterval _legacyKernelStart, _legacyKernelEnd;
   uint64_t _cbtSeq, _cbtCreate, _cbtCommit, _cbtWait0; unsigned _cbtND; char _cbtK[40];   // NVMTL_CB_TIME (dev)
   nvmtl_gpu_interval _gpuTiming; BOOL _gpuTimingSeen, _gpuTimingInvalid;
+  uint64_t _frameTraceCB, _frameTraceDraws;
+  NSMutableDictionary *_frameTraceWrites, *_frameTraceWriters, *_frameTraceSubmits;
+  NSMutableDictionary<NSNumber *, NSMutableSet<NVMTLTexture *> *> *_frameTracePrivateReads;
   NSMutableArray *_parts, *_scheduledHandlers;
   NSUInteger _nextPart;
   NSUInteger _nextSubmit;
@@ -171,6 +184,26 @@ extern id gNVMTLMainDevice;
 - (BOOL)nvmtlSubmitAhead;
 - (void)nvmtlFinishCallbacks;
 @end
+BOOL nvmtl_frame_trace_enabled(void);
+typedef struct {
+  uint64_t cb;
+  uint32_t part, seed, matches, seedChanged;
+} nvmtl_frame_source_writer;
+uint64_t nvmtl_frame_trace_command_buffer_id(NVMTLCommandBuffer *cb);
+uint64_t nvmtl_frame_trace_queue_id(NVMTLCommandBuffer *cb);
+BOOL nvmtl_frame_trace_source_writer_lookup(NVMTLCommandBuffer *consumer, NVMTLTexture *source, uint32_t sourceSeed, nvmtl_frame_source_writer *out);
+void nvmtl_frame_trace_submit(NVMTLCommandBuffer *cb, NSUInteger part, uint64_t submitSeq);
+void nvmtl_frame_trace_mark(NVMTLCommandBuffer *cb, uint32_t surfaceID, uint32_t writer);
+void nvmtl_frame_trace_mark_group(NVMTLCommandBuffer *cb, uint32_t surfaceID, uint32_t writer);
+BOOL nvmtl_frame_trace_surface_handoff_identity(NVMTLTexture *texture, uint32_t *surfaceID, uint32_t *plane, uintptr_t *backing, uint32_t *route);
+BOOL nvmtl_frame_trace_part_surface_input(NVMTLCommandBuffer *cb, NSUInteger part, NVMTLTexture *texture);
+void nvmtl_frame_trace_writer_handoff(NVMTLCommandBuffer *cb, NSUInteger part, uint32_t surfaceID, uint32_t plane,
+                                      uint32_t seed, uint64_t request, uint64_t queueID,
+                                      uint64_t submitSeq, uint32_t writer, NSUInteger members,
+                                      uint64_t publishBegin, uint64_t publishReturn, uint32_t route);
+void nvmtl_frame_trace_publish(NVMTLCommandBuffer *cb, NSUInteger completedPart, NSArray<NVMTLTexture *> *textures);
+void nvmtl_frame_trace_gpu_fence(NVMTLCommandBuffer *cb, NSUInteger part, int result, uint64_t submitSeq, uint64_t gpuDoneTick);
+void nvmtl_frame_trace_gpu_done(NVMTLCommandBuffer *cb, NSUInteger part, int result, BOOL submitted, uint64_t submitSeq, BOOL published, uint64_t gpuDoneTick);
 @interface NVMTLDepthStencilState : NSObject <MTLDepthStencilState> { @public int _write; int _compare;
   int _stencil; uint32_t _sf[6], _sb[6]; } @end
 @interface NVMTLSamplerState : NSObject <MTLSamplerState> { @public nvk_sampler _s; NSDictionary *_pixelState; uint64_t _resid; } @end
@@ -215,6 +248,7 @@ int nvmtl_gpu_icb_on(void);
 #endif
 @interface NVMTLComputeCommandEncoder : NSObject <MTLComputeCommandEncoder> {
   @public NVMTLCommandBuffer *_cb; NVMTLComputePipelineState *_ps; NSMutableArray *_scratch; NSMutableDictionary *_samplers;
+  uint32_t _framePart; __strong NVMTLTexture *_frameTextures[NVMTL_NBUFAT], *_frameWriteTextures[NVMTL_NBUFAT];
   NSMutableDictionary *_tgLen;
   // The binding table, by Metal buffer index: the buffer, its offset and, for setBytes, the inline length and base.
   // Plain arrays: WAS an NSMutableDictionary of NSArrays, three allocations on every setBuffer (a large part of the
@@ -231,6 +265,9 @@ uint32_t nvmtl_geoms_from_descriptor(id desc, nvmtl_geom *out, uint32_t max, int
 #define NVMTL_NBUFAT 32   /* buffer argument indices an encoder tracks (Metal has 31) */
 @interface NVMTLRenderCommandEncoder : NSObject <MTLRenderCommandEncoder> {
   @public NVMTLCommandBuffer *_cb; NVMTLTexture *_target; float _clear[4]; BOOL _begun;
+  uint32_t _framePart; __strong NVMTLTexture *_frameVertexTextures[NVMTL_NBUFAT], *_frameFragmentTextures[NVMTL_NBUFAT];
+  __strong NVMTLTexture *_frameResolves[NVMTL_NCOL];
+  __strong NVMTLTexture *_frameDepth, *_frameDepthResolve;
   NVMTLTexture *_resolve; uint32_t _passSamples;
   int _cull; uint32_t _passFmt; int _passDepth;
   uint32_t _load; BOOL _hasVP, _hasSC; float _vp[6]; uint32_t _sc[4];

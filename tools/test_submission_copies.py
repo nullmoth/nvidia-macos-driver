@@ -42,7 +42,7 @@ typedef struct { void *map; size_t size; void *buf; } Buffer;
 @interface NVMTLTexture : NSObject { @public
     NVMTLBuffer *_backBuf; NVMTLTexture *_parent; MTLTextureUsage _usage;
     IOSurfaceRef _surf; NSUInteger _plane; BOOL _vramOn; int _tag;
-    struct { void *img; } _surfaceLinear;
+    struct { void *img; } _surfaceLinear; struct { void *mem; } _vramBuf;
 } @end
 @implementation NVMTLTexture @end
 // a used heap's pin (NVMTLObjects.m): its members with a host copy; none in these fixtures
@@ -137,15 +137,22 @@ submission_fixture = r"""
 #import <objc/message.h>
 #import <IOSurface/IOSurface.h>
 #include <stdatomic.h>
+#include <mach/mach_time.h>
 #include <time.h>
+#include "nvmtl_writer_handoff.h"
 @interface NVMTLComputePipelineState : NSObject { @public struct { uint32_t compute_readonly_slots; } _p; } @end
 @implementation NVMTLComputePipelineState @end
-typedef struct { void *cb; } Commands;
+@interface NVMTLEvent : NSObject @end
+@implementation NVMTLEvent @end
+@interface NVMTLSharedEvent : NSObject @end
+@implementation NVMTLSharedEvent @end
+typedef struct { void *cb; uint64_t fx_seq; } Commands;
 typedef struct { int unused; } nvmtl_inflight;
 @interface NVMTLSubmissionPart : NSObject { @public
     Commands commands; NSSet *resources; NSArray *surfaces, *scratch, *signals;
     id waitEvent, signalEvent; uint64_t value;
     BOOL waitFolded, aheadEmpty, claimed; int aheadFailed; unsigned encoders;
+    BOOL queueSubmitted;
     nvmtl_inflight *inflight;
     NSArray<NVMTLBuffer *> *copyInputs; BOOL copyInputsPrepared, hasHostCopies;
     nvmtl_host_copy_bindings copyBindings;
@@ -154,16 +161,21 @@ typedef struct { int unused; } nvmtl_inflight;
 @interface NVMTLTexture (Publication)
 - (BOOL)nvmtlSurfaceOut;
 - (BOOL)nvmtlSurfaceOutDirtied:(BOOL)dirtied;
+- (BOOL)nvmtlSurfaceOutDirtied:(BOOL)dirtied confirmedVRAM:(BOOL *)confirmed;
 @end
 // every publication is logged in events as "o<tag>:<dirtied>" (dirtied: the commit's VRAM mark stands, nothing is asked
 // of the kernel again)
 @implementation NVMTLTexture (Publication)
 - (BOOL)nvmtlSurfaceOut { return [self nvmtlSurfaceOutDirtied:NO]; }
 - (BOOL)nvmtlSurfaceOutDirtied:(BOOL)dirtied { if (events) [events addObject:[NSString stringWithFormat:@"o%d:%d",_tag,(int)dirtied]]; return YES; }
+- (BOOL)nvmtlSurfaceOutDirtied:(BOOL)dirtied confirmedVRAM:(BOOL *)confirmed {
+    if (confirmed) *confirmed = YES;
+    return [self nvmtlSurfaceOutDirtied:dirtied];
+}
 @end
 @interface NVMTLCommandBuffer : NSObject { @public
     BOOL _executionDone, _committed, _commitMarking, _partsRetiring, _gpuUsesUncertain; NSError *_cbError;
-    NSUInteger _nextSubmit, _nextPart; NSMutableArray *_parts; double _legacyKernelStart;
+    NSUInteger _nextSubmit, _nextPart; NSMutableArray *_parts; double _legacyKernelStart; id _queue;
 }
 - (BOOL)nvmtlSubmitAhead;
 - (BOOL)nvmtlAdvancePart;
@@ -185,6 +197,72 @@ static void nvmtl_evfold_census(void *counter, const char *message) {}
 static void nvmtl_evfold_promise_part(id part) {}
 static void nvmtl_gsub_census(void) {}
 static BOOL nvmtl_skip_empty_on(void) { return NO; }
+static BOOL nvmtl_native_shared_event(id event) { (void)event; return NO; }
+static void nvmtl_request_wait_notification(NVMTLSubmissionPart *part) { (void)part; }
+static int nvmtl_compositor_wait_trace_enabled(void) { return 0; }
+static uint64_t nvmtl_global_trace_id(id object) { (void)object; return 0; }
+enum {
+    NVRM_SS_PLANE_GPU_GROUP_BEGIN = 1,
+    NVRM_SS_PLANE_GPU_GROUP_JOIN,
+    NVRM_SS_PLANE_GPU_GROUP_READY,
+    NVRM_SS_PLANE_GPU_GROUP_PUBLISH,
+    NVRM_SS_PLANE_GPU_GROUP_ABORT,
+};
+static BOOL nvmtl_frame_trace_enabled(void) { return NO; }
+static BOOL nvmtl_frame_trace_surface_handoff_identity(NVMTLTexture *texture, uint32_t *surfaceID,
+        uint32_t *plane, uintptr_t *backing, uint32_t *route) {
+    (void)texture;
+    if (surfaceID) *surfaceID = 0;
+    if (plane) *plane = 0;
+    if (backing) *backing = 0;
+    if (route) *route = 0;
+    return NO;
+}
+static int nvmtl_vk_surface_gpu_group_supported(void) { return 0; }
+static uint32_t nvmtl_vk_surface_gpu_group(uint32_t surfaceID, uint32_t operation,
+                                             uint32_t cookie, int pending) {
+    (void)surfaceID; (void)operation; (void)cookie; (void)pending;
+    return 0;
+}
+static uint32_t nvmtl_vk_surface_gpu_mark_trace(uint32_t surfaceID, int pending) {
+    return nvmtl_vk_surface_gpu_mark(surfaceID, pending);
+}
+static void nvmtl_frame_trace_mark(NVMTLCommandBuffer *cb, uint32_t surfaceID, uint32_t writer) {
+    (void)cb; (void)surfaceID; (void)writer;
+}
+static void nvmtl_frame_trace_mark_group(NVMTLCommandBuffer *cb, uint32_t surfaceID, uint32_t writer) {
+    (void)cb; (void)surfaceID; (void)writer;
+}
+static uint64_t nvmtl_frame_trace_queue_id(NVMTLCommandBuffer *cb) { (void)cb; return 0; }
+static BOOL nvmtl_frame_trace_part_surface_input(NVMTLCommandBuffer *cb, NSUInteger part,
+        NVMTLTexture *texture) {
+    (void)cb; (void)part; (void)texture;
+    return NO;
+}
+static void nvmtl_frame_trace_writer_handoff(NVMTLCommandBuffer *cb, NSUInteger part,
+        uint32_t surfaceID, uint32_t plane, uint32_t seed, uint64_t request, uint64_t queueID,
+        uint64_t submitSeq, uint32_t writer, NSUInteger members, uint64_t publishBegin,
+        uint64_t publishReturn, uint32_t route) {
+    (void)cb; (void)part; (void)surfaceID; (void)plane; (void)seed; (void)request;
+    (void)queueID; (void)submitSeq; (void)writer; (void)members; (void)publishBegin;
+    (void)publishReturn; (void)route;
+}
+static void nvmtl_frame_trace_publish(NVMTLCommandBuffer *cb, NSUInteger part,
+        NSArray<NVMTLTexture *> *textures) {
+    (void)cb; (void)part; (void)textures;
+}
+static void nvmtl_frame_trace_submit(NVMTLCommandBuffer *cb, NSUInteger part, uint64_t submitSeq) {
+    (void)cb; (void)part; (void)submitSeq;
+}
+static void nvmtl_frame_trace_gpu_done(NVMTLCommandBuffer *cb, NSUInteger part, int result,
+        BOOL submitted, uint64_t submitSeq, BOOL published, uint64_t gpuDoneTick) {
+    (void)cb; (void)part; (void)result; (void)submitted; (void)submitSeq;
+    (void)published; (void)gpuDoneTick;
+}
+static void nvmtl_frame_trace_gpu_fence(NVMTLCommandBuffer *cb, NSUInteger part, int result,
+        uint64_t submitSeq, uint64_t gpuDoneTick) {
+    (void)cb; (void)part; (void)result; (void)submitSeq; (void)gpuDoneTick;
+}
 static void nvmtl_vk_cmd_abandon(Commands *cmd) { cmd->cb=NULL; }
 static nvmtl_inflight *nvmtl_vk_inflight_new(void) { return allocationFails ? NULL : calloc(1,sizeof(nvmtl_inflight)); }
 static void nvmtl_vk_inflight_free(nvmtl_inflight *f) { free(f); }
@@ -193,6 +271,11 @@ static void fakeGPU(void) {
     if (!submitResult) memset(testGPU,writtenPixel,16);
 }
 static int nvmtl_vk_submit_begin(Commands *cmd, nvmtl_inflight *f) { begins++; fakeGPU(); return submitResult; }
+static int nvmtl_vk_submit_begin_observed_at(Commands *cmd, nvmtl_inflight *f, const char *who,
+                                               uint64_t cbToken, uint64_t part) {
+    (void)who; (void)cbToken; (void)part;
+    return nvmtl_vk_submit_begin(cmd, f);
+}
 static int nvmtl_vk_submit_wait(Commands *cmd) { waits++; fakeGPU(); return submitResult; }
 // the part-advance path finishes a begun submission; the ahead lane is off in these fixtures
 // finishing waits for the work begin submitted: it counts as the wait and the GPU's write lands

@@ -227,6 +227,8 @@ static void nvmtl_alloc_failed(const char *what) {
 }
 @interface MTLIOAccelDevice : NSObject
 - (instancetype)initWithAcceleratorPort:(mach_port_t)port;
+- (id<MTLSharedEvent>)newSharedEvent;
+- (id<MTLSharedEvent>)newSharedEventWithHandle:(MTLSharedEventHandle *)handle;
 @end
 @protocol MTLDeviceSPI <NSObject> @end
 @interface NVMTLDevice : MTLIOAccelDevice <MTLDevice, MTLDeviceSPI>
@@ -599,6 +601,47 @@ static bool nvmtl_can_register_decoder(const char *me)
     return (nvmtl_is_chromium_gpu_process() || nvmtl_is_gecko_decoder_process() || nvmtl_sandboxed_app_opted_in(me))
         && nvmtl_sandbox_decoder_bridge_available(me);
 }
+static bool nvmtl_read_pci_value(io_service_t device, CFStringRef key, uint32_t *value)
+{
+    CFTypeRef data = IORegistryEntryCreateCFProperty(device, key, kCFAllocatorDefault, 0);
+    bool ok = data && CFGetTypeID(data) == CFDataGetTypeID() && CFDataGetLength(data) >= sizeof(*value);
+    if (ok) CFDataGetBytes(data, CFRangeMake(0, sizeof(*value)), (UInt8 *)value);
+    if (data) CFRelease(data);
+    return ok;
+}
+static bool nvmtl_only_ampere_display_gpu(void)
+{
+    // Check PCI display controllers, including an iGPU without a Metal driver.
+    // A second display GPU or an incomplete inventory retains the system route.
+    io_iterator_t devices = IO_OBJECT_NULL;
+    if (IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching("IOPCIDevice"), &devices) != KERN_SUCCESS)
+        return false;
+    bool found = false, valid = true;
+    for (io_service_t device; valid && (device = IOIteratorNext(devices)); IOObjectRelease(device)) {
+        uint32_t deviceClass;
+        valid = nvmtl_read_pci_value(device, CFSTR("class-code"), &deviceClass);
+        if (!valid || (deviceClass >> 16) != 0x03) continue;
+        uint32_t vendor, model;
+        valid = !found && nvmtl_read_pci_value(device, CFSTR("vendor-id"), &vendor) &&
+                nvmtl_read_pci_value(device, CFSTR("device-id"), &model) &&
+                vendor == 0x10de && model >= 0x2200 && model <= 0x25ff;
+        found = valid;
+    }
+    valid = valid && IOIteratorIsValid(devices);
+    IOObjectRelease(devices);
+    return valid && found;
+}
+static bool nvmtl_nvencvt_can_register_decoder(const char *me)
+{
+    if (nvmtl_can_register_decoder(me)) return true;
+    if (!me || strcmp(me, "QuickTime Player")) return false;
+    CFBundleRef bundle = CFBundleGetMainBundle();
+    CFStringRef identifier = bundle ? CFBundleGetIdentifier(bundle) : NULL;
+    if (!identifier || !CFEqual(identifier, CFSTR("com.apple.QuickTimePlayerX"))) return false;
+    // NVEncVT on GA10x checks the C7B0 decoder itself and uses the client's
+    // pixel-buffer requirements. Keep the exception away from the built-in factories.
+    return nvmtl_only_ampere_display_gpu() && nvmtl_sandbox_decoder_bridge_available(me);
+}
 static void nvmtl_nvdec_register(void)
 {
     static dispatch_once_t once;
@@ -698,7 +741,7 @@ static void nvmtl_nvencvt_register(void)
             if (!named) return;
         }
         if (!nvmtl_video_has_codecs()) return;
-        unsigned scope = nvmtl_nvencvt_scope(me, nvmtl_can_register_decoder(me));
+        unsigned scope = nvmtl_nvencvt_scope(me, nvmtl_nvencvt_can_register_decoder(me));
         if (!scope) return;
         Dl_info di;
         if (!dladdr((const void *)nvmtl_nvencvt_register, &di) || !di.dli_fname) { nvlog("nvencvt: dladdr failed - not registering"); return; }
@@ -1690,10 +1733,10 @@ static int nvmtl_surf_wrap_whole(IOSurfaceRef surf, uint32_t w, uint32_t h, uint
     return h == IOSurfaceGetHeight(surf) && (size_t)w * pixel >= elements * bytes;
 }
 
-#define NVMTL_VRAM_KEEP_N       256
+#define NVMTL_VRAM_KEEP_N       64
 #define NVMTL_VRAM_KEEP_IDLE_NS (250ull * 1000 * 1000)
 #define NVMTL_VRAM_KEEP_AGE_NS  (2000ull * 1000 * 1000)
-typedef struct { IOSurfaceRef surf; uint32_t sid; NSUInteger plane; size_t need; nvk_buffer vb; uint64_t born, parked; int host; uint32_t refs; uint8_t retired; } nvmtl_vram_kept;
+typedef struct { IOSurfaceRef surf; NSUInteger plane; size_t need; nvk_buffer vb; uint64_t born, parked; int host; } nvmtl_vram_kept;
 static nvmtl_vram_kept g_vram_kept[NVMTL_VRAM_KEEP_N];
 static unsigned g_vram_kept_n, g_vram_kept_sweep;
 static uint64_t g_vram_kept_bytes;
@@ -1716,33 +1759,44 @@ static uint64_t nvmtl_vram_keep_cap(void) {
     return cap;
 }
 static uint64_t nvmtl_vram_keep_now(void) { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW); }
+// The cache owns at most one idle import for this key; a live texture
+// exclusively owns its import until it returns it.
+static int nvmtl_vram_keep_find(int host, IOSurfaceRef surf, NSUInteger plane, size_t need) {
+    for (unsigned k = 0; k < g_vram_kept_n; k++) {
+        const nvmtl_vram_kept *entry = &g_vram_kept[k];
+        if (entry->host == host && entry->surf == surf && entry->plane == plane && entry->need == need)
+            return (int)k;
+    }
+    return -1;
+}
+static bool nvmtl_vram_keep_expired(const nvmtl_vram_kept *entry, uint64_t now) {
+    return now - entry->parked >= NVMTL_VRAM_KEEP_IDLE_NS || now - entry->born >= NVMTL_VRAM_KEEP_AGE_NS;
+}
+// Removes entry k under the lock and hands it back to be released outside it.
 static nvmtl_vram_kept nvmtl_vram_keep_take_at(unsigned k) {
     nvmtl_vram_kept e = g_vram_kept[k];
-    if (!e.refs) g_vram_kept_bytes -= e.vb.size;
+    g_vram_kept_bytes -= e.vb.size;
     g_vram_kept[k] = g_vram_kept[--g_vram_kept_n];
     return e;
 }
-static int nvmtl_vram_keep_oldest_idle(void) {
-    int best = -1;
-    for (unsigned k = 0; k < g_vram_kept_n; k++) {
-        if (g_vram_kept[k].refs) continue;
-        if (best < 0 || g_vram_kept[k].parked < g_vram_kept[best].parked) best = (int)k;
-    }
-    return best;
-}
 static void nvmtl_vram_keep_drop(int host, nvk_buffer *vb) { if (host) nvmtl_vk_host_pages_drop(vb); else nvmtl_vk_buffer_destroy(vb); }
 static void nvmtl_vram_keep_release(nvmtl_vram_kept *e) { nvmtl_vram_keep_drop(e->host, &e->vb); if (e->surf) CFRelease(e->surf); }
+static void nvmtl_vram_keep_note_duplicate(int host) {
+    static _Atomic unsigned counts[2];
+    const unsigned n = atomic_fetch_add_explicit(&counts[!!host], 1, memory_order_relaxed);
+    if (!n || (n & 2047) == 0)
+        nvlog("IOSurface import reuse: %s duplicate idle returns released (%u total)", host ? "host-page" : "family-VRAM", n + 1);
+}
 static void nvmtl_vram_keep_schedule(void);
 static void nvmtl_vram_keep_sweep(void) {
     nvmtl_vram_kept gone[NVMTL_VRAM_KEEP_N]; unsigned ng = 0;
-    const uint64_t now = nvmtl_vram_keep_now();
     pthread_mutex_lock(&g_vram_kept_lock);
-    for (unsigned k = 0; k < g_vram_kept_n; )
-        if (!g_vram_kept[k].refs &&
-            (now - g_vram_kept[k].parked >= NVMTL_VRAM_KEEP_IDLE_NS ||
-             now - g_vram_kept[k].born >= NVMTL_VRAM_KEEP_AGE_NS)) gone[ng++] = nvmtl_vram_keep_take_at(k); else k++;
-    int more = 0;
-    for (unsigned k = 0; k < g_vram_kept_n; k++) if (!g_vram_kept[k].refs) { more = 1; break; }
+    const uint64_t now = nvmtl_vram_keep_now();
+    for (unsigned k = 0; k < g_vram_kept_n; ) {
+        if (nvmtl_vram_keep_expired(&g_vram_kept[k], now)) gone[ng++] = nvmtl_vram_keep_take_at(k);
+        else k++;
+    }
+    const int more = g_vram_kept_n != 0;
     g_vram_kept_sweep = 0;
     pthread_mutex_unlock(&g_vram_kept_lock);
     for (unsigned k = 0; k < ng; k++) nvmtl_vram_keep_release(&gone[k]);
@@ -1750,162 +1804,71 @@ static void nvmtl_vram_keep_sweep(void) {
 }
 static void nvmtl_vram_keep_schedule(void) {
     pthread_mutex_lock(&g_vram_kept_lock);
-    int has_idle = 0;
-    for (unsigned k = 0; k < g_vram_kept_n; k++) if (!g_vram_kept[k].refs) { has_idle = 1; break; }
-    const int go = !g_vram_kept_sweep && has_idle; if (go) g_vram_kept_sweep = 1;
+    const int go = !g_vram_kept_sweep && g_vram_kept_n; if (go) g_vram_kept_sweep = 1;
     pthread_mutex_unlock(&g_vram_kept_lock);
     if (go) dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)NVMTL_VRAM_KEEP_IDLE_NS),
                            dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{ nvmtl_vram_keep_sweep(); });
 }
+// A kept import of this surface and size, or an import made now. born is the import's time, for nvmtl_vram_keep_put.
+// host: kept surface pages of any size (nvmtl_host_pages checks them), never imported here.
 static int nvmtl_vram_keep_get(int host, IOSurfaceRef surf, NSUInteger plane, size_t need, nvk_buffer *out, uint64_t *born) {
-    const uint64_t cap = nvmtl_vram_keep_cap();
-    const uint32_t sid = (!host && surf) ? (uint32_t)IOSurfaceGetID(surf) : 0u;
-    if (cap) {
-        const uint64_t now = nvmtl_vram_keep_now();
-        nvmtl_vram_kept e = { 0 }, old = { 0 };
-        IOSurfaceRef drop_surf = NULL;
-        int found = 0, stale = 0;
+    if (nvmtl_vram_keep_cap()) {
+        nvmtl_vram_kept e = { 0 };
         pthread_mutex_lock(&g_vram_kept_lock);
-        for (unsigned k = 0; k < g_vram_kept_n; k++) {
-            if (g_vram_kept[k].retired || g_vram_kept[k].host != host ||
-                g_vram_kept[k].plane != plane || g_vram_kept[k].need != need) continue;
-            if (host ? (g_vram_kept[k].surf != surf) : (!sid || g_vram_kept[k].sid != sid)) continue;
-            if (host) {
-                if (g_vram_kept[k].refs) continue;
-                if (now - g_vram_kept[k].born < NVMTL_VRAM_KEEP_AGE_NS &&
-                    now - g_vram_kept[k].parked < NVMTL_VRAM_KEEP_IDLE_NS) { e = nvmtl_vram_keep_take_at(k); drop_surf = e.surf; found = 1; }
-                else { old = nvmtl_vram_keep_take_at(k); stale = 1; }
-                break;
-            }
-            if (g_vram_kept[k].refs) {
-                if (now - g_vram_kept[k].born < NVMTL_VRAM_KEEP_AGE_NS) {
-                    g_vram_kept[k].refs++;
-                    e = g_vram_kept[k];
-                    found = 1;
-                } else {
-                    g_vram_kept[k].retired = 1;
-                }
-                break;
-            }
-            if (now - g_vram_kept[k].born < NVMTL_VRAM_KEEP_AGE_NS &&
-                now - g_vram_kept[k].parked < NVMTL_VRAM_KEEP_IDLE_NS) {
-                g_vram_kept_bytes -= g_vram_kept[k].vb.size;
-                g_vram_kept[k].refs = 1;
-                drop_surf = g_vram_kept[k].surf;
-                g_vram_kept[k].surf = NULL;
-                e = g_vram_kept[k];
-                found = 1;
-            } else {
-                old = nvmtl_vram_keep_take_at(k);
-                stale = 1;
-            }
-            break;
-        }
+        const int slot = nvmtl_vram_keep_find(host, surf, plane, need);
+        if (slot >= 0) e = nvmtl_vram_keep_take_at((unsigned)slot);
+        const bool found = e.surf && !nvmtl_vram_keep_expired(&e, nvmtl_vram_keep_now());
         if (!host) { if (found) g_vram_kept_hit++; else g_vram_kept_miss++; }
         const unsigned long long hit = g_vram_kept_hit, miss = g_vram_kept_miss;
         pthread_mutex_unlock(&g_vram_kept_lock);
-        if (stale) nvmtl_vram_keep_release(&old);
-        if (drop_surf) CFRelease(drop_surf);
         if (!host) { static _Atomic unsigned n; const unsigned count = atomic_fetch_add(&n, 1);
             if (count < 4 || count % 20000 == 0) nvlog("IOSurface VRAM import %s (%llu reused, %llu imported)", found ? "reused" : "missed", hit, miss); }
-        if (found) { *out = e.vb; *born = e.born; return 0; }
+        if (found) { *out = e.vb; *born = e.born; CFRelease(e.surf); return 0; }
+        if (e.surf) nvmtl_vram_keep_release(&e);
     }
     memset(out, 0, sizeof *out);
     *born = nvmtl_vram_keep_now();
-    if (host) { memset(out, 0, sizeof *out); return -1; }
-    const int rc = nvmtl_vk_surface_vram(sid, (uint32_t)plane, need, out);
-    if (!rc && surf && sid && cap && out->size && out->size <= cap) {
-        nvmtl_vram_kept gone = { 0 };
-        int evicted = 0;
-        pthread_mutex_lock(&g_vram_kept_lock);
-        int dup = 0;
-        for (unsigned k = 0; k < g_vram_kept_n; k++) {
-            if (!g_vram_kept[k].retired && !g_vram_kept[k].host && g_vram_kept[k].sid == sid &&
-                g_vram_kept[k].plane == plane && g_vram_kept[k].need == need) { dup = 1; break; }
-        }
-        if (!dup) {
-            if (g_vram_kept_n == NVMTL_VRAM_KEEP_N) {
-                int o = nvmtl_vram_keep_oldest_idle();
-                if (o >= 0) { gone = nvmtl_vram_keep_take_at((unsigned)o); evicted = 1; }
-            }
-            if (g_vram_kept_n < NVMTL_VRAM_KEEP_N) {
-                nvmtl_vram_kept ins = { NULL, sid, plane, need, *out, *born, 0, 0, 1, 0 };
-                g_vram_kept[g_vram_kept_n++] = ins;
-            }
-        }
-        pthread_mutex_unlock(&g_vram_kept_lock);
-        if (evicted) nvmtl_vram_keep_release(&gone);
-    }
-    return rc;
+    if (host) return -1;
+    return nvmtl_vk_surface_vram(IOSurfaceGetID(surf), (uint32_t)plane, need, out);
 }
+// The texture's import, kept for the surface's next wrapper or released. Clears *vb either way.
 static void nvmtl_vram_keep_put(int host, IOSurfaceRef surf, NSUInteger plane, nvk_buffer *vb, uint64_t born) {
     if (!vb->buf) { memset(vb, 0, sizeof *vb); return; }
-    const uint64_t now = nvmtl_vram_keep_now();
     const uint64_t cap = nvmtl_vram_keep_cap();
-    if (!host) {
-        nvmtl_vram_kept gone[NVMTL_VRAM_KEEP_N];
-        unsigned ng = 0;
-        int tracked = 0, still_live = 0, parked = 0;
-        pthread_mutex_lock(&g_vram_kept_lock);
-        for (unsigned k = 0; k < g_vram_kept_n; k++) {
-            if (g_vram_kept[k].host || g_vram_kept[k].vb.buf != vb->buf || !g_vram_kept[k].refs) continue;
-            tracked = 1;
-            if (g_vram_kept[k].refs > 1) { g_vram_kept[k].refs--; still_live = 1; break; }
-            nvmtl_vram_kept e = nvmtl_vram_keep_take_at(k);
-            e.refs = 0;
-            if (!e.retired && surf && cap && e.vb.size && e.vb.size <= cap && now - e.born < NVMTL_VRAM_KEEP_AGE_NS) {
-                while (g_vram_kept_bytes > cap - e.vb.size) {
-                    int o = nvmtl_vram_keep_oldest_idle();
-                    if (o < 0) break;
-                    gone[ng++] = nvmtl_vram_keep_take_at((unsigned)o);
-                }
-                if (g_vram_kept_n < NVMTL_VRAM_KEEP_N && g_vram_kept_bytes <= cap - e.vb.size) {
-                    CFRetain(surf);
-                    e.surf = surf;
-                    e.sid = (uint32_t)IOSurfaceGetID(surf);
-                    e.parked = now;
-                    e.refs = 0;
-                    g_vram_kept[g_vram_kept_n++] = e;
-                    g_vram_kept_bytes += e.vb.size;
-                    parked = 1;
-                }
-            }
-            break;
-        }
-        pthread_mutex_unlock(&g_vram_kept_lock);
-        for (unsigned k = 0; k < ng; k++) nvmtl_vram_keep_release(&gone[k]);
-        if (still_live || parked) {
-            memset(vb, 0, sizeof *vb);
-            if (parked) nvmtl_vram_keep_schedule();
-            return;
-        }
-        nvmtl_vram_keep_drop(0, vb);
-        memset(vb, 0, sizeof *vb);
-        return;
-    }
-    if (!surf || !cap || !vb->size || vb->size > cap || now - born >= NVMTL_VRAM_KEEP_AGE_NS) {
+    if (!surf || !vb->size || vb->size > cap) {
         nvmtl_vram_keep_drop(host, vb); memset(vb, 0, sizeof *vb); return;
     }
-    nvmtl_vram_kept e = { surf, 0, plane, 0, *vb, born, now, host, 0, 0 }, gone[NVMTL_VRAM_KEEP_N];
+    nvmtl_vram_kept e = { surf, plane, host ? 0 : vb->size, *vb, born, 0, host };
+    nvmtl_vram_kept gone[NVMTL_VRAM_KEEP_N];
     unsigned ng = 0;
-    int parked = 0;
     CFRetain(surf);
+    memset(vb, 0, sizeof *vb);
     pthread_mutex_lock(&g_vram_kept_lock);
-    while (g_vram_kept_n == NVMTL_VRAM_KEEP_N || g_vram_kept_bytes > cap - vb->size) {
-        int o = nvmtl_vram_keep_oldest_idle();
-        if (o < 0) break;
-        gone[ng++] = nvmtl_vram_keep_take_at((unsigned)o);
+    e.parked = nvmtl_vram_keep_now();
+    const int slot = nvmtl_vram_keep_find(host, surf, plane, e.need);
+    const bool keep_existing = slot >= 0 && g_vram_kept[slot].born > e.born &&
+                               !nvmtl_vram_keep_expired(&g_vram_kept[slot], e.parked);
+    if (nvmtl_vram_keep_expired(&e, e.parked) || keep_existing) {
+        pthread_mutex_unlock(&g_vram_kept_lock);
+        nvmtl_vram_keep_release(&e);
+        if (keep_existing) nvmtl_vram_keep_note_duplicate(host);
+        return;
     }
-    if (g_vram_kept_n < NVMTL_VRAM_KEEP_N && g_vram_kept_bytes <= cap - vb->size) {
-        g_vram_kept[g_vram_kept_n++] = e;
-        g_vram_kept_bytes += vb->size;
-        parked = 1;
+    // Several live wrappers can return the same key in either order. Keep
+    // the younger import before applying pressure to unrelated entries.
+    if (slot >= 0) gone[ng++] = nvmtl_vram_keep_take_at((unsigned)slot);
+    // Both host-page and family imports hold the surface alive. Bound their combined
+    // bytes as well as their count, particularly on small-BAR1 and multi-display systems.
+    while (g_vram_kept_n && (g_vram_kept_n == NVMTL_VRAM_KEEP_N || g_vram_kept_bytes > cap - e.vb.size)) {
+        unsigned o = 0; for (unsigned k = 1; k < g_vram_kept_n; k++) if (g_vram_kept[k].parked < g_vram_kept[o].parked) o = k;
+        gone[ng++] = nvmtl_vram_keep_take_at(o);
     }
+    g_vram_kept[g_vram_kept_n++] = e;
+    g_vram_kept_bytes += e.vb.size;
     pthread_mutex_unlock(&g_vram_kept_lock);
     for (unsigned k = 0; k < ng; k++) nvmtl_vram_keep_release(&gone[k]);
-    if (!parked) { CFRelease(surf); nvmtl_vram_keep_drop(host, vb); }
-    memset(vb, 0, sizeof *vb);
-    if (parked) nvmtl_vram_keep_schedule();
+    if (slot >= 0) nvmtl_vram_keep_note_duplicate(host);
+    nvmtl_vram_keep_schedule();
 }
 static int nvmtl_surface_image_create(NVMTLTexture *t, IOSurfaceRef surf, NSUInteger plane, uint32_t w, uint32_t h,
                                       uint32_t vkf, uint32_t bpp, int a8, int stex)
@@ -2007,6 +1970,54 @@ static NSUInteger nvmtl_surface_usage(NSUInteger usage, BOOL fbo, BOOL storage) 
 }
 
 static char nvmtl_surface_cache_key;
+static void nvmtl_pair_p010_textures(NVMTLTexture *t, NSMapTable *cache) {
+    if (!t || !t->_surf || t->_plane > 1 || !nvmtl_p010_windowserver_texture(t)) return;
+    const NSUInteger plane = t->_plane == 0 ? 1 : 0;
+    const MTLPixelFormat siblingFormat = plane == 0 ? MTLPixelFormatR16Unorm : MTLPixelFormatRG16Unorm;
+    const uint64_t key[] = {
+        IOSurfaceGetID(t->_surf), plane, IOSurfaceGetWidthOfPlane(t->_surf, (uint32_t)plane),
+        IOSurfaceGetHeightOfPlane(t->_surf, (uint32_t)plane), siblingFormat, t->_ropt, 0
+    };
+    NVMTLTexture *sibling = [cache objectForKey:[NSData dataWithBytes:key length:sizeof key]];
+    if (!nvmtl_p010_windowserver_texture(sibling) || sibling->_plane != plane || sibling->_surf != t->_surf ||
+        sibling->_ropt != t->_ropt) return;
+    t->_biplanarCompanion = sibling;
+    sibling->_biplanarCompanion = t;
+}
+static void nvmtl_pair_biplanar_textures(NVMTLTexture *t, NSMapTable *cache) {
+    if (!t->_surf || t->_fbo || t->_usage != MTLTextureUsageShaderRead ||
+        IOSurfaceGetPlaneCount(t->_surf) != 2 || t->_plane > 1) return;
+    const uint32_t format = IOSurfaceGetPixelFormat(t->_surf);
+    MTLPixelFormat lumaFormat, chromaFormat;
+    switch (format) {
+    case 0x34323076u: // '420v'
+    case 0x34323066u: // '420f'
+        lumaFormat = MTLPixelFormatR8Unorm;
+        chromaFormat = MTLPixelFormatRG8Unorm;
+        break;
+    case 0x78343230u: // 'x420'
+    case 0x78663230u: // 'xf20'
+        lumaFormat = MTLPixelFormatR16Unorm;
+        chromaFormat = MTLPixelFormatRG16Unorm;
+        break;
+    default:
+        return;
+    }
+    const bool luma = t->_plane == 0;
+    if (t->_fmt != (luma ? lumaFormat : chromaFormat) ||
+        t->_i.w != IOSurfaceGetWidthOfPlane(t->_surf, t->_plane) ||
+        t->_i.h != IOSurfaceGetHeightOfPlane(t->_surf, t->_plane)) return;
+    const NSUInteger plane = luma ? 1 : 0;
+    const uint64_t key[] = {
+        IOSurfaceGetID(t->_surf), plane, IOSurfaceGetWidthOfPlane(t->_surf, plane),
+        IOSurfaceGetHeightOfPlane(t->_surf, plane),
+        luma ? chromaFormat : lumaFormat, t->_ropt, 0
+    };
+    NVMTLTexture *sibling = [cache objectForKey:[NSData dataWithBytes:key length:sizeof key]];
+    if (!sibling || sibling->_usage != MTLTextureUsageShaderRead || sibling->_surf != t->_surf) return;
+    t->_biplanarCompanion = sibling;
+    sibling->_biplanarCompanion = t;
+}
 - (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)d iosurface:(IOSurfaceRef)surf plane:(NSUInteger)plane {
     @synchronized(self) {
         NSMapTable *cache = objc_getAssociatedObject(self, &nvmtl_surface_cache_key);
@@ -2053,6 +2064,8 @@ static char nvmtl_surface_cache_key;
         if (alias) {
             alias->_viewParent = nil; alias->_usage = nvmtl_surface_usage(d.usage, t->_fbo, alias->_stex); alias->_ropt = t->_ropt; alias->_fbo = t->_fbo;
             nvmtl_texture_desc_swizzle(alias, d);
+            // Cache hits must pair the retained P010 roots too; the wrapper alias itself is short-lived.
+            if (nvmtl_p010_windowserver_texture(backing)) nvmtl_pair_p010_textures(backing, cache);
             return alias;
         }
     }
@@ -2065,7 +2078,12 @@ static char nvmtl_surface_cache_key;
     t->_stex = t->_i.storage == 1;
     t->_usage = nvmtl_surface_usage(d.usage, t->_fbo, t->_stex);
     nvmtl_texture_desc_swizzle(t, d);
-    if (key && (!t->_vramOn || t->_surfaceLinear.img)) [cache setObject:t forKey:key];
+    if (key && (!t->_vramOn || t->_surfaceLinear.img)) {
+        [cache setObject:t forKey:key];
+        // Preserve the broader NV12 pairing while using the strict P010 predicate for Main10.
+        if (nvmtl_p010_windowserver_texture(t)) nvmtl_pair_p010_textures(t, cache);
+        else if (!nvmtl_surface_widen_usage(NO)) nvmtl_pair_biplanar_textures(t, cache);
+    }
     nvlog("newTextureWithDescriptor:iosurface:%p plane:%lu -> %p (%zux%zu fmt %lu)",
           (void *)surf, (unsigned long)plane, (__bridge void *)t, w, h, (unsigned long)d.pixelFormat);
     return t; }
@@ -2996,8 +3014,7 @@ static void nvmtl_log_compute_descriptor(MTLComputePipelineDescriptor *d) {
     return t;
 }
 - (id<MTLSharedEvent>)newSharedEventWithHandle:(MTLSharedEventHandle *)h {
-    nvlog("newSharedEventWithHandle: %p -> nil (cross-process shared events are not built; apps3)", (__bridge void *)h);
-    return nil;
+    return h ? [super newSharedEventWithHandle:h] : nil;
 }
 
 - (id<MTLDepthStencilState>)newDepthStencilStateWithDescriptor:(MTLDepthStencilDescriptor *)dd {
@@ -3233,7 +3250,16 @@ static void nvmtl_log_compute_descriptor(MTLComputePipelineDescriptor *d) {
     nvlog("newResidencySetWithDescriptor: -> %p (residency is implicit here)", (__bridge void *)r); return r;
 }
 - (id<MTLEvent>)newEvent { NVMTLEvent *e = [NVMTLEvent new]; e->_dev = self; return e; }
-- (id<MTLSharedEvent>)newSharedEvent { NVMTLSharedEvent *e = [NVMTLSharedEvent new]; e->_dev = self; return e; }
+- (id<MTLSharedEvent>)newSharedEvent {
+    // Native Metal command buffers require a kernel-backed event for cross-GPU waits and signals.
+    id<MTLSharedEvent> nativeEvent = [super newSharedEvent];
+    if (nativeEvent) return nativeEvent;
+    // A software event cannot be passed to a command buffer on a native device.
+    if (nvmtl_other_metal_gpu()) return nil;
+    NVMTLSharedEvent *event = [NVMTLSharedEvent new];
+    event->_dev = self;
+    return event;
+}
 - (MTLArgumentBuffersTier)argumentBuffersSupport { return MTLArgumentBuffersTier2; }
 // Whether this process is a game, by what macOS's own Game Mode daemon reads from the app's Info.plist: the games category, or
 // LSSupportsGameMode. Used only by the opt-in Game Mode GPU priority (nvmtl_game_priority.h).

@@ -12,32 +12,44 @@ from test_support import method
 
 source = (ROOT / 'plugin/nvmtl_vk.c').read_text()
 methods = '\n'.join(method(source, name) for name in [
-    'static uint64_t nvmtl_host_pages_cap(', 'void nvmtl_vk_host_pages_drop(',
-    'static int nvmtl_hp_share_on(', 'static void nvmtl_hp_expire(', 'static int nvmtl_hp_lease(',
+    'static void nvmtl_host_pages_cap_init(', 'static uint64_t nvmtl_host_pages_cap(',
+    'static bool nvmtl_host_pages_reserve(', 'void nvmtl_vk_host_pages_drop(',
     'static nvk_buffer *nvmtl_host_pages(', 'static void nvmtl_host_pages_done('])
 fixture = r'''
 #include <assert.h>
+#include <pthread.h>
+#include <sched.h>
+#include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <stdatomic.h>
 #include <string.h>
-#include <time.h>
-#include <pthread.h>
-#include "nvmtl_import_cache.h"
 typedef struct { void *buf,*map; size_t size; } nvk_buffer;
-static void nvlog(const char *fmt,...) { (void)fmt; }
-static nvmtl_ic g_hp_ic;
-static pthread_mutex_t g_hp_lock = PTHREAD_MUTEX_INITIALIZER;
-static __thread struct { int set; uint32_t sid; uint64_t cookie; } t_hp_key;
-static __thread void *t_hp_leased;
 static _Atomic uint64_t g_host_pages_kept;
-static unsigned imports,drops;static int refused;
+static uint64_t g_host_pages_cap;
+static _Atomic unsigned imports, drops;
+static int refused;
 static int nvmtl_vk_buffer_import_host(void *base,size_t bytes,nvk_buffer *out) {
     ++imports;if(refused)return -1;*out=(nvk_buffer){base,base,bytes};return 0;
 }
 static void nvmtl_vk_buffer_destroy(nvk_buffer *buffer) { assert(buffer->buf);++drops;memset(buffer,0,sizeof *buffer); }
 @@METHODS@@
+enum { HOST_THREADS = 8 };
+static _Atomic unsigned acquired, kept_count;
+static void *compete_for_budget(void *key) {
+    nvk_buffer cache = {0}, tmp = {0};
+    const size_t bytes = 600 * 1024;
+    nvk_buffer *result = nvmtl_host_pages(&cache, key, bytes, &tmp);
+    assert(result && (result == &cache || result == &tmp));
+    if (result == &cache) kept_count++;
+    acquired++;
+    while (acquired < HOST_THREADS) sched_yield();
+    assert(kept_count == 1);
+    nvmtl_host_pages_done(&cache, result);
+    nvmtl_vk_host_pages_drop(&cache);
+    return NULL;
+}
 int main(int argc,char **argv) {
     nvk_buffer a={0},b={0},tmp={0};const size_t bytes=600*1024;
     nvk_buffer *one=nvmtl_host_pages(&a,(void *)0x10000,bytes,&tmp);assert(one);
@@ -61,7 +73,13 @@ int main(int argc,char **argv) {
     unsigned saved=drops;nvmtl_vk_host_pages_drop(&b);nvmtl_vk_host_pages_drop(NULL);assert(drops==saved);
     one=nvmtl_host_pages(NULL,(void *)0x60000,bytes,&tmp);assert(one==&tmp&&!g_host_pages_kept);
     nvmtl_host_pages_done(NULL,one);assert(drops==saved+1);
-    puts("PASS: import reuse, shared budget, temporary fallback, moved/resized pages, refusal accounting and idempotent cleanup");
+    pthread_t workers[HOST_THREADS];
+    for (uintptr_t i = 0; i < HOST_THREADS; ++i) {
+        assert(!pthread_create(&workers[i], NULL, compete_for_budget, (void *)(0x70000 + i * 0x1000)));
+    }
+    for (unsigned i = 0; i < HOST_THREADS; ++i) assert(!pthread_join(workers[i], NULL));
+    assert(!g_host_pages_kept);
+    puts("PASS: imported-page reuse, concurrent budget, temporary fallback, moved/resized pages, refused import and idempotent cleanup");
 }
 '''
 with tempfile.TemporaryDirectory(prefix='nvmtl-host-page-cache-') as directory:
@@ -70,4 +88,6 @@ with tempfile.TemporaryDirectory(prefix='nvmtl-host-page-cache-') as directory:
     subprocess.run(['xcrun', 'clang', '-O1', '-g', '-fsanitize=address,undefined',
                     '-fno-sanitize-recover=all', '-I' + str(ROOT / 'plugin'), str(directory / 'test.c'), '-o', str(directory / 'test')], check=True)
     subprocess.run([str(directory / 'test')], env={**os.environ, 'NVMTL_HOST_PAGES_MB': '1'}, check=True)
-    subprocess.run([str(directory / 'test'), 'off'], env={**os.environ, 'NVMTL_HOST_PAGES_MB': '0'}, check=True)
+    for value in ('0', '-1', '17592186044416', '18446744073709551616', 'invalid'):
+        subprocess.run([str(directory / 'test'), 'off'],
+                       env={**os.environ, 'NVMTL_HOST_PAGES_MB': value}, check=True)

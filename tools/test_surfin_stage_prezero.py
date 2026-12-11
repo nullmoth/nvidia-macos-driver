@@ -42,7 +42,7 @@ for signature in ('static int nvmtl_surfin_run_staged(', 'static int nvmtl_surfi
 
 queued = body(objects, 'static void nvmtl_surface_in_for_cb(')
 arm('a queued surface still records the post-upload layout when it is queued',
-    'sr->_i.layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;' in queued)
+    '_i.layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;' in queued)
 
 staged_switch = body(vk, 'static void nvmtl_surfin_stage_batch_init(void)')
 arm('staged surface-in batching has an opt-out', 'NVMTL_SURFIN_STAGE_BATCH' in staged_switch)

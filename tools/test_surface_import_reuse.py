@@ -41,11 +41,11 @@ static void nvmtl_vk_buffer_destroy(nvk_buffer *out) {
     drops++; memset(out, 0, sizeof *out);
 }
 static void nvmtl_vk_host_pages_drop(nvk_buffer *out) { host_drops++; nvmtl_vk_buffer_destroy(out); }
-static struct __IOSurface surfaces[300];
+static struct __IOSurface surfaces[128];
 static void drain(void) {
     now += NVMTL_VRAM_KEEP_AGE_NS + 1;
     nvmtl_vram_keep_sweep(); assert(!g_vram_kept_n && !g_vram_kept_bytes);
-    for (unsigned i=0; i<300; i++) assert(surfaces[i].refs==1);
+    for (unsigned i=0; i<128; i++) assert(surfaces[i].refs==1);
 }
 static void *worker(void *arg) {
     const unsigned id=(unsigned)(uintptr_t)arg;
@@ -57,7 +57,7 @@ static void *worker(void *arg) {
     return NULL;
 }
 int main(int argc, char **argv) { @autoreleasepool {
-    for (unsigned i=0; i<300; i++) { surfaces[i].id=i+1; surfaces[i].refs=1; }
+    for (unsigned i=0; i<128; i++) { surfaces[i].id=i+1; surfaces[i].refs=1; }
     nvk_buffer b={0}, other={0}; uint64_t born, other_born;
     const uint64_t cap=nvmtl_vram_keep_cap();
     if (argc>1 && !strcmp(argv[1], "invalid")) { assert(cap==(128ull<<20)); return 0; }
@@ -80,52 +80,44 @@ int main(int argc, char **argv) { @autoreleasepool {
         nvmtl_vram_keep_put(0,&surfaces[0],0,&b,born);
     }
     assert(!nvmtl_vram_keep_get(0,&surfaces[0],1,4096,&other,&other_born));
-    assert(other.buf!=first); nvmtl_vram_keep_put(0,&surfaces[0],1,&other,other_born);
+    assert(other.buf!=first); nvmtl_vk_buffer_destroy(&other);
     assert(!nvmtl_vram_keep_get(0,&surfaces[0],0,8192,&other,&other_born));
-    assert(other.buf!=first); nvmtl_vram_keep_put(0,&surfaces[0],0,&other,other_born);
+    assert(other.buf!=first); nvmtl_vk_buffer_destroy(&other);
     drain();
-    unsigned before_imports = atomic_load(&imports), before_drops = atomic_load(&drops);
-    assert(!nvmtl_vram_keep_get(0,&surfaces[0],0,4096,&b,&born));
-    assert(!nvmtl_vram_keep_get(0,&surfaces[0],0,4096,&other,&other_born));
-    assert(b.buf == other.buf && born == other_born && atomic_load(&imports) == before_imports + 1 && surfaces[0].refs == 1);
-    nvmtl_vram_keep_put(0,&surfaces[0],0,&b,born);
-    assert(atomic_load(&drops) == before_drops && surfaces[0].refs == 1 && g_vram_kept_bytes == 0);
-    now += NVMTL_VRAM_KEEP_AGE_NS + 1;
-    nvk_buffer fresh = {0}; uint64_t fresh_born = 0;
-    assert(!nvmtl_vram_keep_get(0,&surfaces[0],0,4096,&fresh,&fresh_born));
-    assert(fresh.buf != other.buf);
-    nvmtl_vram_keep_put(0,&surfaces[0],0,&other,other_born);
-    assert(atomic_load(&drops) == before_drops + 1);
-    nvmtl_vram_keep_put(0,&surfaces[0],0,&fresh,fresh_born);
-    drain();
-    struct __IOSurface alias = { .id = surfaces[0].id, .refs = 1 };
-    before_imports = atomic_load(&imports); before_drops = atomic_load(&drops);
-    assert(!nvmtl_vram_keep_get(0,&surfaces[0],0,4096,&b,&born));
-    assert(!nvmtl_vram_keep_get(0,&alias,0,4096,&other,&other_born));
-    assert(b.buf == other.buf && born == other_born && atomic_load(&imports) == before_imports + 1);
-    assert(surfaces[0].refs == 1 && alias.refs == 1);
-    nvmtl_vram_keep_put(0,&surfaces[0],0,&b,born);
-    assert(atomic_load(&drops) == before_drops && surfaces[0].refs == 1 && alias.refs == 1 && g_vram_kept_bytes == 0);
-    nvmtl_vram_keep_put(0,&alias,0,&other,other_born);
-    assert(atomic_load(&drops) == before_drops && alias.refs == 2 && g_vram_kept_bytes == 4096);
-    assert(!nvmtl_vram_keep_get(0,&surfaces[0],0,4096,&b,&born));
-    assert(b.buf == first || atomic_load(&imports) == before_imports + 1);
-    assert(alias.refs == 1 && surfaces[0].refs == 1 && g_vram_kept_bytes == 0);
-    nvmtl_vram_keep_put(0,&surfaces[0],0,&b,born);
-    assert(surfaces[0].refs == 2 && g_vram_kept_bytes == 4096);
-    drain();
-    assert(alias.refs == 1 && surfaces[0].refs == 1);
-    b=(nvk_buffer){.buf=(void *)0x1234,.map=(void *)0x40000,.size=8192}; born=now;
-    nvmtl_vram_keep_put(1,&surfaces[0],1,&b,born);
-    assert(nvmtl_vram_keep_get(1,&alias,1,0,&other,&other_born));
-    assert(!other.buf && !nvmtl_vram_keep_get(1,&surfaces[0],1,0,&b,&born));
-    nvmtl_vram_keep_put(1,&surfaces[0],1,&b,born); drain(); host_drops=0;
     // Host imports preserve their size/map and use their own accounting destructor.
     b=(nvk_buffer){.buf=(void *)0x1234,.map=(void *)0x40000,.size=8192}; born=now;
     nvmtl_vram_keep_put(1,&surfaces[1],1,&b,born);
     assert(!nvmtl_vram_keep_get(1,&surfaces[1],1,0,&b,&born));
     assert(b.map==(void *)0x40000 && b.size==8192);
     nvmtl_vram_keep_put(1,&surfaces[1],1,&b,born); drain(); assert(host_drops==1);
+    // Two live wrappers have separate imports. Their returns leave at most one
+    // parked owner; a late return cannot displace the younger import.
+    for (unsigned newer_first = 0; newer_first < 2; newer_first++) {
+        assert(!nvmtl_vram_keep_get(0, &surfaces[2], 0, 4096, &b, &born));
+        now++;
+        assert(!nvmtl_vram_keep_get(0, &surfaces[2], 0, 4096, &other, &other_born));
+        assert(b.buf != other.buf);
+        void *newer = other.buf;
+        unsigned old_drops = drops;
+        if (newer_first) nvmtl_vram_keep_put(0, &surfaces[2], 0, &other, other_born);
+        nvmtl_vram_keep_put(0, &surfaces[2], 0, &b, born);
+        if (!newer_first) nvmtl_vram_keep_put(0, &surfaces[2], 0, &other, other_born);
+        assert(!b.buf && !other.buf && drops == old_drops + 1);
+        assert(g_vram_kept_n == 1 && g_vram_kept_bytes == 4096 && surfaces[2].refs == 2);
+        assert(!nvmtl_vram_keep_get(0, &surfaces[2], 0, 4096, &b, &born));
+        assert(b.buf == newer && born == other_born && surfaces[2].refs == 1);
+        nvmtl_vram_keep_put(0, &surfaces[2], 0, &b, born);
+        drain();
+    }
+    // The currently locked span is still checked by the host-page copy path.
+    b = (nvk_buffer){.buf=(void *)0x1234, .map=(void *)0x40000, .size=4096}; born = now;
+    other = (nvk_buffer){.buf=(void *)0x1235, .map=(void *)0x50000, .size=8192}; other_born = ++now;
+    nvmtl_vram_keep_put(1, &surfaces[2], 1, &other, other_born);
+    nvmtl_vram_keep_put(1, &surfaces[2], 1, &b, born);
+    assert(g_vram_kept_n == 1 && g_vram_kept_bytes == 8192);
+    assert(!nvmtl_vram_keep_get(1, &surfaces[2], 1, 0, &other, &other_born));
+    assert(other.map == (void *)0x50000);
+    nvmtl_vk_host_pages_drop(&other);
     // Size and entry limits independently evict the oldest parked import.
     for (unsigned i=0;i<3;i++) {
         assert(!nvmtl_vram_keep_get(0,&surfaces[i],0,600*1024,&b,&born));
@@ -135,11 +127,12 @@ int main(int argc, char **argv) { @autoreleasepool {
     drain();
     assert(!nvmtl_vram_keep_get(0,&surfaces[0],0,2*1024*1024,&b,&born));
     nvmtl_vram_keep_put(0,&surfaces[0],0,&b,born); assert(!g_vram_kept_n && !b.buf);
-    for (unsigned i=0;i<NVMTL_VRAM_KEEP_N+1;i++) {
+    for (unsigned i=0;i<65;i++) {
         assert(!nvmtl_vram_keep_get(0,&surfaces[i],0,1024,&b,&born));
         nvmtl_vram_keep_put(0,&surfaces[i],0,&b,born); now++;
     }
-    assert(g_vram_kept_n==NVMTL_VRAM_KEEP_N && g_vram_kept_bytes==(uint64_t)NVMTL_VRAM_KEEP_N*1024 && surfaces[0].refs==1); drain();
+    assert(g_vram_kept_n==64 && g_vram_kept_bytes==64*1024 && surfaces[0].refs==1); drain();
+    // Retrieval enforces expiry even before the asynchronous sweeper runs.
     assert(!nvmtl_vram_keep_get(0,&surfaces[0],0,4096,&b,&born)); first=b.buf;
     nvmtl_vram_keep_put(0,&surfaces[0],0,&b,born); now+=NVMTL_VRAM_KEEP_IDLE_NS;
     assert(!nvmtl_vram_keep_get(0,&surfaces[0],0,4096,&b,&born)); assert(first!=b.buf);
@@ -149,7 +142,7 @@ int main(int argc, char **argv) { @autoreleasepool {
     for (unsigned i=0;i<4;i++) assert(!pthread_create(&threads[i],NULL,worker,(void *)(uintptr_t)i));
     for (unsigned i=0;i<4;i++) assert(!pthread_join(threads[i],NULL));
     threaded=0; drain(); assert(scheduled);
-    puts("PASS: identity/plane/size isolation, import reuse, host accounting, byte/count bounds, expiry, ownership and 10000 concurrent transfers");
+    puts("PASS: identity, import reuse, duplicate returns, host accounting, budget, expiry and 10000 concurrent transfers");
 } }
 '''
 with tempfile.TemporaryDirectory(prefix='nvmtl-import-reuse-') as tmp:

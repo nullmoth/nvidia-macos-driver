@@ -28,7 +28,22 @@ locked_escape = locked_escape.replace('NVRMUserClient::esc(', 'LockedClient::esc
 locked_escape = locked_escape.replace('\n{\n', '\n{\n    Gate g(fGate);\n', 1)
 mark_dispatch = method(accel, 'static IOReturn nvAccelSurfVram(')
 mark_dispatch = mark_dispatch[mark_dispatch.index('    if (p->version'):mark_dispatch.index('    // The plugin re-marks')]
-pending = accel[accel.index('static int gSurfGpuOn ='):accel.index('SYSCTL_INT(_debug, OID_AUTO, nvaccel_surface_gpu,')]
+pending_start = accel.index('static int gSurfGpuOn =')
+pending_end = accel.index('// Writer tokens are independent', pending_start)
+pending = (accel[pending_start:pending_end] +
+           method(accel[pending_start:], 'static void nvSurfMark(') + '\n' +
+           method(accel[pending_start:], 'static bool nvSurfWaitReady('))
+writer_current_start = accel.index('// Writer tokens are independent')
+writer_current = method(accel[writer_current_start:], 'static unsigned int nvSurfWriterCurrent(')
+trace_sysctl_start = accel.index('static int nvAccelNmFrameTraceSysctl SYSCTL_HANDLER_ARGS\n{')
+trace_sysctl = method(accel[trace_sysctl_start:], 'static int nvAccelNmFrameTraceSysctl SYSCTL_HANDLER_ARGS')
+gpu_escape = method(accel, 'static unsigned nvSurfGpuEscape(')
+assert 'nvSurfTraceIdentitySafe(id)' in writer_current, 'evicted or timed-out marks must suppress writer attribution'
+for guard in ('gSurfPendOverflowUnknown', 'gSurfPendOverflow[i]', 'nvSurfWriterReset()'):
+    assert guard in trace_sysctl, f'trace enable must preserve the outstanding-mark guard: {guard}'
+assert trace_sysctl.index('gSurfPendOverflowUnknown') < trace_sysctl.index('__atomic_exchange_n(&gNmFrameTrace'), \
+    'trace enable must reject an unknown outstanding mark before opening a capture interval'
+has_group_dispatch = 'NVRM_SS_PLANE_GPU_GROUP' in gpu_escape
 
 fixture = r'''
 #include <atomic>
@@ -45,6 +60,21 @@ fixture = r'''
 #include "nvrm_surfshare_abi.h"
 #include "nvrm_caller_policy.h"
 #include "nvrm_root_owner.h"
+#ifndef NVRM_SS_PLANE_GPU_GROUP
+#define NVRM_SS_PLANE_GPU_GROUP 0x40000000u
+#define NVRM_SS_PLANE_GPU_GROUP_OP_SHIFT 27u
+#define NVRM_SS_PLANE_GPU_GROUP_OP_MASK 0x38000000u
+#define NVRM_SS_PLANE_GPU_GROUP_COOKIE_SHIFT 1u
+#define NVRM_SS_PLANE_GPU_GROUP_COOKIE_MASK 0x07fffffeu
+#define NVRM_SS_PLANE_GPU_GROUP_PROBE 0u
+#define NVRM_SS_PLANE_GPU_GROUP_BEGIN 1u
+#define NVRM_SS_PLANE_GPU_GROUP_JOIN 2u
+#define NVRM_SS_PLANE_GPU_GROUP_READY 3u
+#define NVRM_SS_PLANE_GPU_GROUP_PUBLISH 4u
+#define NVRM_SS_PLANE_GPU_GROUP_ABORT 5u
+#define NVRM_SS_PLANE_GPU_GROUP_PROBE_COOKIE 0x004e4d46u
+#define NVRM_SS_PLANE_GPU_GROUP_CAPABILITY 0x4e4d4632u
+#endif
 using SInt32 = int32_t;
 using SInt64 = int64_t;
 using NvU16 = uint16_t;
@@ -106,7 +136,28 @@ static bool OSCompareAndSwap(SInt32 old, SInt32 value, SInt32 *address) {
 static void OSAddAtomic64(SInt64 value, SInt64 *address) { __atomic_fetch_add(address, value, __ATOMIC_RELAXED); }
 static void proc_selfname(char *name, int length) { std::snprintf(name, length, "%s", caller); }
 static task_t current_task() { return reinterpret_cast<void *>(1); }
-static uint32_t kauth_getuid() { return kNvWindowServerUid; }
+static int gNmFrameTrace;
+static void nvSurfWriterInvalidate(unsigned) {}
+static void nvSurfWriterReset() {}
+static unsigned long long writerGeneration = 1, invalidatedGeneration;
+static unsigned long long nvSurfWriterGenerationFor(unsigned id) { assert(id); return writerGeneration; }
+static void nvSurfWriterInvalidateIfGeneration(unsigned id, unsigned long long generation) {
+    assert(id); if (generation == writerGeneration) invalidatedGeneration = generation;
+}
+static unsigned groupEscapeCalls, groupSid, groupOp, groupCookie, groupPending, groupResponse;
+static unsigned nvSurfWriterGroupEscape(unsigned id, unsigned op, unsigned cookie, bool pending) {
+    ++groupEscapeCalls; groupSid = id; groupOp = op; groupCookie = cookie; groupPending = pending;
+    return groupResponse ? groupResponse : cookie;
+}
+static unsigned nvSurfWriterMark(unsigned id, bool pending, bool traced, bool *markPending, bool *markReady) {
+    assert(id); if (markPending) *markPending = pending; if (markReady) *markReady = !pending;
+    return traced && pending ? 17 : 0;
+}
+static unsigned nvSurfWriterMark(unsigned id, bool pending, bool traced) {
+    return nvSurfWriterMark(id, pending, traced, nullptr, nullptr);
+}
+static thread_local uint32_t callerUid = kNvWindowServerUid;
+static uint32_t kauth_getuid() { return callerUid; }
 static bool nvSurfWaitReady(unsigned int id, bool keepPending = false);
 @@PENDING@@
 @@GPU_ESCAPE@@
@@ -114,6 +165,31 @@ static bool isPending(unsigned id) {
     IOLockLock(gSurfPendLock);
     bool found=false; for (auto p:gSurfPend) if (p.id==id) found=true;
     IOLockUnlock(gSurfPendLock); return found;
+}
+static void overflowChecks() {
+    for (unsigned id=1; id<=32; ++id) nvSurfMark(id,true);
+    assert(isPending(1) && isPending(32) && nvSurfTraceIdentitySafe(2));
+    nvSurfMark(33,true);  // evicts 1 from the primary wait table, but it is not quiescent yet
+    assert(!isPending(1) && isPending(33) && !nvSurfTraceIdentitySafe(1));
+    assert(nvSurfTraceIdentitySafe(2));
+    nvSurfMark(1,false);  // the late READY proves the evicted hold drained
+    assert(nvSurfTraceIdentitySafe(1));
+    puts("PASS: evicted pending IDs remain identity-unsafe until their READY mark");
+}
+static void timeoutOverflowChecks() {
+    nvSurfMark(500,true);
+    assert(!nvSurfWaitReady(500));
+    assert(!isPending(500) && !nvSurfTraceIdentitySafe(500));
+    nvSurfMark(500,false);
+    assert(nvSurfTraceIdentitySafe(500));
+    puts("PASS: timed-out pending IDs remain identity-unsafe until their READY mark");
+}
+static void overflowPoisonChecks() {
+    for (unsigned id=1; id<=32+65; ++id) nvSurfMark(id,true);
+    assert(gSurfPendOverflowUnknown);
+    nvSurfMark(1,false);  // draining known IDs cannot clear an unknown overflow hold
+    assert(!nvSurfTraceIdentitySafe(200) && !nvSurfTraceIdentitySafe(1));
+    puts("PASS: overflow beyond the SID guard capacity stays fail-closed");
 }
 static std::atomic<unsigned> dictionaries, dictionaryDrops, symbolDrops, serviceCalls;
 static bool noMatch, noService, noSymbol;
@@ -196,8 +272,8 @@ struct NVRMUserClient {
     bool fIsCtl=true;
     int fNvfp=0, fFd=-1;
     uint64_t fPm=0;
-    Mapping *fMapList=nullptr;
     NvrmRuntimeDemand fRuntimeDemand;
+    Mapping *fMapList=nullptr;
     uint32_t fRoots[kNvRootSlots] = {};
     unsigned fRootNext = 0;
     std::atomic<unsigned> terminations{0};
@@ -337,11 +413,18 @@ static void dispatchChecks() {
     assert(!client.esc(NVRM_ESC_SURF_DIRTY,&p,sizeof p) && !p.status);
     assert(pmEntries==beforePm && stateAccesses==beforeStates); client.owner.fPassDone=2;
     // Production NVAccel authorization refuses other processes and disabled marks.
-    caller="OBS"; p=request(9);
+    caller="WindowServer"; p=request(9,NVRM_SS_PLANE_GPU_MARK|1);
+    assert(!client.esc(NVRM_ESC_SURF_DIRTY,&p,sizeof p) && !p.status && isPending(9));
+    caller="OBS"; p=request(9,NVRM_SS_PLANE_GPU_MARK|1);
     assert(!client.esc(NVRM_ESC_SURF_DIRTY,&p,sizeof p) && p.status==NVRM_SS_OFF && isPending(9));
-    caller="WindowServer"; gSurfGpuOn=0;
+    caller="WindowServer"; callerUid=501;
+    p=request(10,NVRM_SS_PLANE_GPU_MARK|1);
+    assert(!client.esc(NVRM_ESC_SURF_DIRTY,&p,sizeof p) && p.status==NVRM_SS_OFF && !isPending(10));
+    callerUid=kNvWindowServerUid; gSurfGpuOn=0;
+    p=request(9,NVRM_SS_PLANE_GPU_MARK|1);
     assert(!client.esc(NVRM_ESC_SURF_DIRTY,&p,sizeof p) && p.status==NVRM_SS_OFF && isPending(9));
-    gSurfGpuOn=1; assert(!client.esc(NVRM_ESC_SURF_DIRTY,&p,sizeof p) && !p.status && !isPending(9));
+    gSurfGpuOn=1; p=request(9);
+    assert(!client.esc(NVRM_ESC_SURF_DIRTY,&p,sizeof p) && !p.status && !isPending(9));
     // An already-running stateless mark can finish while real clientClose
     // tears down RM/mappings. New marks after close never enter the service.
     Latch entered, released; markEntered=&entered; releaseMark=&released; blockMark=true;
@@ -355,6 +438,42 @@ static void dispatchChecks() {
     client.gate.mutex.unlock();
     assert(pmEntries==pmExits && !gateDepth && !pmDepth);
     puts("PASS: narrow dispatch, ordinary gate/PM/mapping scope, authorization, adapter readiness and concurrent close");
+}
+static void groupDispatchChecks() {
+    NVRMUserClient client; caller = "WindowServer"; gNmFrameTrace = 1; gSurfGpuOn = 1;
+    groupEscapeCalls = 0; groupResponse = NVRM_SS_PLANE_GPU_GROUP_CAPABILITY;
+    auto probe = request(0, NVRM_SS_PLANE_GPU_MARK | NVRM_SS_PLANE_GPU_GROUP |
+        (NVRM_SS_PLANE_GPU_GROUP_PROBE << NVRM_SS_PLANE_GPU_GROUP_OP_SHIFT) |
+        (NVRM_SS_PLANE_GPU_GROUP_PROBE_COOKIE << NVRM_SS_PLANE_GPU_GROUP_COOKIE_SHIFT));
+    assert(!client.esc(NVRM_ESC_SURF_DIRTY, &probe, sizeof probe));
+    assert(probe.status == NVRM_SS_PLANE_GPU_GROUP_CAPABILITY && groupEscapeCalls == 1);
+    assert(groupSid == 0 && groupOp == NVRM_SS_PLANE_GPU_GROUP_PROBE && !groupPending);
+
+    const unsigned cookie = 23;
+    auto encoded = [](unsigned op, unsigned cookie, bool pending) {
+        return NVRM_SS_PLANE_GPU_MARK | NVRM_SS_PLANE_GPU_GROUP |
+            ((op << NVRM_SS_PLANE_GPU_GROUP_OP_SHIFT) & NVRM_SS_PLANE_GPU_GROUP_OP_MASK) |
+            ((cookie << NVRM_SS_PLANE_GPU_GROUP_COOKIE_SHIFT) & NVRM_SS_PLANE_GPU_GROUP_COOKIE_MASK) |
+            (pending ? 1u : 0u);
+    };
+    groupResponse = cookie;
+    for (const auto op : {NVRM_SS_PLANE_GPU_GROUP_BEGIN, NVRM_SS_PLANE_GPU_GROUP_JOIN}) {
+        auto p = request(9, encoded(op, op == NVRM_SS_PLANE_GPU_GROUP_BEGIN ? 0 : cookie, true));
+        assert(!client.esc(NVRM_ESC_SURF_DIRTY, &p, sizeof p) && p.status == cookie);
+        assert(groupSid == 9 && groupOp == op && groupCookie == (op == NVRM_SS_PLANE_GPU_GROUP_BEGIN ? 0u : cookie));
+        assert(groupPending);
+    }
+    for (const auto op : {NVRM_SS_PLANE_GPU_GROUP_READY, NVRM_SS_PLANE_GPU_GROUP_PUBLISH,
+                          NVRM_SS_PLANE_GPU_GROUP_ABORT}) {
+        auto p = request(9, encoded(op, cookie, false));
+        assert(!client.esc(NVRM_ESC_SURF_DIRTY, &p, sizeof p) && p.status == cookie);
+        assert(groupSid == 9 && groupOp == op && groupCookie == cookie && !groupPending);
+    }
+    const unsigned before = groupEscapeCalls; gNmFrameTrace = 0;
+    auto off = request(9, encoded(NVRM_SS_PLANE_GPU_GROUP_BEGIN, 0, true));
+    assert(!client.esc(NVRM_ESC_SURF_DIRTY, &off, sizeof off) && !off.status);
+    assert(groupEscapeCalls == before && !isPending(9));
+    puts("PASS: production NVAccel dispatch routes PROBE/BEGIN/JOIN/READY/PUBLISH/ABORT and keeps BEGIN trace-gated");
 }
 int main(int argc,char **argv) {
     assert(argc==2); const char *mode=argv[1];
@@ -371,6 +490,10 @@ int main(int argc,char **argv) {
         assert(dictionaries==count && service.references==2);
         puts("PASS: concurrent accelerator discovery retains one reference and releases every losing reference");
     } else if (!std::strcmp(mode,"dispatch")) dispatchChecks();
+    else if (!std::strcmp(mode,"group")) groupDispatchChecks();
+    else if (!std::strcmp(mode,"overflow")) overflowChecks();
+    else if (!std::strcmp(mode,"timeout-overflow")) timeoutOverflowChecks();
+    else if (!std::strcmp(mode,"overflow-poison")) overflowPoisonChecks();
     else if (!std::strcmp(mode,"cycle")) {
         for (unsigned i=0;i<8;i++) cycle<NVRMUserClient>(false);
         for (unsigned i=0;i<4;i++) rmCycle<NVRMUserClient>(false,NVRM_ESC_SURF_DIRTY);
@@ -392,7 +515,7 @@ int main(int argc,char **argv) {
     }
 }
 '''
-fixture = fixture.replace('@@PENDING@@', pending).replace('@@GPU_ESCAPE@@', method(accel, 'static unsigned nvSurfGpuEscape('))
+fixture = fixture.replace('@@PENDING@@', pending).replace('@@GPU_ESCAPE@@', gpu_escape)
 fixture = fixture.replace('@@MARK_DISPATCH@@', mark_dispatch)
 fixture = fixture.replace('@@PM_USE@@', method(pm, 'struct NvXnuPmUse {'))
 fixture = fixture.replace('@@MAP_SCOPE@@', method(nvrm, 'struct NvMapPendingScope {'))
@@ -407,5 +530,9 @@ with tempfile.TemporaryDirectory(prefix='nv-surface-mark-') as directory:
                     '-Wno-unused-parameter', '-Wno-unused-variable', '-Wno-unused-function',
                     '-fsanitize=' + args.sanitizer, '-fno-sanitize-recover=all',
                     '-I' + str(ROOT / 'kexts/NVRM'), str(path / 'test.cpp'), '-o', str(path / 'test')], check=True)
-    for mode in ('cache', 'dispatch', 'cycle', 'locked-control', 'no-match', 'no-service', 'no-symbol'):
+    modes = ('cache', 'dispatch', 'overflow', 'timeout-overflow', 'overflow-poison',
+             'cycle', 'locked-control', 'no-match', 'no-service', 'no-symbol')
+    if has_group_dispatch:
+        modes += ('group',)
+    for mode in modes:
         subprocess.run([str(path / 'test'), mode], check=True, timeout=20)
