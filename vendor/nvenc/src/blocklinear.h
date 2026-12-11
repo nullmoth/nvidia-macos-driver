@@ -3,6 +3,7 @@
 #pragma once
 #include <stddef.h>
 #include <stdint.h>
+#include <stdbool.h>
 
 // byte offset of (x bytes, y rows) in a surface whose rows are pitch bytes (multiple of 64)
 size_t bl_offset(size_t x, size_t y, size_t pitch, unsigned block_height_log2);
@@ -19,6 +20,10 @@ size_t nvenc_in_plane_size(size_t pitch, size_t rows);
 void nvenc_in_tile_plane(uint8_t *dst, const uint8_t *src, size_t src_stride, size_t width, size_t rows, size_t pitch);
 // the inverse: a plane in that layout (pitch) to pitch-linear dst (dst_stride); NVDEC writes the same layout (M8)
 void nvenc_in_untile_plane(uint8_t *dst, size_t dst_stride, const uint8_t *src, size_t width, size_t rows, size_t pitch);
+// Untile two equally wide, even-width 4:2:0 planes in one task or one parallel dispatch.
+void nvenc_in_untile_420(uint8_t *y, size_t y_stride, const uint8_t *y_src,
+                         uint8_t *uv, size_t uv_stride, const uint8_t *uv_src,
+                         size_t width, size_t rows, size_t pitch, bool parallel);
 // The layout of a decoded plane. A plane is rows of 64-byte x 16-row tiles of 1 KB (two 512-byte GOBs, one above the
 // other); the generations differ in how the bytes lie inside a GOB. Mesa's NIL (src/nouveau/nil/tiling.rs and copy.rs,
 // MIT) gives the rule and the three layouts: before Blackwell every colour plane is "TuringColor2D" (nvenc_in_offset

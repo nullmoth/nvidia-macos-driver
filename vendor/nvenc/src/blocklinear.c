@@ -85,6 +85,35 @@ void nvenc_in_untile_plane(uint8_t *dst, size_t dst_stride, const uint8_t *src, 
         for (size_t b = 0; b < bands; b++) untile_band(dst, dst_stride, src, width, b, rows, pitch);
 }
 
+void nvenc_in_untile_420(uint8_t *y, size_t y_stride, const uint8_t *y_src,
+                         uint8_t *uv, size_t uv_stride, const uint8_t *uv_src,
+                         size_t width, size_t rows, size_t pitch, bool parallel)
+{
+    const size_t chroma_rows = (rows + 1) / 2;
+    if (((uintptr_t)y_src | (uintptr_t)uv_src) & 15) {
+        nvenc_in_untile_plane(y, y_stride, y_src, width, rows, pitch);
+        nvenc_in_untile_plane(uv, uv_stride, uv_src, width, chroma_rows, pitch);
+        return;
+    }
+
+    const size_t luma_bands = (rows + 15) / 16;
+    const size_t chroma_bands = (chroma_rows + 15) / 16;
+    const size_t luma_chunk = parallel ? (luma_bands + 1) / 2 : luma_bands;
+    const size_t chroma_chunk = parallel ? (chroma_bands + 1) / 2 : chroma_bands;
+    void (^copy)(size_t) = ^(size_t worker) {
+        const size_t luma_end = worker ? luma_bands : luma_chunk;
+        const size_t chroma_end = worker ? chroma_bands : chroma_chunk;
+        for (size_t band = worker * luma_chunk; band < luma_end; band++)
+            untile_band(y, y_stride, y_src, width, band, rows, pitch);
+        for (size_t band = worker * chroma_chunk; band < chroma_end; band++)
+            untile_band(uv, uv_stride, uv_src, width, band, chroma_rows, pitch);
+    };
+    if (parallel)
+        dispatch_apply(2, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), copy);
+    else
+        copy(0);
+}
+
 // ---- the layouts by generation (blocklinear.h) ----
 int gob_layout_for(unsigned nvdecClass, unsigned elemBytes)
 {
