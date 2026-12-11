@@ -17,6 +17,7 @@
 #include <CoreFoundation/CoreFoundation.h>
 #include <CoreMedia/CoreMedia.h>
 #include <CoreVideo/CoreVideo.h>
+#include <IOSurface/IOSurface.h>
 #include <VideoToolbox/VideoToolbox.h>
 #include <dlfcn.h>
 #include <stdlib.h>
@@ -89,7 +90,15 @@ typedef struct {
     double tIn, tEngine, tPool, tCopy, tEmit, tOut, tLast;   // ms: inside decodeFrame, engine wait, pool, untile, emit; between calls
     uint8_t *tmp; size_t tmpCap;    // a non-contiguous sample, flattened
     // asynchronous output (T8.09): pictures waiting for the output thread (copy, emit, release), in decode order
-    struct OutJob { VTVideoDecoderFrame frame; OSStatus res; VTDecodeInfoFlags fl; CVPixelBufferRef pb; int surf, rel; unsigned w, h, cx, cy, usCopy, usEmit; } q[4];
+    struct OutJob {
+        VTVideoDecoderFrame frame;
+        OSStatus res;
+        VTDecodeInfoFlags fl;
+        CVPixelBufferRef pb;
+        int surf, rel;
+        unsigned w, h, cx, cy, usCopy, usEmit;
+        bool pooled;
+    } q[4];
     unsigned qh, qt; bool async, thrOn, stop; pthread_t thr; pthread_cond_t cv;
 } DState;
 typedef struct OutJob OutJob;
@@ -535,12 +544,104 @@ static OSStatus set_output(DState *s, VTVideoDecoderSession session, CMVideoForm
     return noErr;
 }
 
+// A pooled P010 surface can be handed back after its client released it. Mark it with the surface id and seed used
+// for this frame, then reject any later pool checkout that still carries an older marker. A consumer that acquired a
+// new lease after the stale check wins one unpooled allocation instead of blocking the decoder.
+#define NVENCVT_P010_POOL_MARKER_KEY "org.nvmtl.p010.pool-frame.v1"
+
+static uint64_t nvencvt_p010_pool_marker(uint32_t surface_id, uint32_t seed)
+{
+    return ((uint64_t)surface_id << 32) | seed;
+}
+
+static bool hevc_p010_output(const DState *s)
+{
+    return s->codec == kCMVideoCodecType_HEVC &&
+           (s->pf == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange ||
+            s->pf == kCVPixelFormatType_420YpCbCr10BiPlanarFullRange);
+}
+
+static bool clear_p010_pool_marker(CVPixelBufferRef pb)
+{
+    IOSurfaceRef surface = pb ? CVPixelBufferGetIOSurface(pb) : NULL;
+    if (!surface || IOSurfaceGetPlaneCount(surface) != 2) return false;
+    const OSType format = IOSurfaceGetPixelFormat(surface);
+    if (format != kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange &&
+        format != kCVPixelFormatType_420YpCbCr10BiPlanarFullRange)
+        return false;
+    CFTypeRef previous = IOSurfaceCopyValue(surface, CFSTR(NVENCVT_P010_POOL_MARKER_KEY));
+    const bool was_marked = previous != NULL;
+    if (previous) {
+        CFRelease(previous);
+        IOSurfaceRemoveValue(surface, CFSTR(NVENCVT_P010_POOL_MARKER_KEY));
+    }
+    return was_marked;
+}
+
+static bool p010_row_span_valid(size_t row_bytes, size_t active_row_bytes, size_t rows)
+{
+    return active_row_bytes && rows && row_bytes >= active_row_bytes &&
+           row_bytes <= SIZE_MAX / rows &&
+           (rows - 1) <= (SIZE_MAX - active_row_bytes) / row_bytes;
+}
+
+// Validate the HEVC Main10 destination before the untile writes into it. A compatible-looking CVPixelBuffer can still
+// expose an unexpected surface or plane layout; fail the frame instead of writing beyond the requested image.
+static bool hevc_p010_output_layout(CVPixelBufferRef pb, const DState *s, const OutJob *j,
+                                    IOSurfaceRef *surface_out)
+{
+    if (surface_out) *surface_out = NULL;
+    if (!pb || !s || !j || !surface_out ||
+        CVPixelBufferGetPixelFormatType(pb) != s->pf ||
+        CVPixelBufferGetWidth(pb) != (size_t)j->w ||
+        CVPixelBufferGetHeight(pb) != (size_t)j->h ||
+        CVPixelBufferGetPlaneCount(pb) != 2 || !j->w || !j->h)
+        return false;
+
+    const size_t w = j->w, h = j->h;
+    if (w > SIZE_MAX / 2) return false;
+    const size_t cw = w / 2 + w % 2, ch = h / 2 + h % 2;
+    if (cw > SIZE_MAX / 4) return false;
+    const size_t plane_w[2] = { w, cw }, plane_h[2] = { h, ch };
+    const size_t active_row[2] = { w * 2, cw * 4 };
+    size_t cv_row[2];
+    for (size_t i = 0; i < 2; i++) {
+        cv_row[i] = CVPixelBufferGetBytesPerRowOfPlane(pb, i);
+        if (CVPixelBufferGetWidthOfPlane(pb, i) < plane_w[i] ||
+            CVPixelBufferGetHeightOfPlane(pb, i) < plane_h[i] ||
+            !p010_row_span_valid(cv_row[i], active_row[i], plane_h[i]))
+            return false;
+    }
+
+    IOSurfaceRef surface = CVPixelBufferGetIOSurface(pb);
+    if (surface) {
+        if (IOSurfaceGetPixelFormat(surface) != s->pf ||
+            IOSurfaceGetPlaneCount(surface) != 2 ||
+            IOSurfaceGetWidth(surface) != w ||
+            IOSurfaceGetHeight(surface) != h)
+            return false;
+        for (size_t i = 0; i < 2; i++) {
+            const size_t surface_row = IOSurfaceGetBytesPerRowOfPlane(surface, (uint32_t)i);
+            if (IOSurfaceGetWidthOfPlane(surface, (uint32_t)i) < plane_w[i] ||
+                IOSurfaceGetHeightOfPlane(surface, (uint32_t)i) < plane_h[i] ||
+                surface_row != cv_row[i] ||
+                !p010_row_span_valid(surface_row, active_row[i], plane_h[i]))
+                return false;
+        }
+    }
+    *surface_out = surface;
+    return true;
+}
+
 // A buffer for the picture: from our own pool (made with the client's destination attributes, so that VideoToolbox
 // hands the picture over instead of transferring it) or the session's pool, or for a frame of another size (VP9 / AV1
 // resizing) one made with the pool's attributes but its own size (the pool's Width / Height keys would win over
 // CVPixelBufferCreate's arguments)
-static OSStatus output_buffer(DState *s, unsigned w, unsigned h, CVPixelBufferRef *pb)
+static OSStatus output_buffer(DState *s, unsigned w, unsigned h, CVPixelBufferRef *pb, bool *pooled)
 {
+    if (!pb || !pooled) return kCVReturnInvalidArgument;
+    *pb = NULL;
+    *pooled = false;
     if (!getenv("NVDEC_KEEPSIZE") && ((int)w != s->w || (int)h != s->h)) {
         // a new frame size: give VideoToolbox pixel buffer attributes of that size (else it converts each picture to the
         // old size for clients like ffmpeg that keep their session across the change: AV1 after a new sequence header)
@@ -549,7 +650,19 @@ static OSStatus output_buffer(DState *s, unsigned w, unsigned h, CVPixelBufferRe
         set_output(s, s->session, s->fmt, s->pf, s->pf == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange || s->pf == kCVPixelFormatType_420YpCbCr10BiPlanarFullRange);
     }
     CVPixelBufferPoolRef pool = s->ownPool ? s->ownPool : VTDecoderSessionGetPixelBufferPool(s->session);
-    if (pool && (int)w == s->w && (int)h == s->h) return CVPixelBufferPoolCreatePixelBuffer(NULL, pool, pb);
+    if (pool && (int)w == s->w && (int)h == s->h) {
+        for (unsigned attempt = 0; attempt < 4; attempt++) {
+            const OSStatus status = CVPixelBufferPoolCreatePixelBuffer(NULL, pool, pb);
+            if (status != kCVReturnSuccess || !*pb) return status;
+            if (clear_p010_pool_marker(*pb)) {
+                CVPixelBufferRelease(*pb);
+                *pb = NULL;
+                continue;
+            }
+            *pooled = true;
+            return status;
+        }
+    }
     CFDictionaryRef pa = pool ? CVPixelBufferPoolGetPixelBufferAttributes(pool) : NULL;
     CFMutableDictionaryRef a = pa ? CFDictionaryCreateMutableCopy(NULL, 0, pa)
                                   : CFDictionaryCreateMutable(NULL, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
@@ -569,17 +682,52 @@ static void out_copy(DState *s, OutJob *j)
     if (!j->pb || j->surf < 0 || j->res) return;
     const double tc = nowms();
     CVPixelBufferRef pb = j->pb;
-    CVPixelBufferLockBaseAddress(pb, 0);
+    const bool p010 = hevc_p010_output(s);
+    IOSurfaceRef p010_surface = NULL;
+    if (p010 && !hevc_p010_output_layout(pb, s, j, &p010_surface)) {
+        j->res = kVTVideoDecoderMalfunctionErr;
+        return;
+    }
+    if (CVPixelBufferLockBaseAddress(pb, 0) != kCVReturnSuccess) {
+        j->res = kVTVideoDecoderMalfunctionErr;
+        return;
+    }
     uint8_t *y = CVPixelBufferGetBaseAddressOfPlane(pb, 0), *uv = CVPixelBufferGetBaseAddressOfPlane(pb, 1);
     const size_t ys = CVPixelBufferGetBytesPerRowOfPlane(pb, 0), uvs = CVPixelBufferGetBytesPerRowOfPlane(pb, 1);
+    if (!y || !uv) {
+        CVPixelBufferUnlockBaseAddress(pb, 0);
+        j->res = kVTVideoDecoderMalfunctionErr;
+        return;
+    }
+    if (p010 && (!p010_row_span_valid(ys, (size_t)j->w * 2, j->h) ||
+                 !p010_row_span_valid(uvs,
+                                      ((size_t)j->w / 2 + (size_t)j->w % 2) * 4,
+                                      (size_t)j->h / 2 + (size_t)j->h % 2))) {
+        CVPixelBufferUnlockBaseAddress(pb, 0);
+        j->res = kVTVideoDecoderMalfunctionErr;
+        return;
+    }
     if (s->codec == CODEC_VP9) vp9dec_read_nv12(s->vp9, j->surf, y, ys, uv, uvs, j->w, j->h);
     else if (s->codec == CODEC_AV1) av1dec_read_nv12(s->av1, j->surf, y, ys, uv, uvs, j->w, j->h);
     else if (s->codec == kCMVideoCodecType_HEVC) hevcdec_read_nv12(s->hevc, j->surf, y, ys, uv, uvs, j->w, j->h, j->cx, j->cy);
     else if (is_mpeg12(s->codec)) mpeg2dec_read_nv12(s->m2, j->surf, y, ys, uv, uvs, j->w, j->h);
     else if (s->codec == kCMVideoCodecType_MPEG4Video) mpeg4dec_read_nv12(s->m4, j->surf, y, ys, uv, uvs, j->w, j->h);
     else h264dec_read_nv12(&s->dec, j->surf, y, ys, uv, uvs, j->w, j->h);
-    CVPixelBufferUnlockBaseAddress(pb, 0);
+    if (CVPixelBufferUnlockBaseAddress(pb, 0) != kCVReturnSuccess) {
+        j->res = kVTVideoDecoderMalfunctionErr;
+        return;
+    }
     if (s->colour && !getenv("NVDEC_NOCOLOUR")) CVBufferSetAttachments(pb, s->colour, kCVAttachmentMode_ShouldPropagate);
+    if (j->pooled && p010 && p010_surface) {
+        const uint32_t sid = (uint32_t)IOSurfaceGetID(p010_surface);
+        const uint32_t seed = IOSurfaceGetSeed(p010_surface);
+        const int64_t marker = (int64_t)nvencvt_p010_pool_marker(sid, seed);
+        CFNumberRef value = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt64Type, &marker);
+        if (value) {
+            IOSurfaceSetValue(p010_surface, CFSTR(NVENCVT_P010_POOL_MARKER_KEY), value);
+            CFRelease(value);
+        }
+    }
     j->usCopy = (unsigned)((nowms() - tc) * 1000);
 }
 
@@ -674,7 +822,7 @@ static OSStatus decode_vp9(DState *s, VTVideoDecoderFrame frame, const uint8_t *
     if (!res && shown >= 0) {
         j.w = s->vp9->w[shown]; j.h = s->vp9->h[shown]; j.rel = shown;
         const double tp = nowms();
-        if (output_buffer(s, j.w, j.h, &j.pb) || !j.pb) res = kVTVideoDecoderMalfunctionErr; else j.surf = shown;
+        if (output_buffer(s, j.w, j.h, &j.pb, &j.pooled) || !j.pb) res = kVTVideoDecoderMalfunctionErr; else j.surf = shown;
         s->tPool += nowms() - tp;
         s->frames++;
     }
@@ -707,7 +855,7 @@ static OSStatus decode_av1(DState *s, VTVideoDecoderFrame frame, const uint8_t *
     if (!res && shown >= 0) {
         j.w = s->av1->w[shown]; j.h = s->av1->h[shown]; j.rel = shown;
         const double tp = nowms();
-        if (output_buffer(s, j.w, j.h, &j.pb) || !j.pb) res = kVTVideoDecoderMalfunctionErr; else j.surf = shown;
+        if (output_buffer(s, j.w, j.h, &j.pb, &j.pooled) || !j.pb) res = kVTVideoDecoderMalfunctionErr; else j.surf = shown;
         s->tPool += nowms() - tp;
         s->frames++;
     }
@@ -734,7 +882,7 @@ static OSStatus decode_hevc(DState *s, VTVideoDecoderFrame frame, const uint8_t 
         if (out) {
             j.w = (unsigned)d->cur_w; j.h = (unsigned)d->cur_h; j.cx = (unsigned)d->cur_crop[0]; j.cy = (unsigned)d->cur_crop[2];
             const double tp = nowms();
-            if (output_buffer(s, j.w, j.h, &j.pb) || !j.pb) res = kVTVideoDecoderMalfunctionErr; else j.surf = d->cur_surf;
+            if (output_buffer(s, j.w, j.h, &j.pb, &j.pooled) || !j.pb) res = kVTVideoDecoderMalfunctionErr; else j.surf = d->cur_surf;
             s->tPool += nowms() - tp;
         }
         s->frames++;
@@ -764,7 +912,7 @@ static OSStatus decode_mpeg2(DState *s, VTVideoDecoderFrame frame, const uint8_t
     if (out) {
         s->tEngine += d->engine_ms; const double tp = nowms();
         j.w = (unsigned)d->cur_w; j.h = (unsigned)d->cur_h; j.rel = d->cur_surf;
-        if (output_buffer(s, j.w, j.h, &j.pb) || !j.pb) res = kVTVideoDecoderMalfunctionErr; else j.surf = d->cur_surf;
+        if (output_buffer(s, j.w, j.h, &j.pb, &j.pooled) || !j.pb) res = kVTVideoDecoderMalfunctionErr; else j.surf = d->cur_surf;
         s->tPool += nowms() - tp;
         s->frames++;
     }
@@ -788,7 +936,7 @@ static OSStatus decode_mpeg4(DState *s, VTVideoDecoderFrame frame, const uint8_t
     if (out) {
         s->tEngine += d->engine_ms; const double tp = nowms();
         j.w = (unsigned)d->cur_w; j.h = (unsigned)d->cur_h;
-        if (output_buffer(s, j.w, j.h, &j.pb) || !j.pb) res = kVTVideoDecoderMalfunctionErr; else j.surf = d->cur_surf;
+        if (output_buffer(s, j.w, j.h, &j.pb, &j.pooled) || !j.pb) res = kVTVideoDecoderMalfunctionErr; else j.surf = d->cur_surf;
         s->tPool += nowms() - tp;
         s->frames++;
     }
