@@ -16,7 +16,7 @@ for need in ['r.supportedDynamicRangeModes |= kIORangeDynamicRangeHDR10', 'if (g
              'mc.colorimetry = NVKMS_OUTPUT_COLORIMETRY_BT2100', 'mc.postcompColorPassthrough = NV_TRUE', 'mc.olut.enabled = NV_FALSE',
              'attribute == kIOFBHDRMetaDataAttribute', 'PE_parse_boot_argn("nvfbhdr"', 'PE_parse_boot_argn("nvfb10bit"']:
     assert need in fb, 'missing in NVRMFB: ' + need
-assert 'nvrmOffer10Bpc(gTenBit, gHdrOn, fHdrCapable) ? kIORangeBitsPerColorComponent10' in fb, 'the timing range must offer 10 bpc when the mode set can scan it (#30)'
+assert 'nvrmOffer10Bpc(gTenBit && !fSdrRgbLimited, gHdrOn, fHdrCapable) ? kIORangeBitsPerColorComponent10' in fb, 'the timing range must offer 10 bpc when the mode set can scan it (#30)'
 assert 'supportedBitsPerColorComponent = kIORangeBitsPerColorComponent8;' not in fb, 'the unconditional 8 bpc range is back'
 
 
