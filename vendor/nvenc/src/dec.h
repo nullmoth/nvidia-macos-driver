@@ -4,6 +4,8 @@
 // Completed frames go into a small queue (h264dec_pop). Headers only: open-gpu-doc's nvdec_drv.h / clc9b0.h and the H.264
 // standard; what the headers do not say is in docs/tasks.md (T8.03, T8.04).
 #pragma once
+#include <stdint.h>
+#include <stdbool.h>
 #include "rm.h"
 #include "channel.h"
 #include "h264parse.h"
@@ -20,7 +22,8 @@ typedef struct {
     bool nonexist;                  // a "non-existing" frame for a frame_num gap (8.2.5.2)
 } DecRef;
 
-typedef struct { int surf, top, bot, w, h; } DecOut;
+typedef struct { int64_t pts_value, pts_epoch; int32_t pts_timescale; bool trace; } DecSource;
+typedef struct { int surf, top, bot, w, h; DecSource source; } DecOut;
 
 typedef struct {
     Rm *rm; Chan chan;
@@ -35,11 +38,12 @@ typedef struct {
     int max_long_term_frame_idx;    // -1 = no long-term frame indices
     int prev_ref_frame_num;         // PrevRefFrameNum (7.4.3), -1 before the first picture
     int last_ref_surf, last_top, last_bot;   // the newest real reference (non-existing frames point at it)
-    struct { bool valid; int surf, par, frame_num, ref, top, bot, w, h; } fld;   // a first field waiting for its second
+    struct { bool valid; int surf, par, frame_num, ref, top, bot, w, h; DecSource source; } fld; // a first field waiting for its second
     DecOut out[4]; int nout;        // completed frames, oldest first
     NvU32 semval;
     // the picture just decoded
     int cur_surf, cur_top, cur_bot, cur_w, cur_h;
+    DecSource source, cur_source;   // input sample that produced the picture / completed output
     unsigned mbs_ok, mbs_err, err_status;
     double engine_ms;
     bool verbose;
@@ -47,6 +51,33 @@ typedef struct {
     // the access unit being collected (slices with start codes, as NVDEC reads them)
     uint8_t *au; size_t auCap, auN; NvU32 auOff[1024]; int auSlices; H264Slice auFirst, auLast;
 } H264Dec;
+
+// Shared H.264 output-queue operations. Kept inline so the queue's surface/source pairing can be tested without opening
+// RM or a hardware decoder; the decoder uses the same helpers below.
+static inline void h264dec_out_push(H264Dec *d, DecOut out)
+{
+    if (d->nout < 4) d->out[d->nout++] = out;
+}
+static inline bool h264dec_out_pop(H264Dec *d, DecOut *out)
+{
+    if (!d->nout) return false;
+    *out = d->out[0];
+    for (int i = 1; i < d->nout; i++) d->out[i - 1] = d->out[i];
+    d->nout--;
+    return true;
+}
+static inline bool h264dec_take_field_out(H264Dec *d, DecOut *out)
+{
+    if (!d->fld.valid) return false;
+    *out = (DecOut){ .surf = d->fld.surf, .top = d->fld.top, .bot = d->fld.bot,
+                     .w = d->fld.w, .h = d->fld.h, .source = d->fld.source };
+    d->fld.valid = false;
+    return true;
+}
+static inline DecSource h264dec_source_for_output(const H264Dec *d, bool secondField)
+{
+    return secondField ? d->fld.source : d->source;
+}
 
 int  h264dec_open(H264Dec *d, Rm *rm, unsigned maxW, unsigned maxH);
 void h264dec_close(H264Dec *d);
@@ -57,6 +88,8 @@ int  h264dec_nal(H264Dec *d, const uint8_t *nal, size_t len);
 int  h264dec_flush(H264Dec *d);
 // The oldest completed frame into cur_surf / cur_top / cur_bot / cur_w / cur_h; false when there is none.
 bool h264dec_pop(H264Dec *d);
+// Attach the current input sample's source timestamp so the completed output surface retains its provenance.
+void h264dec_set_source(H264Dec *d, DecSource source);
 // The decoded picture's surface stays out of reuse until released (it may also stay a reference afterwards).
 void h264dec_release(H264Dec *d, int surf);
 // Copy a decoded surface out as NV12 (luma and interleaved chroma planes with their own strides; w x h, cropped size).

@@ -4,6 +4,11 @@ Imported: src/ and vt/ and LICENSE. Left out: the upstream tools, trace interpos
 documentation (about 100 MB), none of which the library needs.
 
 Changes made here, in this order of importance:
+  vt/nvencvt_dec.c, src/dec.h  Mark completed pooled HEVC P010 output with its IOSurface ID and write seed. A matching
+                 Metal consumer can hold the surface in use until its GPU upload completes, allowing CoreVideo
+                 to recycle the buffer after that handoff. NVMTL_FRAME_TRACE=kernel gates the existing source-frame PTS
+                 event on debug.nvaccel_nmframe_trace, polling at most every 250 ms; the existing value 1 stays always-on.
+
   vt/nvencvt.c   NVEncVT_RegisterDecoders(): registers only the decoders, for the decode service (appended before
                  load_conf).
                  EnableLowLatencyRateControl: declared as a selection property of the H.264 and HEVC encoders, accepted by

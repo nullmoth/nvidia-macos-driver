@@ -171,23 +171,23 @@ static void mark(H264Dec *d, const H264Sps *s, const H264Slice *sl, int surf, in
     trim(d);
 }
 
-static void push_out(H264Dec *d, int surf, int top, int bot, int w, int h)
+static void push_out(H264Dec *d, int surf, int top, int bot, int w, int h, DecSource source)
 {
-    if (d->nout < 4) d->out[d->nout++] = (DecOut){ surf, top, bot, w, h };
+    h264dec_out_push(d, (DecOut){ .surf = surf, .top = top, .bot = bot, .w = w, .h = h, .source = source });
 }
 bool h264dec_pop(H264Dec *d)
 {
-    if (!d->nout) return false;
-    const DecOut o = d->out[0];
-    memmove(d->out, d->out + 1, sizeof d->out[0] * (size_t)--d->nout);
-    d->cur_surf = o.surf; d->cur_top = o.top; d->cur_bot = o.bot; d->cur_w = o.w; d->cur_h = o.h;
+    DecOut o;
+    if (!h264dec_out_pop(d, &o)) return false;
+    d->cur_surf = o.surf; d->cur_top = o.top; d->cur_bot = o.bot; d->cur_w = o.w; d->cur_h = o.h; d->cur_source = o.source;
     return true;
 }
+void h264dec_set_source(H264Dec *d, DecSource source) { d->source = source; }
 static int complete_field(H264Dec *d)   // a waiting first field without a second: a non-paired field, output as it is
 {
-    if (!d->fld.valid) return 0;
-    d->fld.valid = false;
-    push_out(d, d->fld.surf, d->fld.top, d->fld.bot, d->fld.w, d->fld.h);
+    DecOut out;
+    if (!h264dec_take_field_out(d, &out)) return 0;
+    push_out(d, out.surf, out.top, out.bot, out.w, out.h, out.source);
     return 1;
 }
 
@@ -322,11 +322,12 @@ static int decode_pending(H264Dec *d)
     d->auN = 0; d->auSlices = 0;
     if (field && !second) {                                     // wait for the second field
         d->fld.valid = true; d->fld.surf = surf; d->fld.par = par; d->fld.frame_num = sl->frame_num; d->fld.ref = sl->nal_ref_idc != 0;
-        d->fld.top = top; d->fld.bot = bot; d->fld.w = sps->width; d->fld.h = sps->height;
+        d->fld.top = top; d->fld.bot = bot; d->fld.w = sps->width; d->fld.h = sps->height; d->fld.source = d->source;
         return done;
     }
+    const DecSource outSource = h264dec_source_for_output(d, second);
     d->fld.valid = false;
-    push_out(d, surf, top, bot, sps->width, sps->height);
+    push_out(d, surf, top, bot, sps->width, sps->height, outSource);
     return done + 1;
 }
 

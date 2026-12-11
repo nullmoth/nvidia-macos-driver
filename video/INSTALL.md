@@ -24,14 +24,19 @@ plugin and a source/license record in `/Library/GPUBundles/nvmtl/video`.
 `NVMTL_NVENCVT=1` in `/Library/GPUBundles/nvmtl/nvrm610.conf` enables the addon.
 Applications register it when creating a Metal device; VideoToolbox encoder and
 decoder services also register their own codec role at plugin load, without a
-render device. Configuration is applied before service registration. Native
-sandboxed players retain decoder-service delegation, unless they are listed as
-below. A pre-existing explicit setting is preserved. Restart the application
-after changing it; no reboot is needed for a userland codec update.
+render device. Configuration is applied before service registration. On systems
+where a single RTX 30-series PCI display controller is present and the existing
+accelerator bridge is accessible from the QuickTime Player sandbox, QuickTime can
+register the addon's in-process H.264 and HEVC decoders. Systems with a second
+display controller, including a headless iGPU, retain the system decoder route.
+Other native sandboxed players can opt in through the list below. A pre-existing
+explicit setting is preserved. Restart the application after changing it; no
+reboot is needed for a userland codec update.
 
-A sandboxed player such as Stremio can register the hardware decoders in its own
-process when listed in `NVMTL_SANDBOX_NVDEC`. The package lists `Stremio` by
-default. To customize the list, put the setting in the `my settings, kept on update`
+A sandboxed player can register the hardware decoders in its own process when
+listed in `NVMTL_SANDBOX_NVDEC` and its accelerator bridge is accessible. The package
+lists `Stremio` and Tencent Video (`QQLive`) by default. To customize the list, put
+the setting in the `my settings, kept on update`
 block of `nvrm610.conf`. Separate exact process names with commas and keep the
 value within 64 characters for installer updates. Use an empty value to disable
 the list. Remove an app whose picture freezes.
