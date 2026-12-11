@@ -40,9 +40,10 @@ static unsigned long long mach_absolute_time() { return 1; }
 struct NVRMNVDAFramebuffer {
     bool modeOk; unsigned long long fEnableAbs = 0; bool fHotplugBorn = true, fConnectFired = false; unsigned fIndex = 0;
     bool fProxy = false;   // an NVIDIA head, not the proxy for another GPU's panel (which returns before the mode set)
-    int notified = 0, audio = 0;
+    bool fStandby = false;
+    int notified = 0, audio = 0, modesets = 0;
     explicit NVRMNVDAFramebuffer(bool ok) : modeOk(ok) {}
-    bool applyMode() { return modeOk; }
+    bool applyMode() { ++modesets; return modeOk; }
     void refreshDisplayAudioProperties() { audio++; }
     void notifyConnectionChanged(int) { notified++; }
     IOReturn enableController();
@@ -50,6 +51,10 @@ struct NVRMNVDAFramebuffer {
 IOReturn NVRMNVDAFramebuffer::enableController() BODY
 int main() {
     NVRMNVDAFramebuffer good(true), bad(false);
+    NVRMNVDAFramebuffer reserved(true);
+    reserved.fStandby = true;
+    IOReturn standby = reserved.enableController();
+    printf("offline=%d modesets=%d notify=%d audio=%d\n", standby, reserved.modesets, reserved.notified, reserved.audio);
     IOReturn g = good.enableController(), b = bad.enableController();
     printf("RESULT good=%#x bad=%#x good_notified=%d bad_notified=%d bad_audio=%d\n", (unsigned)g, (unsigned)b,
            good.notified, bad.notified, bad.audio);
@@ -69,6 +74,8 @@ def run(src):
 
 
 out = run((ROOT / SRC).read_text())
+arm("an offline reserved framebuffer opens without programming or announcing a head",
+    "offline=0 modesets=0 notify=0 audio=0" in out, out)
 arm("a framebuffer whose boot mode set worked opens", "good=0 " in out, out)
 arm("a framebuffer whose boot mode set failed still opens (no dead framebuffer, no WindowServer abort)", "bad=0 " in out, out)
 arm("  and says so in the log", "the boot mode set failed -- opening anyway" in out, out)
