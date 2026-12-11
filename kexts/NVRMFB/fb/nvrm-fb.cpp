@@ -47,6 +47,7 @@ static inline thread_call_t nvrmfbCall(thread_call_func_t fn, thread_call_param_
 }
 #include "nvrm-hud.h"
 #include "nvrm-fb-safety.h"
+#include "nvrm-sdr-depth.h"
 #include "nvrmfb_scanout_reserve.h"
 #include "nvrmfb_scaled_desktop.h"
 #include "nvrmfb_start_rate.h"
@@ -578,6 +579,7 @@ class NVRMNVDAFramebuffer : public IOFramebuffer {
     // head (or being set) is an HDR10 timing. fScan30: the scanout surface is X2B10G10R10 (told to the accelerator in the
     // nvScanoutInfo reply). fHdrMeta: the mastering metadata WindowServer last sent (kIOFBHDRMetaDataAttribute).
     bool fHdrWant = false;   // the mode being set is HDR10
+    bool fSdrRgbLimited = false;
     bool fPendingScaled = false; unsigned long long fPendingLoad = 0;   // set by setDisplayMode for the mode about to be switched to
     unsigned long long fScalerLimit = 0;   // learned head-scaler load limit (nvrmScalerLoad), 0 = none known
     bool trialScaledMode(const IODetailedTimingInformationV2 &d);
@@ -1936,6 +1938,10 @@ void NVRMNVDAFramebuffer::takeEdid(const NvU8 *src, NvU32 size)
 {
     fEdidSize = (NvU16)(size > sizeof fEdid ? sizeof fEdid : size);
     nvu_copy(fEdid, src, fEdidSize);
+    fSdrRgbLimited = gTenBit && !fHdrWant && !gColorBpc && gColorFormat == (int)kNvrmColorFormatAuto &&
+                     nvrmSdrRgbLimited(fEdid, fEdidSize);
+    if (fSdrRgbLimited)
+        FBLOG("fb%u: sink does not advertise SDR RGB10, retaining automatic link depth", fIndex);
     nvrmEdidPanelSizeMm(fEdid, fEdidSize, &fEdidMmW, &fEdidMmH);
     if (!nvrmEdidVerticalRange(fEdid, fEdidSize, &fVrrMinHz, &fVrrMaxHz)) fVrrMinHz = fVrrMaxHz = 0;
     fHdrCapable = nvrmEdidHdrPq(fEdid, fEdidSize, &fHdrMaxLumCode);
@@ -2084,6 +2090,7 @@ void NVRMNVDAFramebuffer::hotplugFire(thread_call_param_t, thread_call_param_t)
                         FBLOG("hot-plug: display 0x%x went away (fb %u)", handles[i], fb->fIndex);
                         fb->fDpyLost = true;
                         fb->fEdidSize = 0;
+                        fb->fSdrRgbLimited = false;
                         fb->clearDisplayAudioProperties();
                         if (nnotify < sizeof notify / sizeof notify[0]) { fb->retain(); notify[nnotify++] = fb; }
                     }
@@ -2132,6 +2139,7 @@ void NVRMNVDAFramebuffer::hotplugFire(thread_call_param_t, thread_call_param_t)
                   gDpy[k].handle, fb->fIndex);
             fb->fDpyLost = true;
             fb->fEdidSize = 0;
+            fb->fSdrRgbLimited = false;
             fb->clearDisplayAudioProperties();
             if (nnotify < sizeof notify / sizeof notify[0]) { fb->retain(); notify[nnotify++] = fb; }
         }
@@ -3993,7 +4001,7 @@ IOReturn NVRMNVDAFramebuffer::switchMode(IODisplayModeID id, const struct NvKmsK
     struct NvKmsKapiCreateSurfaceParams sp = {};
     sp.planes[0].memory = fMem; sp.planes[0].offset = 0; sp.planes[0].pitch = pitch;
     // A 30-bit mode (HDR10, or nvfb10bit=1) scans an X2B10G10R10 surface; the accelerator is told in the nvScanoutInfo reply.
-    const bool ten = fHdrWant || gTenBit;
+    const bool ten = fHdrWant || (gTenBit && !fSdrRgbLimited);
     const bool hdrBefore = fHdrActive;
     fHdrActive = fHdrWant;
     sp.width = w; sp.height = h; sp.format = ten ? NvKmsSurfaceMemoryFormatX2B10G10R10 : NvKmsSurfaceMemoryFormatX8R8G8B8;
@@ -4536,7 +4544,7 @@ void NVRMNVDAFramebuffer::publishTimingCaps()
     r.minVerticalSyncOffsetClocks = 0;  r.maxVerticalSyncOffsetClocks = 8192;
     r.minVerticalPulseWidthClocks = 1;  r.maxVerticalPulseWidthClocks = 8192;
     r.maxNumLinks = 1; r.minLink0PixelClock = 25000; r.maxLink0PixelClock = 1200000;
-    r.supportedPixelEncoding = kIORangePixelEncodingRGB444; r.supportedBitsPerColorComponent = kIORangeBitsPerColorComponent8 | (nvrmOffer10Bpc(gTenBit, gHdrOn, fHdrCapable) ? kIORangeBitsPerColorComponent10 : 0);
+    r.supportedPixelEncoding = kIORangePixelEncodingRGB444; r.supportedBitsPerColorComponent = kIORangeBitsPerColorComponent8 | (nvrmOffer10Bpc(gTenBit && !fSdrRgbLimited, gHdrOn, fHdrCapable) ? kIORangeBitsPerColorComponent10 : 0);
     r.supportedColorimetryModes = kIORangeColorimetryNativeRGB | kIORangeColorimetrysRGB; r.supportedDynamicRangeModes = kIORangeDynamicRangeSDR;
     if (gHdrOn && fHdrCapable) {   // a PQ-capable display: HDR10 timings in BT.2020/BT.2100 are offered next to the SDR ones
         r.supportedColorimetryModes |= kIORangeColorimetryBT2020 | kIORangeColorimetryBT2100;
