@@ -360,7 +360,10 @@ static int decode_pending(HevcDec *d)
     const double t0 = now_ms();
     memset(d->status.cpu, 0, sizeof(nvdec_status_s));
     chan_submit(c);
-    while (sv[0] != val && now_ms() - t0 < 1000) { }
+    if (rm_class(d->rm, RM_CLS_NVDEC) == 0xc7b0)
+        nvdec_wait_ampere(sv, val, t0);
+    else
+        while (sv[0] != val && now_ms() - t0 < 1000) { }
     d->engine_ms = now_ms() - t0;
     d->auN = 0;
     if (sv[0] != val) { fprintf(stderr, "hevcdec: no completion (error notifier 0x%x)\n", chan_error(c)); return -1; }
