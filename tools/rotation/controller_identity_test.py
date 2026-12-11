@@ -34,6 +34,7 @@ using UInt32=uint32_t;
 struct OSObject { int refs=1; virtual ~OSObject(){}; void retain(){++refs;} void release(){assert(refs>0);if(!--refs)delete this;} };
 struct OSNumber:OSObject { unsigned long long value; explicit OSNumber(unsigned long long n):value(n){};
  unsigned long long unsigned64BitValue(){return value;} unsigned unsigned32BitValue(){return value;} };
+struct OSSymbol:OSObject {};
 struct OSBoolean:OSObject {};
 static OSBoolean trueObject,falseObject;
 static OSObject *kOSBooleanTrue=&trueObject,*kOSBooleanFalse=&falseObject;
@@ -43,13 +44,14 @@ static std::vector<IOService *> registry;
 struct OSIterator:OSObject { std::vector<IOService *> values; size_t next=0;
  explicit OSIterator(const std::vector<IOService *> &); ~OSIterator(); OSObject *getNextObject(); };
 struct IOService:OSObject {
- IOService *parent; std::string name; unsigned long long id; bool pci=false,accept=true;
+ IOService *parent; std::string name; unsigned long long id; bool pci=false,accept=true,inactive=false;
  std::map<std::string,OSObject *> properties;
  IOService(IOService *p,const char *n,unsigned long long i):parent(p),name(n),id(i){}
  ~IOService(){for(auto &p:properties)p.second->release();}
  IOService *getProvider(){return parent;} const char *getName(){return name.c_str();}
  unsigned long long getRegistryEntryID(){return id;}
- void *metaCast(const char *n){return pci&&!strcmp(n,"IOPCIDevice")?this:nullptr;}
+ void *metaCast(const char *n){return (pci&&!strcmp(n,"IOPCIDevice"))||(name=="NMGopFB"&&!strcmp(n,"NMGopFB"))?this:nullptr;}
+ bool isInactive(){return inactive;}
  OSObject *getProperty(const char *n){auto i=properties.find(n);return i==properties.end()?nullptr:i->second;}
  OSObject *copyProperty(const char *n){auto *v=getProperty(n);if(v)v->retain();return v;}
  bool setProperty(const char *n,OSObject *v){if(!accept)return false;v->retain();removeProperty(n);properties[n]=v;return true;}
@@ -68,8 +70,11 @@ static bool OSCompareAndSwapPtr(void *old,void *value,void *volatile *slot){if(*
 static void OSBitOrAtomic(unsigned value,volatile unsigned *slot){*slot|=value;}
 @@CONSTANTS@@
 @@HELPERS@@
+enum {kNvrmGopSlot=4,kAgdcNativeFB=kNvrmGopSlot,kAgdcMaxFB=kAgdcNativeFB+1};
+#define NVRM_GOP_PANEL "NMGopFB"
+#define NVRM_GOP_PIPE "NMGopFBPipeIndex"
 struct NVRMNVDAFramebuffer:IOService {
- unsigned fIndex; bool fRotationEnabled=true;
+ unsigned fIndex; bool fRotationEnabled=true,fHotplugBorn=false,fStandby=false;
  NVRMNVDAFramebuffer(IOService *p,unsigned i):IOService(p,"NVRMFramebuffer",p->id+1000),fIndex(i){}
  bool configureControllerIdentity(IOService *);
 };
@@ -77,14 +82,19 @@ struct NVRMNVDAFramebuffer:IOService {
 static const unsigned kNvMaxFB=5;
 static unsigned gNvHeadsPublished=0;
 static int gNvAccelArmed=0;
+static int gNvScanout=0;
+struct Timer {
+ unsigned queued=0;
+ void setTimeoutMS(unsigned delay){assert(delay>0);++queued;}
+};
 struct DisplayMachine { unsigned getFramebufferCount(){return 0;} };
 struct NVAccel {
  IOService *fPCI,*fFB=nullptr,*fFBs[kNvMaxFB]={}; DisplayMachine *fDM=nullptr;
+ Timer *fLateFramebufferTimer=nullptr; const OSSymbol *fGopCopy=nullptr;
  explicit NVAccel(IOService *p):fPCI(p){}
  ~NVAccel(){if(fFB)fFB->release();for(auto *p:fFBs)if(p)p->release();}
  @@CALLBACK@@
 };
-enum {kAgdcMaxFB=4};
 static IOService *gAgdcFB[kAgdcMaxFB]={};
 static unsigned gAgdcNFB=0;
 static int gAgdcScanLogged=0;
@@ -116,20 +126,20 @@ int main(){
   for(auto *fb:heads)NVAccel::fbPublished(&accelerator,nullptr,fb,nullptr);
   assert(accelerator.fFB==heads[0]&&(gNvHeadsPublished&0x1f)==0x1f);
   for(unsigned i=0;i<4;++i)assert(accelerator.fFBs[i]==heads[i]);
-  nvdaAgdcScan(&gpu);assert(gAgdcNFB==4);
+  nvdaAgdcScan(&gpu,nullptr);assert(gAgdcNFB==4);
   for(unsigned i=0;i<4;++i)assert(gAgdcFB[i]==heads[i]);
   // A second GPU's slot zero must not claim this GPU's slots.
   IOService foreign(&otherRoot,"NVRMFramebuffer",800);foreign.setProperty(NVRM_DISPLAY_INDEX_KEY,0ull,32);
   registry.insert(registry.begin(),&foreign);NVAccel::fbPublished(&accelerator,nullptr,&foreign,nullptr);
-  nvdaAgdcScan(&gpu);assert(gAgdcNFB==4&&gAgdcFB[0]==heads[0]);
+  nvdaAgdcScan(&gpu,nullptr);assert(gAgdcNFB==4&&gAgdcFB[0]==heads[0]);
   // Invalid explicit slots cannot alias slot zero through truncation or fallback.
   IOService bad(&nvrm,"NVRMFramebuffer",900);bad.setProperty("IOFBDependentIndex",0ull,32);
   bad.setProperty(NVRM_DISPLAY_INDEX_KEY,1ull<<40,64);
   registry.insert(registry.begin(),&bad);NVAccel::fbPublished(&accelerator,nullptr,&bad,nullptr);
-  nvdaAgdcScan(&gpu);assert(gAgdcNFB==4&&gAgdcFB[0]==heads[0]);
+  nvdaAgdcScan(&gpu,nullptr);assert(gAgdcNFB==4&&gAgdcFB[0]==heads[0]);
   auto *invalid=new OSObject;bad.setProperty(NVRM_DISPLAY_INDEX_KEY,invalid);invalid->release();
   unsigned long long slot=99;assert(!nvrmFramebufferIndex(&bad,&slot)&&slot==99);
-  NVAccel::fbPublished(&accelerator,nullptr,&bad,nullptr);nvdaAgdcScan(&gpu);assert(gAgdcNFB==4);
+  NVAccel::fbPublished(&accelerator,nullptr,&bad,nullptr);nvdaAgdcScan(&gpu,nullptr);assert(gAgdcNFB==4);
   nvdaAgdcDropTable();registry.erase(registry.begin(),registry.begin()+2);
   // The opt-out restores shared grouping, without changing physical slots.
   boot=0;
@@ -139,14 +149,37 @@ int main(){
   // Rotation disabled (including Sequoia) wins over an explicit split request.
   boot=1;heads[2]->fRotationEnabled=false;assert(heads[2]->configureControllerIdentity(nubs[2]));
   assert(number(heads[2],"IOFBDependentIndex")==2);
+  // A newly discovered output opens a new controller, keeping its accelerator slot.
+  boot=0;heads[2]->fHotplugBorn=true;assert(heads[2]->configureControllerIdentity(nubs[2]));
+  assert(number(heads[2],"IOFBDependentID")==nubs[2]->id);
+  assert(number(heads[2],"IOFBDependentIndex")==0&&number(heads[2],NVRM_DISPLAY_INDEX_KEY)==2);
+  heads[2]->fHotplugBorn=false;
+  // The offline slot joins the boot controller even with independent controllers enabled.
+  boot=1;heads[2]->fRotationEnabled=true;heads[2]->fStandby=true;
+  assert(heads[2]->configureControllerIdentity(nubs[2]));
+  assert(number(heads[2],"IOFBDependentID")==NVRM_LEGACY_CONTROLLER_ID);
+  assert(number(heads[2],"IOFBDependentIndex")==2&&number(heads[2],NVRM_DISPLAY_INDEX_KEY)==2);
+  heads[2]->fStandby=false;
   // Older framebuffer builds still register using their original dependent indices.
   for(auto *fb:heads)fb->removeProperty(NVRM_DISPLAY_INDEX_KEY);
   heads[0]->setProperty("IOFBDependentIndex",0ull,32);heads[1]->setProperty("IOFBDependentIndex",1ull,32);
   heads[2]->setProperty("IOFBDependentIndex",2ull,32);heads[3]->setProperty("IOFBDependentIndex",3ull,32);
-  nvdaAgdcScan(&gpu);assert(gAgdcNFB==4);nvdaAgdcDropTable();
+  nvdaAgdcScan(&gpu,nullptr);assert(gAgdcNFB==4);nvdaAgdcDropTable();
   for(auto *fb:heads){unsigned long long slot=99;assert(nvrmFramebufferIndex(fb,&slot)&&slot==fb->fIndex);}
   // Repeated publication does not replace the original slot or leak references.
   int before=heads[0]->refs;NVAccel::fbPublished(&accelerator,nullptr,heads[0],nullptr);assert(heads[0]->refs==before);
+ }
+ {
+  // Keep boot registration and the optional Intel panel out of the late worker.
+  IOService panel(&nvrm,"NMIntelFB",700);panel.setProperty("IOFBDependentIndex",4ull,32);
+  Timer timer;NVAccel accelerator(&gpu);accelerator.fLateFramebufferTimer=&timer;
+  NVAccel::fbPublished(&accelerator,nullptr,heads[0],nullptr);assert(timer.queued==0);
+  gNvAccelArmed=1;
+  NVAccel::fbPublished(&accelerator,nullptr,heads[1],nullptr);assert(timer.queued==0);
+  gNvScanout=1;
+  NVAccel::fbPublished(&accelerator,nullptr,&panel,nullptr);assert(timer.queued==0);
+  NVAccel::fbPublished(&accelerator,nullptr,heads[2],nullptr);assert(timer.queued==1);
+  NVAccel::fbPublished(&accelerator,nullptr,heads[2],nullptr);assert(timer.queued==1);
  }
  registry.clear();
  // Property failure refuses startup; it cannot publish a partially usable split.
@@ -162,7 +195,7 @@ for token, body in {
     '@@PUBLISH@@': method(FB, 'bool NVRMNVDAFramebuffer::configureControllerIdentity('),
     '@@CALLBACK@@': method(accel, 'static bool fbPublished('),
     '@@DROP@@': method(agdc, 'static void nvdaAgdcDropTable('),
-    '@@SCAN@@': method(agdc, 'static void nvdaAgdcScan(IOService *pci)\n{'),
+    '@@SCAN@@': method(agdc, 'static bool nvdaAgdcScan(IOService *pci, IOService *gop)\n{'),
 }.items():
     fixture = fixture.replace(token, body)
 run(fixture)

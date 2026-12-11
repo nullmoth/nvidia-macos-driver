@@ -19,7 +19,7 @@
 #include "nvrm_bar_move_policy.h"
 #include "nvrm_root_owner.h"
 
-extern "C" int nvrm_ddc_transfer(struct NVRMDdcRequest *);
+extern "C" int nvrm_ddc_transfer(struct NVRMDdcRequest *);   // nvrm_ddc.cpp
 extern "C" int nvrm_edp_backlight(struct NVRMEdpBacklightRequest *);
 extern "C" void nv_xnu_power_refresh(void);   // nv_xnu_power.cpp
 #include <IOKit/IOService.h>
@@ -54,6 +54,7 @@ static bool nvrm_kernel_supported(void) { return version_major == 24 || version_
 #include "nvrm_surfshare_abi.h"
 extern "C" int nvrm_surfshare_rm(struct NVRMSurfShareRm *);
 extern "C" int nvrm_surfshare_pageoff(struct NVRMSurfPageoff *, void *nv);
+extern "C" void nvrm_surfshare_copy_memory(struct NVRMSurfCopyMemory *, void *nv);
 extern "C" task_t current_task(void);
 extern "C" int nvrm_gpuva_alloc(struct NVRMGpuVaRequest *);
 extern "C" int nvrm_gpuva_map(struct NVRMGpuVaRequest *);
@@ -73,9 +74,11 @@ __private_extern__ int _kext_apple_cc = __APPLE_CC__;
 
 #include "nvrm-console.inc"
 
-// Longest a utilization firmware read may take before it counts as hung (chosen by us: two orders above a control
-// round trip, an order below the firmware's own timeout); the read's real duration is logged when it trips.
-static const uint64_t kUtilHangNs = 500ull * 1000 * 1000;
+// This measures the whole RM query, including contention. Give other RM clients time to
+// run after a slow query. Keep the hard cutoff at the 3 s shutdown RM drain budget.
+static const uint64_t kUtilSlowNs = 500ull * 1000 * 1000;
+static const uint64_t kUtilStopNs = 3ull * 1000 * 1000 * 1000;
+static const unsigned kUtilRetrySeconds = 30;
 
 extern "C" { NvBool nvkms_xnu_load(void); }
 static class NVRM *gNVRMService;
@@ -83,6 +86,7 @@ extern "C" nv_state_t *nv_xnu_gpu_state(void);
 extern "C" void nv_xnu_log_init(void);
 extern "C" bool nv_xnu_maps_init(void);
 extern "C" void *nvkms_xnu_kapi_table(void);
+extern "C" unsigned int nvrm_kapi_link_bpc(const void *, unsigned int, unsigned int);
 extern "C" NvU64 nv_xnu_phys_for_kernel_va(const void *va);
 class NVRMDisplay : public IOService { OSDeclareDefaultStructors(NVRMDisplay) };
 OSDefineMetaClassAndStructors(NVRMDisplay, IOService)
@@ -213,7 +217,8 @@ private:
     IOLock      *fEdpBacklightLock = nullptr;
     IOLock      *fUtilizationLock = nullptr;
     void        *fUtilizationState = nullptr;
-    bool         fUtilizationStopping = false;
+    volatile SInt32 fUtilizationStopping = 0;
+    uint64_t     fUtilizationRetryAfter = 0;  // absolute ticks, protected by fUtilizationLock
     uint32_t     fPassDone = 0;
     IOWorkLoop  *fWorkLoop = NULL;
     IOFilterInterruptEventSource *fIntSrc = NULL;
@@ -2002,6 +2007,9 @@ IOReturn NVRM::go(uint32_t pass)
             LOG("event locks created for the control device and the GPU");
             rm_write_registry_string(NULL, NULL, "RmMsg", ":", 1);
             rm_write_registry_dword(NULL, NULL, "ResmanDebugLevel", 0);
+            // Let RM fail the first timed-out RPC when the GSP heartbeat is dead.
+            // Apply the default before nvregdwords so an explicit override still wins.
+            rm_write_registry_dword(NULL, NULL, "RmGspTimeoutClassification", 1);
             {   // NVIDIA's registry options, as NVreg_RegistryDwords: nvregdwords=Key=Value;Key2=Value2
                 static char regdw[256];
                 if (PE_parse_boot_argn("nvregdwords", regdw, sizeof regdw) && regdw[0]) {
@@ -2139,7 +2147,7 @@ void NVRM::stop(IOService *provider)
     // call its platform interface after stop(), when it must answer NotReady.
     if (fUtilizationLock) {
         IOLockLock(fUtilizationLock);
-        fUtilizationStopping = true;
+        OSCompareAndSwap(0, 1, &fUtilizationStopping);
         const bool haveState = fUtilizationState != nullptr;
         IOLockUnlock(fUtilizationLock);
         if (haveState) {
@@ -2238,6 +2246,8 @@ void NVRM::restoreShutdownBars()
 
 void NVRM::systemWillShutdown(IOOptionBits specifier)
 {
+    // Close sampling admission without waiting for an in-flight RM query.
+    OSCompareAndSwap(0, 1, &fUtilizationStopping);
     if (fConsole) fConsole->finish();
     if (fRtd3Lock) {
         IOLockLock(fRtd3Lock);
@@ -2774,19 +2784,27 @@ IOReturn NVRM::callPlatformFunction(const OSSymbol *fn, bool wait, void *p1, voi
         int counted = 0;
         if (!nv_xnu_pm_try_enter(&counted)) return kIOReturnNotReady;
         IOLockLock(fUtilizationLock);
-        const bool ready = !fUtilizationStopping && !isInactive() && fAdapter && fPassDone >= 2 &&
-                           OSAddAtomic(0, &fGpuPm) == kGpuPmRunning;
-        // A hung firmware read must not be repeated: it holds the RM's exclusive lock for its whole duration, and
-        // re-issued every second it keeps other processes and the window server blocked, which stalls shutdown.
-        // Longer than kUtilHangNs is a firmware that stopped answering, not a slow GPU, so the sampler stops for the
-        // rest of this boot; a fast failure keeps retrying.
-        const uint64_t utilT0 = mach_absolute_time();
-        const bool ok = ready && nvrm_query_utilization(fNv.gpu_id, &fUtilizationState, sample);
-        uint64_t utilNs = 0; absolutetime_to_nanoseconds(mach_absolute_time() - utilT0, &utilNs);
-        if (ready && utilNs > kUtilHangNs) {
-            fUtilizationStopping = true;
-            LOG("utilization: a firmware read took %llu ms (limit %llu) - sampling stopped for this boot so the RM lock is not held again",
-                (unsigned long long)(utilNs / 1000000ull), (unsigned long long)(kUtilHangNs / 1000000ull));
+        const uint64_t start = mach_absolute_time();
+        const bool ready = !OSAddAtomic(0, &fUtilizationStopping) && !isInactive() && fAdapter &&
+                           fPassDone >= 2 && OSAddAtomic(0, &fGpuPm) == kGpuPmRunning &&
+                           start >= fUtilizationRetryAfter;
+        bool ok = false;
+        if (ready) {
+            ok = nvrm_query_utilization(fNv.gpu_id, &fUtilizationState, sample);
+            uint64_t elapsedNs = 0;
+            absolutetime_to_nanoseconds(mach_absolute_time() - start, &elapsedNs);
+            if (elapsedNs >= kUtilStopNs) {
+                OSCompareAndSwap(0, 1, &fUtilizationStopping);
+                LOG("utilization: RM query took %llu ms (valid sample %d); stopping sampling for this boot",
+                    (unsigned long long)(elapsedNs / 1000000), ok);
+            } else if (elapsedNs > kUtilSlowNs) {
+                clock_interval_to_deadline(kUtilRetrySeconds, kSecondScale, &fUtilizationRetryAfter);
+                LOG("utilization: RM query took %llu ms (valid sample %d); retrying in %u s",
+                    (unsigned long long)(elapsedNs / 1000000), ok, kUtilRetrySeconds);
+            } else if (ok && fUtilizationRetryAfter) {
+                fUtilizationRetryAfter = 0;
+                LOG("utilization: sampling recovered");
+            }
         }
         IOLockUnlock(fUtilizationLock);
         nv_xnu_pm_exit(counted);
@@ -2823,6 +2841,16 @@ IOReturn NVRM::callPlatformFunction(const OSSymbol *fn, bool wait, void *p1, voi
     }
     if (fn && fn->isEqualTo("NVRMGpuReady"))         // NVRMFB: may the display engine be touched (not in system sleep)?
         return OSAddAtomic(0, &fGpuPm) == kGpuPmRunning ? kIOReturnSuccess : kIOReturnNotReady;
+    if (fn && fn->isEqualTo(NVRM_SS_FN_COPY_MEMORY)) {
+        if (!p1) return kIOReturnBadArgument;
+        // NVRMFB holds the display gate. Never wait here for a GPU resume.
+        int counted = 0;
+        if (!nv_xnu_pm_try_enter(&counted)) return kIOReturnNotReady;
+        const bool ready = !isInactive() && OSAddAtomic(0, &fGpuPm) == kGpuPmRunning;
+        if (ready) nvrm_surfshare_copy_memory(static_cast<NVRMSurfCopyMemory *>(p1), &fNv);
+        nv_xnu_pm_exit(counted);
+        return ready ? kIOReturnSuccess : kIOReturnNotReady;
+    }
     if (fn && fn->isEqualTo("NVRMGpuPower"))         // sent down to the framebuffers; an older NVRMFB passes it back up
         return kIOReturnUnsupported;
     if (fn && fn->isEqualTo("NVRMBootScreenDone")) {
@@ -2861,6 +2889,13 @@ IOReturn NVRM::callPlatformFunction(const OSSymbol *fn, bool wait, void *p1, voi
             return nvrm_surfshare_rm((struct NVRMSurfShareRm *)p1) ? kIOReturnIOError : kIOReturnSuccess;
         if (fn->isEqualTo(NVRM_SS_FN_PAGEOFF))
             return nvrm_surfshare_pageoff((struct NVRMSurfPageoff *)p1, &fNv) ? kIOReturnIOError : kIOReturnSuccess;
+    }
+    // Optional kernel-to-kernel query. No user client selector or shared ABI change.
+    if (fn && fn->isEqualTo("nvReadLinkBpc")) {
+        if (!p1 || !p2 || !p3 || !p4) return kIOReturnBadArgument;
+        unsigned int bpc = nvrm_kapi_link_bpc(p1, *(unsigned int *)p2, *(unsigned int *)p3);
+        *(unsigned int *)p4 = bpc;
+        return bpc ? kIOReturnSuccess : kIOReturnNotReady;
     }
     if (fn && fn->isEqualTo(NVRM_DISPLAY_PTRS_FN)) {
         NVRMDisplayPointers *ptrs = (NVRMDisplayPointers *)p1;

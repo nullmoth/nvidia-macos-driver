@@ -53,8 +53,21 @@ using Clock = std::chrono::steady_clock;
 using SInt32 = int32_t;
 using NvBool = bool;
 using NvU32 = uint32_t;
+using UInt64 = uint64_t;
 using event_t = void *;
 enum { THREAD_UNINT = 0, kMicrosecondScale = 1000, NVKMS_KAPI_LAYER_PRIMARY_IDX = 0, NV_TRUE = 1, NV_FALSE = 0 };
+struct NVRMFrameTraceSlot { volatile UInt64 flip=0; volatile NvU32 sid=0, writer=0; };
+static std::atomic<unsigned> traceLatchedHeads{0};
+static std::atomic<unsigned> traceLatchCount[8]{};
+static std::atomic<unsigned long long> traceCookies[8]{};
+static void nvrmFrameTraceLatch(NVRMFrameTraceSlot *slots, unsigned head, UInt64) {
+    if (!slots || head >= 8) return;
+    const UInt64 flip = __atomic_load_n(&slots[head].flip, __ATOMIC_ACQUIRE);
+    traceCookies[head].store(flip);
+    traceLatchCount[head].fetch_add(1);
+    traceLatchedHeads.fetch_or(1u << head);
+    __atomic_store_n(&slots[head].flip, 0ull, __ATOMIC_RELEASE);
+}
 static void *IOThreadSelf() { static thread_local char identity; return &identity; }
 struct IORecursiveLock {
     std::mutex mutex;
@@ -121,6 +134,7 @@ struct FB {
     NVRMHeadGateState fPrimaryGate;
     NVRMHeadGateState *group = nullptr;
     NvU32 fSubmissionHeads = 0;
+    NVRMFrameTraceSlot fNmFrameTraceSlots[8] = {};
     NVRMHeadGateState &primaryGate() { return group ? *group : fPrimaryGate; }
     FB(Kms &kms, unsigned head) : fKms(&kms), fHead(head) {}
     WAKE
@@ -140,6 +154,8 @@ int main() {
         NVRMHeadGateState group;
         heads[0].group = heads[1].group = &group;
         heads[0].fSubmissionHeads = 3;
+        heads[0].fNmFrameTraceSlots[0].flip = 101;
+        heads[0].fNmFrameTraceSlots[1].flip = 202;
         std::atomic<bool> submitted{false}, completed{false}, waitedOnSecond{false};
         std::thread flip([&] {
             Management hold;
@@ -152,6 +168,9 @@ int main() {
         });
         await([&] { return submitted.load(); });
         finish(kms, 0);
+        await([&] { return traceLatchedHeads.load() == 1u; });
+        assert(traceCookies[0].load() == 101 && traceLatchCount[0].load() == 1);
+        assert(heads[0].fNmFrameTraceSlots[1].flip == 202 && "head 1 must remain pending until its own notifier completes");
         std::thread disconnect([&] {
             Management hold;
             waitedOnSecond = true;
@@ -162,6 +181,9 @@ int main() {
         assert(!completed);
         finish(kms, 1);
         flip.join(); disconnect.join();
+        assert(traceLatchedHeads.load() == 3u && traceCookies[1].load() == 202);
+        assert(traceLatchCount[0].load() == 1 && traceLatchCount[1].load() == 1);
+        puts("PASS: per-head NMFRAME latches fire once, only after each head's own pending status clears");
     }
     // A secondary flip and a cursor can proceed while the first head waits.
     // A same-head mode change cannot reuse that head until completion.

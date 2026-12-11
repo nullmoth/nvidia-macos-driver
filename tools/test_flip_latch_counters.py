@@ -78,9 +78,11 @@ fixture = r'''
 #include <cstdint>
 #include <cstdio>
 #include <initializer_list>
-using NvU32=uint32_t; using SInt32=int32_t; using NvBool=bool;
+using NvU32=uint32_t; using UInt64=uint64_t; using SInt32=int32_t; using NvBool=bool;
 enum { NV_TRUE=1, NV_FALSE=0, NVKMS_KAPI_LAYER_PRIMARY_IDX=0 };
 enum NvKmsFlipResult { NV_KMS_FLIP_RESULT_SUCCESS = 0, NV_KMS_FLIP_RESULT_INVALID_PARAMS, NV_KMS_FLIP_RESULT_IN_PROGRESS };
+struct NVRMFrameTraceSlot { volatile uint64_t flip=0; volatile NvU32 sid=0, writer=0; };
+static void nvrmFrameTraceLatch(NVRMFrameTraceSlot *, unsigned, uint64_t) {}
 #define FBLOG(...) ((void)0)
 #define FBLOGV(...) ((void)0)
 static int64_t gClock = 0;   // nanoseconds, the absolute-time unit here
@@ -130,13 +132,16 @@ struct NvKmsKapiDisplayModeTimings { uint32_t pixelClockHz=0,hTotal=0,vTotal=0; 
 struct Rep { NvKmsFlipResult flipResult = NV_KMS_FLIP_RESULT_SUCCESS; };
 struct FB {
     Kms *fKms=nullptr; void *fDev=this; unsigned fHead=0; bool fSubmissionFaulted=false, fSubmissionSeen=false;
+    bool fCopyAwaitingLatch=false;
     struct { bool owned() const { return true; } } gate;
     auto &primaryGate() { return gate; }
     NvU32 fSubmissionHeads = 0;
+    NVRMFrameTraceSlot fNmFrameTraceSlots[8] = {};
     bool surround = false;
     uint64_t fFlipSubmitAbs = 0; unsigned fLatchLateLogs = 0;
     int faultLogs = 0; const char *faultWhy = "";
     void flipFaultLog(const char *why) { faultLogs++; faultWhy = why; }
+    bool copyFlipPending() { return false; }
     enum { kPriorDone = 0, kPriorLate = 1, kPriorStuck = 2 };
     struct { NvKmsKapiDisplayModeTimings timings; } fMode;
     void mode(uint32_t pclk, uint32_t ht, uint32_t vt) { fMode.timings.pixelClockHz = pclk; fMode.timings.hTotal = ht; fMode.timings.vTotal = vt; }
@@ -151,7 +156,7 @@ PRIOR_BODY
     }
 WAITER
     // the prior-completion wait, as submitConfig runs it before a new submit
-    NvBool priorWait(Rep *rep, bool frame) {
+    NvBool priorWait(Rep *rep, bool frame, bool deferLatch = false) {
         if (fSubmissionSeen) {
 PRIOR_REGION
         return NV_TRUE;

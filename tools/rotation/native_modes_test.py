@@ -50,7 +50,7 @@ struct Kms{bool allowed=true;bool validateDisplayMode(void *,unsigned,NvKmsKapiD
 struct NVRMNVDAFramebuffer{
  bool fRotationEnabled=true,fModeSet=true,fBootInDT=false;unsigned fIndex=0,fNDT=0,fValidateCalls=0,fValidateOk=0,fEdidHits=0;
  bool fHdrActive=false,fVrrSupported=false,fHidden=false,fConsoleCopied=false;
- bool fTenBitEnabled=false,fDviModeValidation=false;
+ bool fTenBitEnabled=false,fDviModeValidation=false,fSdrRgbLimited=false,fStandby=false;
  IOIndex fModeDepth=0;
  IODetailedTimingInformationV2 fSurTiming{};
  bool surroundActive() const {return false;}

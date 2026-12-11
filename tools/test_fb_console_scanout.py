@@ -25,8 +25,15 @@ methods = ''.join(method(signature) for signature in (
     'unsigned NVRMNVDAFramebuffer::addHdrRefreshModes(',
 )).replace('super::close()', 'consoleClose()')
 modeset = method('IOReturn NVRMNVDAFramebuffer::switchMode(')
-decision = re.search(r'    const bool want30 = .*?;\n    const bool tenBit = .*?;\n', modeset).group(0)
+decision = re.search(r'    const bool want30 = .*?;\n(?:    //[^\n]*\n)*    const bool tenBit = .*?;\n', modeset).group(0)
 publish = re.search(r'    fScan30 = tenBit;\n    fScanWant30 = .*?;\n    fScanDemoted = .*?;\n', modeset).group(0)
+boot_apply = method('bool NVRMNVDAFramebuffer::applyMode(')
+boot_arm = re.search(r'^    if \(ok && maxDepth\(\).*?;$', boot_apply, re.M).group()
+route = re.search(r'    bool requiresScanoutCopy\(\) const\n    \{.*?\n    \}', fb, re.S).group()
+flip = method('bool NVRMNVDAFramebuffer::flipToMemory(')
+assert 'hr->flags.colorBpcChanged = NV_TRUE;' in flip
+assert flip.index('submitConfig(cfg, rep, NV_FALSE') < flip.index('nvu_zero_wide(fKva')
+assert flip.index('nvu_zero_wide(fKva') < flip.index('submitConfig(cfg, rep, NV_TRUE')
 assert 'commit < (testOnly ? 1 : 2)' in modeset
 assert modeset.index('if (testOnly) {') < modeset.index('fHdrActive = hdr;')
 assert 'if (!waitForLatch && nvrmFlipLatchMode(gFlipLatch, gFlipLatchAuto, flipWaitUs() * 800ull) == 2 && !surround)' in fb
@@ -43,6 +50,7 @@ fixture = r'''
 
 #define FBLOG(...) ((void)0)
 using UInt32 = uint32_t;
+static unsigned long long mach_absolute_time() { static unsigned long long tick; return ++tick; }
 using UInt64 = uint64_t;
 using NvU64 = uint64_t;
 using IODisplayModeID = int;
@@ -116,25 +124,33 @@ struct FB {
     unsigned headDepth = 0, latchBlue = 0, latchStale = 0;
     void *fKva = pixels;
     UInt64 fMemBytes = sizeof pixels, fScanoutGeneration = 1;
+    bool fSdrRgbLimited = false;
     bool fHdrEnabled = true, fTenBitEnabled = false, fHdrFrameReady = false, fScanConsole = false;
     bool fL10rFlipEnabled = false;
     unsigned depth = 0;
     bool fScan30 = false, fScanWant30 = false, fScanDemoted = false, fDviModeValidation = false;
-    bool fModeSet = true, fConsoleCopied = false, fConsoleAperture = false;
+    bool fHdrActive = false, fModeSet = true, fConsoleCopied = false, fConsoleAperture = false;
     bool fHeadSlept = false, fDpyLost = false, fSubmissionFaulted = false, fSurActive = false, fHidden = false;
     bool gpuReady = true, canFlip = true, allowHdrLink = true;
+    int linkBpc = 0;
     int fStopping = 0, flipResult = -1, flips = 0, closes = 0, validations = 0;
     IODetailedTimingInformationV2 fDT[8]{};
 
-    bool managesScanoutCopy() { return (fHdrEnabled || fTenBitEnabled) && !fDviModeValidation; }
+    bool managesScanoutCopy() const { return (fHdrEnabled || fTenBitEnabled) && !fDviModeValidation; }
+    int maxDepth() { return fTenBitEnabled && !fSdrRgbLimited && !fDviModeValidation && !fSurActive ? 1 : 0; }
+ROUTE
     bool rmGpuReady() { return gpuReady; }
     bool hdrAllowed() { return fHdrEnabled && !fDviModeValidation; }
     unsigned &primaryGate() { return headDepth; }
     void noteHdrFrame() { assert(management.depth && headDepth && !fScanConsole); fHdrFrameReady = true; }
-    bool flipToMemory(void *memory, unsigned, unsigned, unsigned, int *rc, bool pure, UInt64 = 0, bool latch = false) {
+    bool flipToMemory(void *memory, unsigned, unsigned, unsigned, int *rc, bool pure, UInt64 = 0, unsigned = 0, unsigned = 0, UInt64 = 0, bool latch = false, int bpc = -1) {
         assert(!memory && pure && management.depth && headDepth);
         assert(latch && "a format flip must wait for the hardware latch");
+        if (bpc == 10 && !allowHdrLink) return false;
+        assert(bpc >= 0);
+        CLEAR
         ++flips;
+        if (canFlip) linkBpc = bpc;
         if (rc) *rc = canFlip ? 0 : flipResult;
         if (canFlip) fFrontSurf = fSurf;
         // What the panel shows until the frame is copied or the console draws.
@@ -142,12 +158,18 @@ struct FB {
         if (canFlip && fSurf->format == 1) latchStale = pixels[0];
         return canFlip;
     }
-    void modeSet(bool hdr, bool testOnly = false) {
+    void modeSet(bool hdr, int depth = 0) {
         DECISION
         NvKmsKapiCreateSurfaceParams params{};
         params.format = tenBit ? NvKmsSurfaceMemoryFormatX2B10G10R10 : NvKmsSurfaceMemoryFormatX8R8G8B8;
         fSurf = fFrontSurf = kms.createSurface(fDev, &params);
         PUBLISH
+    }
+    void bootMode() {
+        modeSet(false);
+        fScanWant30 = false;
+        const bool ok = true;
+        BOOT_ARM
     }
     void consoleClose() {
         ++closes;
@@ -169,7 +191,7 @@ struct FB {
     }
     bool setScanout30(bool, int *), promoteScanout();
     void demoteScanout(), close(), restorePromotion();
-    IOReturn copyScanout(const NVRMScanoutCopy &);
+    IOReturn copyScanout(const NVRMScanoutCopy &, NVRMScanoutCopyTrace * = nullptr);
     unsigned addHdrRefreshModes(unsigned, unsigned);
 };
 METHODS
@@ -177,7 +199,7 @@ METHODS
 int main() {
     FB head;
     head.fTenBitEnabled = true;
-    head.modeSet(false);
+    head.bootMode();
     head.pixels[0] = 0xff000000;
     if (head.blue()) { printf("boot blue %u\n", head.blue()); return 3; }
 
@@ -190,7 +212,7 @@ int main() {
     assert(head.copyScanout(frame) == kIOReturnSuccess);
     duringCopy = nullptr;
     if (head.latchBlue) { printf("latch blue %u\n", head.latchBlue); return 5; }
-    assert(head.fScan30 && head.fHdrFrameReady && head.flips == 1);
+    assert(head.fScan30 && head.fHdrFrameReady && head.flips == 1 && head.linkBpc == 10);
     assert(head.pixels[0] == nv_iop_bgra_to_x2b10g10r10(framePixels[0]));
     for (unsigned i = 0; i < 3; ++i) {
         const auto stale = frame;
@@ -198,7 +220,7 @@ int main() {
         if (head.latchStale) { printf("latch stale\n"); return 6; }
         head.pixels[0] = 0x00ffffff;
         if (head.blue() != 1020) { printf("shutdown blue %u\n", head.blue()); return 4; }
-        assert(head.fScanConsole && !head.fHdrFrameReady && head.closes == int(i + 1));
+        assert(head.linkBpc == 0 && head.fScanConsole && !head.fHdrFrameReady && head.closes == int(i + 1));
         assert(head.copyScanout(stale) == kIOReturnNotReady);
         head.restorePromotion();
         assert(head.copyScanout(stale) == kIOReturnNotReady);
@@ -226,6 +248,23 @@ int main() {
     assert(head.flips == oldFlips && !head.fScanConsole);
     head.fSurActive = false;
 
+    // A controller that rejects 10 bpc can still display the current SDR
+    // frame, and subsequent frames can use the fast route again.
+    FB narrow;
+    narrow.fTenBitEnabled = true;
+    narrow.fHdrEnabled = false;
+    narrow.allowHdrLink = false;
+    narrow.bootMode();
+    activeHead = &narrow.headDepth;
+    frame.generation = narrow.fScanoutGeneration;
+    assert(narrow.requiresScanoutCopy());
+    assert(narrow.copyScanout(frame) == kIOReturnSuccess);
+    assert(!narrow.requiresScanoutCopy() && !narrow.fScan30 && !narrow.fScanWant30);
+    assert(narrow.linkBpc == 0 && !narrow.flips && narrow.pixels[0] == framePixels[0]);
+    narrow.fDviModeValidation = true;
+    narrow.bootMode();
+    assert(!narrow.requiresScanoutCopy());
+
     auto &sd = head.fDT[0];
     sd = {0, 0, 0, 2560, 1440, 160, 80, 0, 0x11800, kIODynamicRangeSDR, 1, 1, 1, 496128000};
     auto &fast = head.fDT[1];
@@ -250,8 +289,13 @@ int main() {
 '''
 
 
-def run(decision_text, implementations=methods):
-    source = fixture.replace('DECISION', decision_text).replace('PUBLISH', publish).replace('METHODS', implementations)
+clear = 'nvu_zero_wide(fKva, (size_t)fPitch * fH);'
+assert clear in flip
+
+def run(decision_text, implementations=methods, clear_text=clear):
+    source = (fixture.replace('DECISION', decision_text).replace('PUBLISH', publish)
+              .replace('METHODS', implementations).replace('ROUTE', route)
+              .replace('BOOT_ARM', boot_arm).replace('CLEAR', clear_text))
     with tempfile.TemporaryDirectory() as scratch:
         path = Path(scratch)
         (path / 'test.cpp').write_text(source)
@@ -264,14 +308,12 @@ def run(decision_text, implementations=methods):
 result = run(decision)
 assert result.returncode == 0, result.stdout + result.stderr
 print(result.stdout.strip())
-boot_control = run(re.sub(r'const bool tenBit = .*?;', 'const bool tenBit = want30;', decision))
+boot_control = run(re.sub(r'const bool tenBit = .*?;', 'const bool tenBit = want30 || depth;', decision))
 assert boot_control.returncode == 3 and boot_control.stdout.strip() == 'boot blue 1008', boot_control
 close_control = run(decision, methods.replace('if (managesScanoutCopy()) demoteScanout();', ''))
 assert close_control.returncode == 4 and close_control.stdout.strip() == 'shutdown blue 15', close_control
-clear = '    nvu_zero_wide(fKva, (size_t)fPitch * fH);\n'
-assert methods.count(clear) == 1
-flash_control = run(decision, methods.replace(clear, '    if (!on)' + clear))
+flash_control = run(decision, clear_text='if (bpc != 10) ' + clear)
 assert flash_control.returncode == 5 and flash_control.stdout.strip() == 'latch blue 1008', flash_control
-stale_control = run(decision, methods.replace(clear, '    if (on)' + clear))
+stale_control = run(decision, clear_text='if (bpc == 10) ' + clear)
 assert stale_control.returncode == 6 and stale_control.stdout.strip() == 'latch stale', stale_control
 print('PASS: controls reproduce blue boot background, blue flash, rainbow at shutdown and yellow shutdown text')

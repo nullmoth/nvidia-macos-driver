@@ -54,6 +54,40 @@ static inline unsigned nv_iop_half_to_unorm10(unsigned short h)
 static inline unsigned nv_iop_unorm10_to_8(unsigned c) { return (c * 255u + 511u) / 1023u; }
 
 /*
+ * The kernel builds without SIMD. Convert two pixels per integer load/store
+ * while honoring word-aligned row pitches and leaving odd tails scalar.
+ */
+typedef unsigned long long nv_iop_pixel_pair __attribute__((aligned(4), may_alias));
+
+static inline void nv_iop_convert_row30(volatile unsigned *dp, const volatile unsigned *sp,
+                                       unsigned px, unsigned srcFmt)
+{
+    volatile nv_iop_pixel_pair *out = (volatile nv_iop_pixel_pair *)dp;
+    const volatile nv_iop_pixel_pair *in = (const volatile nv_iop_pixel_pair *)sp;
+    const unsigned pairs = px / 2;
+    const nv_iop_pixel_pair opaque = 0xc0000000c0000000ull;
+    if (srcFmt == NV_IOP_FMT_L10R) {
+        for (unsigned i = 0; i < pairs; ++i) {
+            const nv_iop_pixel_pair v = in[i];
+            out[i] = opaque | ((v & 0x000003ff000003ffull) << 20) |
+                (v & 0x000ffc00000ffc00ull) | ((v >> 20) & 0x000003ff000003ffull);
+        }
+        if (px & 1u) dp[px - 1] = nv_iop_l10r_to_x2b10g10r10(sp[px - 1]);
+    } else {
+        for (unsigned i = 0; i < pairs; ++i) {
+            const nv_iop_pixel_pair v = in[i];
+            const nv_iop_pixel_pair r = (v >> 16) & 0x000000ff000000ffull;
+            const nv_iop_pixel_pair g = v & 0x0000ff000000ff00ull;
+            const nv_iop_pixel_pair b = v & 0x000000ff000000ffull;
+            out[i] = opaque | (b << 22) | ((b & 0x000000c0000000c0ull) << 14) |
+                (g << 4) | ((g & 0x0000c0000000c000ull) >> 4) |
+                (r << 2) | ((r >> 6) & 0x0000000300000003ull);
+        }
+        if (px & 1u) dp[px - 1] = nv_iop_bgra_to_x2b10g10r10(sp[px - 1]);
+    }
+}
+
+/*
  * One row of pixels from a source format into the scanout: `dst30` selects X2B10G10R10 (1) or X8R8G8B8 (0). `px` is the
  * pixel count. BGRA = 4 bytes per source pixel, l10r = 4, RGhA = 8. Returns 0, or -1 for a format it does not know.
  */
@@ -61,10 +95,10 @@ static inline int nv_iop_convert_row(volatile unsigned *dp, const volatile unsig
 {
     unsigned i;
     if (srcFmt == NV_IOP_FMT_BGRA) {
-        if (dst30) for (i = 0; i < px; i++) dp[i] = nv_iop_bgra_to_x2b10g10r10(sp[i]);
+        if (dst30) nv_iop_convert_row30(dp, sp, px, srcFmt);
         else       for (i = 0; i < px; i++) dp[i] = sp[i];
     } else if (srcFmt == NV_IOP_FMT_L10R) {
-        if (dst30) for (i = 0; i < px; i++) dp[i] = nv_iop_l10r_to_x2b10g10r10(sp[i]);
+        if (dst30) nv_iop_convert_row30(dp, sp, px, srcFmt);
         else       for (i = 0; i < px; i++) dp[i] = nv_iop_l10r_to_x8r8g8b8(sp[i]);
     } else if (srcFmt == NV_IOP_FMT_RGHA) {
         const volatile unsigned short *h = (const volatile unsigned short *)sp;

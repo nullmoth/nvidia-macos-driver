@@ -35,6 +35,8 @@ static NVRMVramRequest answer;
 static IOReturn status = kIOReturnSuccess;
 static IOReturn fill(NVRMVramRequest *r) { const auto v = r->version; *r = answer; r->version = v; return status; }
 struct IOService {
+    unsigned refs = 1;
+    void retain() { ++refs; }
     bool gop = false;
     bool metaCast(const char *) { return gop; }
     IOReturn callPlatformFunction(const OSSymbol *, bool, void *p, void *, void *, void *) {
@@ -46,6 +48,7 @@ struct IOAccelMemory : OSObject {};
 struct NVVidMemory : IOAccelMemory {
     unsigned char space[0x100] = {};
     bool fScanout = false;
+    IOService *fScanoutFramebuffer = nullptr;
     unsigned long long fPhys = 0, fBytes = 0;
 };
 struct NVAccel {

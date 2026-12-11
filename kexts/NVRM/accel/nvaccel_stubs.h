@@ -77,6 +77,7 @@ public:
     unsigned long long fPhys     = 0;
     unsigned long long fBytes    = 0;
     bool fScanout = false;
+    IOService *fScanoutFramebuffer = nullptr;
     // VRAM kept across deallocPhysical/allocPhysical (debug.nvaccel_vm_sticky): see NVVidMemory::deallocPhysical
     void              *fParkHandle = nullptr;
     void              *fParkKva    = nullptr;
@@ -109,7 +110,8 @@ public:
         nvAccelSwapProbe(a1, a2);
         IOAccelResource2 *src = nvAccelResHasContent(a2) ? a2
                               : nvAccelResHasContent(a1) ? a1 : nullptr;
-        if (src && !nvAccelFlipTo(src)) nvAccelCopyToScanout(src);
+        const unsigned long long traceFlip = src ? nvAccelFrameTraceFlip() : 0;
+        if (src && !nvAccelFlipTo(src, traceFlip)) nvAccelCopyToScanout(src, traceFlip);
     }
     void shapeSurface(unsigned int a0, unsigned short a1, unsigned short a2) APPLE_KEXT_OVERRIDE {
         const unsigned w = a1, h = a2;
@@ -144,6 +146,9 @@ class NVDisplayPipe : public IOAccelLegacyDisplayPipe {
     NM_TAHOE_FWD(NVDisplayPipe)
 public:
     IOAccelMemory *initFramebufferResource(unsigned int index, IOAccelResource2 *res) APPLE_KEXT_OVERRIDE;
+#ifdef NM_TAHOE
+    IOAccelMemory *initScanoutResource(unsigned int index, IOAccelResource2 *res) APPLE_KEXT_OVERRIDE;
+#endif
     IOReturn validateTransaction(IOAccelDisplayPipeTransaction2 *txn) APPLE_KEXT_OVERRIDE;
     IOReturn performTransaction(IOAccelDisplayPipeTransaction2 *txn) APPLE_KEXT_OVERRIDE;
     bool     isTransactionComplete(IOAccelDisplayPipeTransaction2 *txn) APPLE_KEXT_OVERRIDE;

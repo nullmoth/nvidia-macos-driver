@@ -13,6 +13,14 @@ the read-only `PERF_GET_GPUMON_PERFMON_UTIL_SAMPLES_V2` command. Its roughly
 56 KB parameter buffer lives on the heap. Queries skip a closed system power
 gate; teardown drains queries before releasing the RM client.
 
+An RM query taking over 500 ms pauses utilization polling for 30 seconds from
+the end of the call. The next eligible poll retries automatically. Each further
+slow call starts a new cooldown. A call taking at least three seconds consumes
+the shutdown RM drain budget, so the driver stops polling for that boot.
+The kernel log records the elapsed time, whether a valid sample came back, and
+when normal sampling resumes. Both durations include time spent inside RM
+waiting for other clients.
+
 The latest nonzero timestamp wins within the bounded 72-entry ring. On the
 tested RTX 3080, firmware leaves `count` at zero and returns a byte-offset
 `tracker`; a tracker and its sample payload can also disagree by one entry.

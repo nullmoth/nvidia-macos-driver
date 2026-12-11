@@ -15,7 +15,7 @@ fb = (root / 'kexts/NVRMFB/fb/nvrm-fb.cpp').read_text()
 acc = (root / 'kexts/NVRM/accel/nvrm-accel.cpp').read_text()
 for need in ['r.supportedDynamicRangeModes |= kIORangeDynamicRangeHDR10', 'if (!grouped && hdrAllowed()) {',
              '(d.dynamicRange == kIODynamicRangeHDR10) == fHdrActive', 'NvKmsSurfaceMemoryFormatX2B10G10R10',
-             'r->flags = fScan30 ? NVRM_VRAM_SCANOUT_30BIT : 0;', 'mode.hdrInfoFrame.eotf = NVKMS_INFOFRAME_EOTF_ST2084',
+             'r->flags = (fScan30 ? NVRM_VRAM_SCANOUT_30BIT : 0u)', 'mode.hdrInfoFrame.eotf = NVKMS_INFOFRAME_EOTF_ST2084',
              'mode.colorimetry = NVKMS_OUTPUT_COLORIMETRY_BT2100', 'nvrmHeadOlut(&head, nullptr)',
              'head.flags.hdrInfoFrameChanged = NV_TRUE',
              # a BGRA flip never reaches a 30-bit head; only the opt-in l10r flip does, through canFlipL10r()

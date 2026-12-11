@@ -70,6 +70,11 @@ struct NVRMNVDAFramebuffer {
     void handleEvent(int event) { if(event==kIOFBNotifyDidPowerOn) notifications++; }
     bool rmGpuReady() { return gpuReady; }
     void familyDidWake() { familyWakes++; notifications++; pagingState=true; }
+    bool hasLinkDepth = true;
+    void removeProperty(const char *name) {
+        assert(!__builtin_strcmp(name, "NVRMLastModeLinkBpc"));
+        hasLinkDepth = false;
+    }
     bool setHeadPower(bool awake);
     IOReturn setPowerState(unsigned long ordinal,IOService *device);
 };
@@ -78,8 +83,8 @@ checks = r'''
 int main() {
     NVRMNVDAFramebuffer f;
     assert(f.setHeadPower(true) && !f.wakes);
-    f.sleepOK=false; assert(!f.setHeadPower(false) && !f.fHeadSlept);
-    f.sleepOK=true; assert(f.setHeadPower(false) && f.fHeadSlept);
+    f.sleepOK=false; assert(!f.setHeadPower(false) && !f.fHeadSlept && f.hasLinkDepth);
+    f.sleepOK=true; assert(f.setHeadPower(false) && f.fHeadSlept && !f.hasLinkDepth);
     unsigned sleeps=f.sleeps; assert(f.setHeadPower(false) && f.sleeps==sleeps);
     f.wakeOK=false; f.setPowerState(1,nullptr);
     // a failed wake stays retryable, and WindowServer is still told the display is on (1.14.7 behaviour)

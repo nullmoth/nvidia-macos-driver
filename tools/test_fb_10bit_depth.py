@@ -21,9 +21,9 @@ assert fb.count('info->maxDepthIndex = maxDepth();') == 2 and fb.count('info->ma
 assert 'getPixelFormats() override { return maxDepth() ? kPixelFormats30 : kPixelFormats; }' in fb
 submit = method('NvBool NVRMNVDAFramebuffer::submitConfig(struct')
 assert 'const IOIndex depth = modeDepth < 0 ? fModeDepth : modeDepth;' in submit
-assert submit.index('if (modeset && depth)') < submit.index('if (fOutputBpc)')
+assert submit.index('if (modeset && !fSdrRgbLimited && (depth || (modeDepth < 0 && fScan30)))') < submit.index('if (fOutputBpc)')
 switch = method('IOReturn NVRMNVDAFramebuffer::switchMode(')
-assert 'hdr ? 1 : 0, false, depth);' in switch
+assert 'hdr ? 1 : 0, false, false, depth);' in switch
 assert switch.count('fModeDepth = ') == 1
 assert switch.index('ok = submitConfig(') < switch.index('if (testOnly) {') < switch.index('fModeDepth = depth;')
 assert switch.index('if (!ok) { if (!fSubmissionFaulted)') < switch.index('fModeDepth = depth;')
@@ -35,7 +35,7 @@ fixture = r'''
 #include <cstring>
 #define FBLOG(...) do {} while (0)
 typedef unsigned NvU32; typedef unsigned UInt32; typedef int IOReturn; typedef int IODisplayModeID; typedef int IOIndex; typedef int IOPixelAperture;
-enum { kIOReturnSuccess = 0, kIOReturnError = 1, kIOReturnUnsupportedMode = 2, kIOReturnNotReady = 3, kIOFBSystemAperture = 0, kIORGBDirectPixels = 2, kIODynamicRangeHDR10 = 2, kIOScaleRotateFlags = 0xf0 };
+enum { kIOReturnSuccess = 0, kIOReturnError = 1, kIOReturnUnsupportedMode = 2, kIOReturnNotReady = 3, kIOReturnOffline = 4, kIOFBSystemAperture = 0, kIORGBDirectPixels = 2, kIODynamicRangeHDR10 = 2, kIOScaleRotateFlags = 0xf0 };
 #define IO32BitDirectPixels "--------RRRRRRRRGGGGGGGGBBBBBBBB"
 #define kIO30BitDirectPixels "--RRRRRRRRRRGGGGGGGGGGBBBBBBBBBB"
 struct IOPixelInformation { unsigned bytesPerRow, bytesPerPlane, bitsPerPixel, pixelType, componentCount, bitsPerComponent, componentMasks[8]; char pixelFormat[64]; unsigned flags, activeWidth, activeHeight; };
@@ -45,6 +45,8 @@ static const IODisplayModeID kModeId = 1;
 static void nvu_zero(void *p, size_t n) { memset(p, 0, n); }
 struct FB {
     unsigned fIndex = 0, fBootW = 2560, fBootH = 1440, fBootPitch = 10240, fW = 2560, fH = 1440, fPitch = 10240, fPitchAlign = 256;
+    bool fStandby = false;
+    bool fSdrRgbLimited = false;
     bool fTenBitEnabled = true, fDviModeValidation = false, fHdrFrameReady = true, fHdrModeDeferred = false, fModeSet = true, fConsoleCopied = false, fHidden = false;
     IODisplayModeID fCurId = 7; IOIndex fModeDepth = 0; NvKmsKapiDisplayMode fBootMode; IODetailedTimingInformationV2 fCurDT = {}, fDT[1] = {};
     int switches = 0; bool refuse = false;
@@ -81,6 +83,9 @@ int main()
       if (f.setDisplayMode(7, 1) != kIOReturnNotReady || f.switches || !f.fHdrModeDeferred || f.fModeDepth) return 4;
       f.fHdrFrameReady = true; assert(!f.setDisplayMode(7, 1) && f.fModeDepth == 1); }
     { FB f; f.fTenBitEnabled = false; assert(f.getPixelInformation(7, 1, 0, &p) && f.setDisplayMode(7, 1) && !f.switches && f.maxDepth() == 0); }
+    { FB f; f.fSdrRgbLimited = true;
+      assert(f.maxDepth() == 0 && f.getPixelInformation(7, 1, 0, &p) && f.setDisplayMode(7, 1) && !f.switches);
+      f.fSdrRgbLimited = false; assert(f.maxDepth() == 1); }
     { FB f; f.fDviModeValidation = true; assert(f.maxDepth() == 0 && f.setDisplayMode(7, 1)); }
     puts("PASS: depth 1 is 30-bit colour, opt-in, and a real mode set");
 }

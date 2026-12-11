@@ -34,12 +34,19 @@ HARNESS = r'''
 #include <cstdio>
 typedef int IOReturn;
 static const IOReturn kIOReturnSuccess = 0, kIOReturnError = (IOReturn)0xe00002bc;
+static constexpr unsigned kNVRMDdcProbeFirstDelayMs = 350;
+#define OSSafeReleaseNULL(p) do { delete p; p = nullptr; } while (0)
+struct IOWorkLoop { int addEventSource(void *) { return 0; } };
+struct IOCommandGate { static IOCommandGate *commandGate(void *) { return new IOCommandGate; } };
 #define FBLOG(...) (printf(__VA_ARGS__), printf("\n"))
 #define FBLOGV(...) (printf(__VA_ARGS__), printf("\n"))
 static unsigned long long mach_absolute_time() { return 1; }
 struct NVRMNVDAFramebuffer {
+    void *fDdcBrightness = nullptr; IOCommandGate *fDdcBrightnessGate = nullptr;
+    IOWorkLoop *getWorkLoop() { return nullptr; }
+    void scheduleDdcProbe(unsigned) {}
     bool modeOk; unsigned long long fEnableAbs = 0; bool fHotplugBorn = true, fConnectFired = false; unsigned fIndex = 0;
-    bool fProxy = false;   // an NVIDIA head, not the proxy for another GPU's panel (which returns before the mode set)
+    bool fDpyLost = false;
     int notified = 0, audio = 0;
     explicit NVRMNVDAFramebuffer(bool ok) : modeOk(ok) {}
     bool applyMode() { return modeOk; }
@@ -49,10 +56,12 @@ struct NVRMNVDAFramebuffer {
 };
 IOReturn NVRMNVDAFramebuffer::enableController() BODY
 int main() {
-    NVRMNVDAFramebuffer good(true), bad(false);
-    IOReturn g = good.enableController(), b = bad.enableController();
-    printf("RESULT good=%#x bad=%#x good_notified=%d bad_notified=%d bad_audio=%d\n", (unsigned)g, (unsigned)b,
-           good.notified, bad.notified, bad.audio);
+    NVRMNVDAFramebuffer good(true), bad(false), offline(false);
+    offline.fDpyLost = true;
+    IOReturn g = good.enableController(), b = bad.enableController(), o = offline.enableController();
+    printf("RESULT good=%#x bad=%#x offline=%#x good_notified=%d bad_notified=%d bad_audio=%d"
+           " offline_notified=%d offline_audio=%d\n", (unsigned)g, (unsigned)b, (unsigned)o,
+           good.notified, bad.notified, bad.audio, offline.notified, offline.audio);
     return 0;
 }
 '''
@@ -70,8 +79,9 @@ def run(src):
 
 out = run((ROOT / SRC).read_text())
 arm("a framebuffer whose boot mode set worked opens", "good=0 " in out, out)
-arm("a framebuffer whose boot mode set failed still opens (no dead framebuffer, no WindowServer abort)", "bad=0 " in out, out)
-arm("  and says so in the log", "the boot mode set failed -- opening anyway" in out, out)
+arm("a reserved offline framebuffer opens", "offline=0 " in out, out)
+arm("  without publishing connection or audio", "offline_notified=0 offline_audio=0" in out, out)
+arm("a connected framebuffer stays open after a rejected boot modeset", "bad=0" in out, out)
 arm("  and does not announce a hot-plugged display it never lit", "bad_notified=0" in out and "good_notified=1" in out, out)
 arm("  nor publish its audio properties", "bad_audio=0" in out, out)
 

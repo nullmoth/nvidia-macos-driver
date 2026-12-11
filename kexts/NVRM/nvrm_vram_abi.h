@@ -17,8 +17,9 @@
 #define NVRM_VRAM_SCANOUT_REPORT_FRAME 0x2u // Report the first completed copy for HDR admission.
 #define NVRM_VRAM_SCANOUT_MANAGED_COPY 0x4u // Copy through NVRMFB to serialize scanout format changes.
 #define NVRM_VRAM_SCANOUT_COPY_ONLY 0x8u // Route the next frame through the copy path.
+#define NVRM_VRAM_SCANOUT_ASLEEP 0x10u // The mapping is valid but this display head is asleep.
 
-#define NVRM_VRAM_SCANOUT_L10R_FLIP 0x10u // This 30-bit head accepts an l10r IOSurface directly.
+#define NVRM_VRAM_SCANOUT_L10R_FLIP 0x20u // This 30-bit head accepts an l10r IOSurface directly.
 
 #define NVRM_VRAM_BAR1_BUDGET (192ull * 1024ull * 1024ull)
 
@@ -40,4 +41,16 @@ struct NVRMScanoutCopy {
     unsigned int width, height, pitch, format;
     const volatile unsigned int *pixels;
     unsigned long long generation; // From nvScanoutInfo's allocationCookie.
+};
+
+// Optional param2 sidecar for nvCopyScanout. Keep NVRMScanoutCopy's ABI prefix
+// untouched: callers that do not request tracing continue to pass param2=NULL.
+#define NVRM_VRAM_COPY_TRACE_VERSION 1u
+struct NVRMScanoutCopyTrace {
+    unsigned int version;
+    unsigned int size;
+    unsigned int fbIndex; // Filled from the NVRMFB instance that owns the aperture.
+    int          kmsHead; // Filled from the FB's actual NVKMS head assignment.
+    unsigned long long begin; // Filled immediately before the first copied row.
+    unsigned long long end;   // Filled after the copy and write-combining fence.
 };

@@ -39,6 +39,28 @@ int main(void)
         ARM("half -> 10-bit is monotonic over 0..1", mono);
     }
     {
+        _Alignas(8) unsigned src[259], dst[259];
+        unsigned value = 123456u;
+        for (unsigned i = 0; i < 258; ++i) {
+            value = value * 1664525u + 1013904223u;
+            src[i] = value;
+        }
+        for (unsigned format = 0; format < 2; ++format) {
+            int match = 1;
+            for (unsigned width = 0; width <= 257; ++width) {
+                dst[0] = dst[width + 1] = 0xababababu;
+                match &= nv_iop_convert_row(dst + 1, src + 1, width,
+                                            format ? NV_IOP_FMT_L10R : NV_IOP_FMT_BGRA, 1) == 0;
+                for (unsigned i = 1; i <= width; ++i)
+                    match &= dst[i] == (format ? nv_iop_l10r_to_x2b10g10r10(src[i])
+                                               : nv_iop_bgra_to_x2b10g10r10(src[i]));
+                match &= dst[0] == 0xababababu && dst[width + 1] == 0xababababu;
+            }
+            ARM(format ? "l10r paired conversion matches scalar on word-aligned rows"
+                       : "BGRA paired conversion matches scalar on word-aligned rows", match);
+        }
+    }
+    {
         unsigned short px[8] = { H_ONE, H_HALF, H_0, H_ONE,   H_0, H_ONE, H_TWO, H_ONE };      /* two RGhA pixels */
         unsigned d[2] = { 0, 0 };
         ARM("RGhA row -> 30-bit", nv_iop_convert_row(d, (const unsigned *)px, 2, NV_IOP_FMT_RGHA, 1) == 0 &&

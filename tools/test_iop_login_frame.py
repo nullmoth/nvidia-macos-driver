@@ -30,16 +30,20 @@ HARNESS = r'''
 #include "nv_iop_pixel.h"
 #include "panel_bridge_abi.h"
 #include "nvrm_vram_abi.h"
+#include "nvrm_copy_present.h"
 #include "nvrm_gopfb.h"
 #include "nm_gopfb.h"
 using IOReturn = int;
 using SInt32 = int32_t;
 using SInt64 = int64_t;
+static const void *const kOSBooleanTrue = reinterpret_cast<const void *>(1);
 enum { kIOReturnSuccess, kIOReturnBadArgument, kIOReturnUnsupported,
        kIOReturnNotAttached, kIOReturnOverrun, kIOReturnNoMemory,
        kIOReturnVMError, kIOReturnNotReady, kIOReturnBusy };
 constexpr unsigned kNvMaxFB = 5, kIOMapReadOnly = 1;
-#define ALOG(...) ((void)0)
+static std::string copyLog;
+#define ALOG(format, ...) do { if (strstr(format, "NMFRAME event=copy")) { \
+    char row[512]; snprintf(row, sizeof row, format, __VA_ARGS__); copyLog = row; } } while (0)
 #define NVIOPLOG(...) ((void)0)
 #define NVIOP_FAIL(rc, ...) do { ++gCntIopFail; return (rc); } while (0)
 static SInt64 gCntIopFail, gCntIopEmpty, gCntIopSrcRes, gCntIopSrcSurf,
@@ -50,11 +54,14 @@ static void OSIncrementAtomic(SInt32 *p) { ++*p; }
 static uint64_t mach_absolute_time() { return 1000; }
 static void absolutetime_to_nanoseconds(uint64_t t, uint64_t *out) { *out = t; }
 
+struct OSClassName { const char *getClassName() const { return "OSObject"; } };
+static OSClassName gOSObjectClassName;
 struct OSObject {
     unsigned refs = 1;
     virtual ~OSObject() = default;
     void retain() { ++refs; }
     void release() { assert(refs > 1); --refs; }
+    OSClassName *getMetaClass() const { return &gOSObjectClassName; }
 };
 #define OSDynamicCast(T, p) dynamic_cast<T *>(p)
 struct OSSymbol {
@@ -90,9 +97,12 @@ struct IOSurface {
     unsigned long long getBytesPerRow() const { return pitch; }
     IOMemoryDescriptor *getMemoryDescriptor() const { return md; }
 };
-struct NVVidMemory { void *fKva = nullptr; unsigned long long fBytes = 0; };
+struct NVVidMemory { void *fKva = nullptr; unsigned long long fBytes = 0; bool fScanout = false; };
 struct NVResource : OSObject { unsigned char fields[0x100] = {}; NVVidMemory *memory = nullptr; };
 static NVVidMemory *nvres_vidmem(NVResource *r) { return r->memory; }
+static unsigned bufferedPresentCalls;
+static NVRMCopyPresentRequest bufferedLastRequest = {};
+static NVRMCopyFrameTrace bufferedLastTrace = {};
 struct IOAccelDisplayPipeTransaction2 {
     IOSurface *surface; OSObject *resource = nullptr;
     IOSurface *getPlaneIOSurface(unsigned, unsigned) { return surface; }
@@ -100,6 +110,7 @@ struct IOAccelDisplayPipeTransaction2 {
 };
 struct IOService : OSObject {
     bool intel = false, gop = false, blocked = false, legacy = false, leased = false;
+    bool buffered = false;
     int begins = 0, ends = 0, cancels = 0;
     unsigned reports = 0;
     unsigned managedCopies = 0;
@@ -109,10 +120,37 @@ struct IOService : OSObject {
     unsigned completed = NMINTELFB_CANCEL;
     IOReturn endResult = kIOReturnSuccess;
     NMIntelFBFrame frame = {};
-    bool metaCast(const char *name) { return (intel && !strcmp(name, "NMIntelFB")) || (gop && !strcmp(name, NVRM_GOP_PANEL)); }
+    const void *getProperty(const char *key) const {
+        return buffered && !strcmp(key, NVRM_COPY_PRESENT_PROPERTY) ? kOSBooleanTrue : nullptr;
+    }
+    bool metaCast(const char *name) { return (!intel && !gop && !strcmp(name, "NVRMNVDAFramebuffer")) || (intel && !strcmp(name, "NMIntelFB")) || (gop && !strcmp(name, NVRM_GOP_PANEL)); }
     virtual IOReturn copyFrame(const NvrmGopCopy *) { assert(false); return kIOReturnUnsupported; }
-    IOReturn callPlatformFunction(const OSSymbol *s, bool, void *p, void *, void *, void *) {
+    IOReturn callPlatformFunction(const OSSymbol *s, bool, void *p, void *p2, void *, void *) {
+        if (!strcmp(s->name, NVRM_COPY_PRESENT_FN)) {
+            assert(buffered);
+            auto *request = static_cast<NVRMCopyPresentRequest *>(p);
+            assert(request->version == NVRM_COPY_PRESENT_ABI_VERSION && request->pixels);
+            ++bufferedPresentCalls;
+            bufferedLastRequest = *request;
+            auto *trace = static_cast<NVRMCopyFrameTrace *>(p2);
+            assert(trace && trace->version == NVRM_COPY_FRAME_TRACE_VERSION);
+            bufferedLastTrace = *trace;
+            if (trace->flip) {
+                trace->copyTick = 1234;
+                trace->copied = 1;
+                trace->head = 0;
+                bufferedLastTrace = *trace;
+            }
+            return kIOReturnSuccess;
+        }
         if (!strcmp(s->name, NVRM_VRAM_FN_COPY_SCANOUT)) {
+            auto *trace = static_cast<NVRMScanoutCopyTrace *>(p2);
+            if (trace) {
+                assert(trace->version == NVRM_VRAM_COPY_TRACE_VERSION && trace->size == sizeof(*trace));
+                trace->begin = mach_absolute_time();
+                trace->end = mach_absolute_time();
+                trace->kmsHead = 3;
+            }
             const auto *q = static_cast<const NVRMScanoutCopy *>(p);
             assert(managedTarget && !intel && !gop && q->version == NVRM_VRAM_ABI_VERSION);
             assert(q->generation == 37 && q->format == NV_IOP_FMT_L10R);
@@ -149,6 +187,7 @@ struct IOService : OSObject {
         return endResult;
     }
 };
+static int nvAccelFramebufferKmsHead(IOService *fb) { return fb && fb->metaCast("NVRMNVDAFramebuffer") ? 3 : -1; }
 struct IOLock { bool held = false; };
 static void IOLockLock(IOLock *lock) { assert(!lock->held); lock->held = true; }
 static void IOLockUnlock(IOLock *lock) { assert(lock->held); lock->held = false; }
@@ -181,18 +220,38 @@ struct NVAccel {
     }
 };
 NVAccel *NVAccel::gAccel;
+static IOReturn nvAccelPresentVramCopy(NVAccel *, IOService *, IOSurface *) { return kIOReturnUnsupported; }
+static IOReturn nvAccelPresentVramCopy(NVAccel *, IOService *, IOSurface *, void *) { return kIOReturnUnsupported; }
+static void nvAccelFrameTraceCheckCopy(const void *) {}
 static bool ready = true, current = true, allowFlip = false, directDone = false;
 static int waits, copyChecks, homes, memcpyCalls;
+static IOReturn homeResult = kIOReturnSuccess;
+static bool traceOn, changeWriter;
+static unsigned writerReads, cookies;
+static bool nvAccelFrameTraceEnabled() { return traceOn; }
+static unsigned long long nvAccelFrameTraceFlip() { ++cookies; return 12; }
+static unsigned long long nvAccelFrameTraceOperation() { ++cookies; return 12; }
+static bool nvAccelFrameTraceLogAllowed() { return traceOn; }
+static unsigned nvSurfWriterCurrent(unsigned sid) {
+    assert(sid == 77);
+    return ++writerReads >= 2 && changeWriter ? 18 : 17;
+}
+static unsigned nvSurfWriterCandidate(unsigned sid) { return nvSurfWriterCurrent(sid); }
+static unsigned nvSurfWriterForCopy(unsigned sid, unsigned queuedWriter) {
+    assert(sid == 77);
+    return queuedWriter;
+}
 static bool nvSurfWaitReady(unsigned id) { assert(id == 77); ++waits; return ready; }
 static bool nvAccelSurfCopyReady(IOSurface *, unsigned head, bool strict) {
-    assert(strict == (head == kNvrmGopSlot));
+    const bool expectedStrict = head == kNvrmGopSlot || (NVAccel::gAccel && NVAccel::gAccel->fb->buffered);
+    assert(strict == expectedStrict);
     ++copyChecks;
     return current;
 }
 static bool nvAccelIopFlip(IOService *fb, unsigned, IOSurface *s, void *) {
     return allowFlip && !fb->intel && !fb->gop && s->fmt == NV_IOP_FMT_BGRA;
 }
-static void nvAccelIopHome(IOService *, unsigned) { ++homes; }
+static IOReturn nvAccelIopHome(IOService *, unsigned) { ++homes; return homeResult; }
 @@LEASE@@
 enum NVIntelCopyResult { kIntelNoCopy, kIntelCpuCopy, kIntelGpuCopy, kIntelHeld, kIntelUncertain };
 static NVIntelCopyResult nvAccelIntelDirect(NVAccel *, IOService *, unsigned, IOSurface *s, const NMIntelFBFrame &) {
@@ -217,6 +276,7 @@ int main(int argc, char **argv) {
     const bool managed = test == "managed-copy" || test == "managed-stale";
     const std::string kind = test.compare(0, 6, "intel-") == 0 ? test.substr(6) : test;
     NMGopFB fb; fb.intel = intel; fb.gop = gop;
+    if (test == "buffered-bgra-route") fb.buffered = true;
     if (test == "intel-blocked") fb.blocked = true;
     if (test == "intel-legacy") fb.legacy = true;
     if (test == "intel-finish-refused") fb.endResult = kIOReturnBusy;
@@ -257,6 +317,7 @@ int main(int argc, char **argv) {
     fb.frame.width = s.width; fb.frame.height = s.height; fb.frame.pitch = dpitch;
     NVAccel::gAccel = &a;
     IOReturn expected = kIOReturnSuccess; bool copied = true;
+    if (test == "buffered-bgra-route") copied = false;
     if (kind == "unknown-format") { s.fmt = 0x52474241; expected = kIOReturnUnsupported; }
     if (test == "short-source") { s.pitch = 16; expected = kIOReturnBadArgument; }
     if (test == "unaligned-source") { s.pitch = 23; expected = kIOReturnBadArgument; }
@@ -273,6 +334,8 @@ int main(int argc, char **argv) {
         expected = kIOReturnBadArgument;
     }
     if (test == "missing-destination") { a.scanout.kva = nullptr; expected = kIOReturnNotReady; }
+    if (test == "scanout-asleep") { a.scanout.flags = NVRM_VRAM_SCANOUT_ASLEEP; copied = false; }
+    if (test == "home-not-ready") { homeResult = kIOReturnNotReady; copied = false; }
     if (test == "source-not-current") { current = false; copied = false; }
     if (test == "intel-not-ready") { ready = false; copied = false; }
     if (test == "gop-not-ready") { ready = false; copied = false; }
@@ -293,7 +356,29 @@ int main(int argc, char **argv) {
     memcpy(fields + 0xb8, &s.pitch, sizeof s.pitch);
     IOAccelDisplayPipeTransaction2 txn{test == "resource" ? nullptr : &s,
                                      test == "resource" ? &resource : nullptr};
+    traceOn = test == "trace-copy" || test == "trace-copy-rewritten" || test == "bgra-flip" ||
+              test == "buffered-bgra-route";
+    changeWriter = test == "trace-copy-rewritten";
     const IOReturn result = pipe.performTransaction(&txn);
+    if (traceOn && test == "buffered-bgra-route") {
+        CHECK(cookies == 1 && writerReads == 1);
+        CHECK(bufferedPresentCalls == 1 && copyLog.empty());
+        CHECK(bufferedLastRequest.version == NVRM_COPY_PRESENT_ABI_VERSION &&
+              bufferedLastRequest.format == NV_IOP_FMT_BGRA && bufferedLastRequest.width == s.width &&
+              bufferedLastRequest.height == s.height && bufferedLastRequest.pitch == s.pitch &&
+              bufferedLastRequest.pixels == src.data() + 1);
+        CHECK(bufferedLastTrace.version == NVRM_COPY_FRAME_TRACE_VERSION && bufferedLastTrace.surfaceID == 77 &&
+              bufferedLastTrace.writerToken == 17 && bufferedLastTrace.flip == 12 &&
+              bufferedLastTrace.copied == 1 && bufferedLastTrace.head == 0 && bufferedLastTrace.copyTick == 1234);
+        CHECK(waits == 1 && copyChecks == 1 && homes == 0 && gCntIopOk == 1);
+    } else if (traceOn && test != "bgra-flip") {
+        CHECK(cookies == 1);
+        CHECK(writerReads == 2);
+        CHECK(copyLog.find(changeWriter ? "sid=77 writer0=17 writer_ready=17 writer=0 pipe=0 kmshead=3" :
+                                           "sid=77 writer0=17 writer_ready=17 writer=17 pipe=0 kmshead=3") != std::string::npos);
+    } else {
+        CHECK(cookies == 0 && copyLog.empty());
+    }
     CHECK(result == expected);
     CHECK(fb.reports == (test == "hdr-copy" ? 1u : 0u));
     CHECK(fb.managedCopies == (managed ? 1u : 0u));
@@ -318,6 +403,8 @@ int main(int argc, char **argv) {
     if (!bgra) CHECK(memcpyCalls == 0);
     if (test == "bgra-flip") CHECK(waits == 0 && copyChecks == 0 && homes == 0 && gCntIopOk == 1);
     if (copied && !bgra) CHECK(waits == 1 && copyChecks == 1 && homes == (gop || managed ? 0 : 1));
+    if (test == "home-not-ready") CHECK(result == kIOReturnSuccess && waits == 1 && copyChecks == 1 && homes == 1 && gCntIopOk == 0);
+    if (test == "scanout-asleep") CHECK(result == kIOReturnSuccess && waits == 1 && copyChecks == 1 && homes == 0 && gCntIopOk == 0);
     if (gop) CHECK(!fb.lock.held && gCntIopOkHead[kNvrmGopSlot] == copied);
     pipe.iopDropSources();
     CHECK(md.wired == 0 && md.refs == 1 && fb.refs == 1);
@@ -327,13 +414,15 @@ int main(int argc, char **argv) {
 '''
 
 CASES = (
-    "l10r", "l10r-exact", "source-wide", "l10r-flip-refused", "hdr-copy", "hdr-copy-wrong-dimensions",
+    "trace-copy", "trace-copy-rewritten", "buffered-bgra-route", "l10r", "l10r-exact", "source-wide", "l10r-flip-refused",
+    "hdr-copy", "hdr-copy-wrong-dimensions",
     "managed-copy", "managed-stale",
     "bgra", "bgra-flip", "resource", "intel-bgra", "intel-bgra-direct",
     "intel", "intel-memcpy", "intel-direct", "intel-legacy", "intel-finish-refused",
     "unknown-format", "short-source", "unaligned-source", "zero-width", "oversized-width",
     "short-map", "failed-map", "failed-prepare", "missing-descriptor",
     "short-destination", "unaligned-destination", "wrong-dimensions", "missing-destination",
+    "home-not-ready", "scanout-asleep",
     "source-not-current", "intel-not-ready", "intel-blocked",
     "intel-unknown-format", "intel-zero-width", "intel-short-map", "intel-unaligned-destination",
     "gop-l10r", "gop-bgra", "gop-wrong-size", "gop-not-ready", "gop-stale", "gop-asleep", "gop-renderer-lost", "gop-stopped",

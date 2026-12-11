@@ -101,8 +101,11 @@ arm("negative control: removing the map guard is caught", not map_before_publish
 arm("negative control: mapping after worker publication is caught",
     not map_before_publish('armVbl();\n' + panel))
 nvfb = (ROOT / "kexts/NVRMFB/fb/nvrm-fb.cpp").read_text(encoding="utf-8")
+nvfb_start = start_bodies(nvfb, "NVRMNVDAFramebuffer")[-1]
+nvfb_identity_call = nvfb_start.find("configureControllerIdentity(provider)")
+nvfb_super_start = nvfb_start.find("if (!super::start(provider)) {")
 arm("NVRMFB still sets its dependent ID before super::start (the reference order)",
-    nvfb.index('if (!configureControllerIdentity(provider))') < nvfb.index("if (!super::start(provider)) {")
+    0 <= nvfb_identity_call < nvfb_super_start
     and 'setProperty("IOFBDependentID", group, 64)' in nvfb)
 
 # Negative control: the 2.9 order (properties after start) must be caught by the same check.

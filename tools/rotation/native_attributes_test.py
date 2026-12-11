@@ -56,10 +56,11 @@ struct NVRMRotationAttributesGuard{IOLock *lock;explicit NVRMRotationAttributesG
  ~NVRMRotationAttributesGuard(){if(lock)lock->unlock();}bool valid(){return lock;}};
 struct NVRMNVDAFramebuffer:IOFramebuffer{
  using IOFramebuffer::setProperty;
- bool fRotationEnabled=true;volatile int fStopping=0;UInt32 fTransform=0;unsigned fNDT=10,fIndex=0;
+ bool fRotationEnabled=true,fHotplugBorn=false;volatile int fStopping=0;UInt32 fTransform=0;unsigned fNDT=10,fIndex=0;
  unsigned fBootW=1920,fBootH=1080,fRasterW=1920,fRasterH=1080;
  IOLock mutex,*fRotationAttributesLock=&mutex;OSArray *fRotationPublishedSizes=nullptr;
  bool setProperty(const OSSymbol *,OSObject *);void publishRotatedSizes(bool force=true);
+ void notifyConnectionChanged(unsigned){}
  ~NVRMNVDAFramebuffer(){if(fRotationPublishedSizes)fRotationPublishedSizes->release();}
  IORegistryEntry *setup(){child=new IORegistryEntry;child->connect=true;auto *display=child->child=new IORegistryEntry;
  auto *attrs=new OSDictionary;display->setProperty("IODisplayAttributes",attrs);attrs->release();return display;}

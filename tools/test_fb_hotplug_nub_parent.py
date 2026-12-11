@@ -6,8 +6,9 @@ source = (Path(__file__).resolve().parents[1] / 'kexts/NVRMFB/fb/nvrm-fb.cpp').r
 start = source[source.index('bool NVRMNVDAFramebuffer::start('):source.index('void NVRMNVDAFramebuffer::scheduleCall(')]
 scan = source[source.index('void NVRMNVDAFramebuffer::hotplugFire('):source.index('static char gTrace')]
 initial = source[source.index('bool NVRMNVDAFramebuffer::kapiInit('):source.index('bool consoleSilenced')]
-assert start.index('gNubParent = provider->getProvider()') < start.index('bool kapiOk = kapiInit();')
-assert start.index('gNubParent->retain();') < start.index('bool kapiOk = kapiInit();')
+controller_init = start.index('kapiOk = kapiInit()')
+assert start.index('gNubParent = provider->getProvider()') < controller_init
+assert start.index('gNubParent->retain();') < controller_init
 assert 'IOService *gpu = gNubParent;' in scan and 'gpu->getChildIterator(gIOServicePlane)' in scan
 assert 'gNDpy = 0;' in initial and 'if (n == 0)' not in initial
 assert initial.index('if (gNDpyBoot < 0) gNDpyBoot = gNDpy;') < initial.index('if (gNDpy <= 0')
