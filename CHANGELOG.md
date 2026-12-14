@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+- Metal through ANGLE is turned on for every Chromium-based browser, Electron app and CEF host, and any app that ships ANGLE itself, found by what the app bundle holds instead of by a list of app names. `NVMTL_ANGLE_METAL=1` and `=0` still override it.
+
 ## 3.4.1
 
 ### Fixed
