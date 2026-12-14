@@ -14,6 +14,16 @@ testing is done on an RTX 5060, so other cards may have problems that haven't be
 - How it works: [docs/HOW-IT-WORKS.md](docs/HOW-IT-WORKS.md)
 - Contributing: [CONTRIBUTING.md](CONTRIBUTING.md)
 
+## Which download
+
+The driver and the app are two things with one release page:
+
+- **1401** is the app (Mac and Windows). It installs the driver, updates it and sends logs. Most people want this:
+  `1401-Mac-<version>.dmg` here, or `1401-Windows-<version>.zip` from the [1401 releases](https://github.com/nullmoth/1401/releases).
+- **The driver** is `nullmoth-nvidia-<version>.tar.gz`: the kernel extensions, the Metal plugin and `install.sh`, for
+  installing by hand without the app.
+- `nullmoth-nvidia-legacy-<macOS>-<version>.tar.gz` are the kits for macOS 10.7 to 14.
+
 If your PC doesn't boot macOS with OpenCore yet, set that up first with the
 [OpenCore Install Guide](https://dortania.github.io/OpenCore-Install-Guide/), then install the driver.
 

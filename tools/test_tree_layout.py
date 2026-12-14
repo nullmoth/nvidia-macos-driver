@@ -6,8 +6,8 @@ import subprocess, sys
 from pathlib import Path
 
 root = Path(__file__).resolve().parents[1]
-ALLOWED = {".github", ".gitignore", "AGENTS.md", "CHANGELOG.md", "CONTRIBUTING.md", "DEVELOPING.md", "LICENSE", "NOTICE", "README.md", "SECURITY.md",
-           "ai", "build", "dlss", "docs", "gl", "kexts", "licenses", "nvk", "package", "plugin", "tools", "translator", "vendor"}
+ALLOWED = {".github", ".gitignore", "CHANGELOG.md", "CONTRIBUTING.md", "DEVELOPING.md", "LICENSE", "NOTICE", "README.md", "SECURITY.md",
+           "build", "dlss", "docs", "gl", "kexts", "licenses", "llama", "nvk", "package", "plugin", "tools", "translator", "vendor"}
 
 
 def top_level(names):
