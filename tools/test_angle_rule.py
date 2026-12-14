@@ -11,7 +11,7 @@ import tempfile
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 source = (ROOT / "plugin/NVMTLDevice.m").read_text()
 
-start = source.index("static bool nvmtl_dir_has_chromium_gl(const char *dir)")
+start = source.index("static bool nvmtl_dir_has_name_ending(const char *dir, const char *ending)")
 end = source.index("// Another GPU that offers Metal", start)   # the ANGLE rule ends where the hybrid GPU choice begins
 region = source[start:end].replace("__attribute__((constructor)) ", "")
 
@@ -79,22 +79,25 @@ static void run(const char *name, const char *opt, const char *pre, const char *
 
 int main(int argc, char **argv) {
     // argv: one executable path per bundle the Python side made, in the order below
-    if (argc != 10) { fprintf(stderr, "want 9 paths\n"); return 2; }
-    const char *chrome = argv[1], *electron = argv[2], *cef = argv[3], *flat = argv[4], *helper = argv[5],
-               *named_only = argv[6], *other_fw = argv[7], *plain = argv[8], *old_chrome = argv[9];
+    if (argc != 12) { fprintf(stderr, "want 11 paths\n"); return 2; }
+    const char *chrome = argv[1], *opera = argv[2], *arc = argv[3], *electron = argv[4], *old_cef = argv[5],
+               *flat = argv[6], *helper = argv[7], *named_only = argv[8], *other_fw = argv[9], *plain = argv[10],
+               *plain_helper = argv[11];
     const char *on = "disableMetalOnNvidia";
-    // Every layout that ships ANGLE is found, and the process name plays no part ("Notes" is not a browser's name).
-    run("Notes", nullptr, nullptr, on, chrome);     // Chrome today: Versions/<version>/Libraries holds SwiftShader only
-    run("Notes", nullptr, nullptr, on, old_chrome); // ...and with ANGLE as its own library
-    run("Notes", nullptr, nullptr, on, electron);   // Electron Framework.framework/Versions/A/Libraries
-    run("Notes", nullptr, nullptr, on, cef);        // Chromium Embedded Framework.framework/Libraries
-    run("Notes", nullptr, nullptr, on, flat);       // Contents/Frameworks/libGLESv2.dylib
-    run("Notes", nullptr, nullptr, on, helper);     // a helper bundle nested inside an app that ships ANGLE
+    // Every layout real Chromium-based apps use is found, and the process name plays no part ("Notes" is no browser).
+    run("Notes", nullptr, nullptr, on, chrome);     // GPU helper in <X> Framework/Versions/<version>/Helpers, no ANGLE file
+    run("Notes", nullptr, nullptr, on, opera);      // the same with nothing at all in Libraries
+    run("Notes", nullptr, nullptr, on, arc);        // GPU helper in a framework with another name, Versions/A/Helpers
+    run("Notes", nullptr, nullptr, on, electron);   // GPU helper directly in Contents/Frameworks
+    run("Notes", nullptr, nullptr, on, old_cef);    // no GPU helper, ANGLE in the framework's Libraries
+    run("Notes", nullptr, nullptr, on, flat);       // an app that ships ANGLE itself: Contents/Frameworks/libGLESv2.dylib
+    run("Notes", nullptr, nullptr, on, helper);     // run from the nested GPU helper's own executable
     // A browser's name alone turns nothing on: this bundle is called Google Chrome and ships no ANGLE.
     run("Google Chrome", nullptr, nullptr, "", named_only);
     run("Discord Helper (Renderer)", nullptr, nullptr, "", named_only);
-    // Frameworks without ANGLE, and a tool outside any app, stay off.
+    // Frameworks without ANGLE, an app whose only helper is not a GPU helper, and a tool outside any app stay off.
     run("Notes", nullptr, nullptr, "", other_fw);
+    run("Notes", nullptr, nullptr, "", plain_helper);
     run("tool", nullptr, nullptr, "", plain);
     run("tool", nullptr, nullptr, "");
     // A process that already has ANGLE's libraries loaded is found whatever its bundle holds.
@@ -115,17 +118,16 @@ int main(int argc, char **argv) {
 }
 """
 
-def bundle(root, name, angle_at=None, extra=None, exe="Contents/MacOS/app"):
-    """Make <root>/<name>.app with ANGLE's library at `angle_at` (a path inside the bundle) and return the path of
-    its executable. `extra` is a folder to make without ANGLE in it."""
+def bundle(root, name, files=(), folders=(), exe="Contents/MacOS/app"):
+    """Make <root>/<name>.app holding the given empty files and folders (paths inside the bundle) and return the path
+    of its executable."""
     app = root / f"{name}.app"
     (app / "Contents/MacOS").mkdir(parents=True)
-    for rel in ([angle_at] if angle_at else []):
-        f = app / rel
-        f.parent.mkdir(parents=True, exist_ok=True)
-        f.write_bytes(b"")
-    if extra:
-        (app / extra).mkdir(parents=True, exist_ok=True)
+    for rel in files:
+        (app / rel).parent.mkdir(parents=True, exist_ok=True)
+        (app / rel).write_bytes(b"")
+    for rel in folders:
+        (app / rel).mkdir(parents=True, exist_ok=True)
     return str(app / exe)
 
 
@@ -137,20 +139,26 @@ with tempfile.TemporaryDirectory() as tmp:
     )
     t = pathlib.Path(tmp)
     fw = "Contents/Frameworks"
+    chrome_fw = f"{fw}/Google Chrome Framework.framework/Versions/158.0.8127.108"
     paths = [
-        bundle(t, "Chrome", f"{fw}/Google Chrome Framework.framework/Versions/158.0.8127.108/Libraries/libvk_swiftshader.dylib"),
-        bundle(t, "Electron", f"{fw}/Electron Framework.framework/Versions/A/Libraries/libGLESv2.dylib"),
-        bundle(t, "Cef", f"{fw}/Chromium Embedded Framework.framework/Libraries/libGLESv2.dylib"),
-        bundle(t, "Flat", f"{fw}/libGLESv2.dylib"),
-        bundle(t, "Nested", f"{fw}/Electron Framework.framework/Versions/A/Libraries/libGLESv2.dylib",
+        bundle(t, "Chrome", files=[f"{chrome_fw}/Libraries/libvk_swiftshader.dylib"],
+               folders=[f"{chrome_fw}/Helpers/Google Chrome Helper (GPU).app"]),
+        bundle(t, "Opera", folders=[f"{fw}/Opera Framework.framework/Versions/142.0.6098.32/Helpers/Opera Helper (GPU).app"]),
+        bundle(t, "Arc", folders=[f"{fw}/ArcCore.framework/Versions/A/Helpers/Browser Helper (GPU).app"]),
+        bundle(t, "Electron", files=[f"{fw}/Electron Framework.framework/Versions/A/Libraries/libGLESv2.dylib"],
+               folders=[f"{fw}/Electron Helper (GPU).app"]),
+        bundle(t, "OldCef", files=[f"{fw}/Chromium Embedded Framework.framework/Libraries/libGLESv2.dylib"],
+               folders=[f"{fw}/OldCef Helper.app"]),
+        bundle(t, "Flat", files=[f"{fw}/libGLESv2.dylib"]),
+        bundle(t, "Nested", folders=[f"{fw}/Nested Helper (GPU).app/Contents/MacOS"],
                exe=f"{fw}/Nested Helper (GPU).app/Contents/MacOS/Nested Helper (GPU)"),
         bundle(t, "Google Chrome"),
-        bundle(t, "Other", extra=f"{fw}/Sparkle.framework/Versions/B/Libraries"),
+        bundle(t, "Other", folders=[f"{fw}/Sparkle.framework/Versions/B/Libraries", f"{fw}/Sparkle.framework/Versions/B/Helpers"]),
         str(t / "plain/bin/tool"),
-        bundle(t, "OldChrome", f"{fw}/Google Chrome Framework.framework/Versions/120.0.6099.71/Libraries/libGLESv2.dylib"),
+        bundle(t, "PlainHelper", folders=[f"{fw}/PlainHelper Helper.app", f"{fw}/Updater.framework/Versions/A/Helpers/Updater.app"]),
     ]
     result = subprocess.run([str(exe), *paths], capture_output=True, text=True)
     assert result.returncode == 0, result.stderr
     assert result.stdout.strip() == "ok", result.stdout
 
-print("ok: any app that ships ANGLE is found by its bundle (six layouts), a browser name alone is not, loaded ANGLE libraries, NVMTL_ANGLE_METAL overrides")
+print("ok: any app that ships ANGLE is found by its bundle (seven layouts), a browser name alone is not, loaded ANGLE libraries, NVMTL_ANGLE_METAL overrides")

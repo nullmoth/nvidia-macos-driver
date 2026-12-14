@@ -9,7 +9,7 @@ root = pathlib.Path(__file__).resolve().parents[1]
 source = (root / 'plugin/NVMTLDevice.m').read_text()
 # The constructor calls the bundle check defined just above it, so they are lifted together. The test binary is a
 # plain tool outside any app and loads no ANGLE, so the six cases below are the default-off path.
-start = source.index('static bool nvmtl_dir_has_chromium_gl(const char *dir)')
+start = source.index('static bool nvmtl_dir_has_name_ending(const char *dir, const char *ending)')
 end = source.index('// Another GPU that offers Metal', start)   # the ANGLE rule ends where the hybrid GPU choice begins
 constructor = source[start:end]
 with tempfile.TemporaryDirectory() as directory:

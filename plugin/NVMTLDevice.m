@@ -655,23 +655,37 @@ static void nvmtl_nvenc_hevc_register(void)
 // with no list of names to keep up to date.
 // NVMTL_ANGLE_METAL=1 turns it on in a process this does not find, =0 turns it off everywhere. An existing ANGLE
 // override is kept; no sandbox setting is changed.
-// True when `dir` holds one of Chromium's graphics libraries. Electron and CEF ship ANGLE as libGLESv2.dylib; Chrome
-// and the browsers built from it link ANGLE into the framework and ship only the SwiftShader fallback beside it.
-static bool nvmtl_dir_has_chromium_gl(const char *dir)
+static bool nvmtl_dir_has_name_ending(const char *dir, const char *ending)
+{
+    DIR *d = opendir(dir);
+    if (!d) return false;
+    const size_t m = strlen(ending);
+    bool found = false;
+    struct dirent *e;
+    while (!found && (e = readdir(d)) != NULL) {
+        const size_t n = strlen(e->d_name);
+        found = n > m && strcmp(e->d_name + n - m, ending) == 0;
+    }
+    closedir(d);
+    return found;
+}
+// Two things mark an app that draws through ANGLE. Chromium runs its GPU work in a helper app named "<name> Helper
+// (GPU).app", which every Chromium-based app ships whether or not ANGLE is a separate file (Chrome, Edge and Opera link
+// it into their framework). An app that uses ANGLE on its own ships libGLESv2.dylib.
+static bool nvmtl_dir_marks_angle(const char *dir, const char *helpers, const char *libraries)
 {
     char p[PATH_MAX];
-    snprintf(p, sizeof p, "%s/libGLESv2.dylib", dir);
-    if (access(p, F_OK) == 0) return true;
-    snprintf(p, sizeof p, "%s/libvk_swiftshader.dylib", dir);
+    snprintf(p, sizeof p, "%s/%s", dir, helpers);
+    if (nvmtl_dir_has_name_ending(p, " (GPU).app")) return true;
+    snprintf(p, sizeof p, "%s/%s/libGLESv2.dylib", dir, libraries);
     return access(p, F_OK) == 0;
 }
-// The libraries sit in <framework>/Libraries or <framework>/Versions/<any>/Libraries: Electron and CEF use the first or
-// Versions/A, Chrome, Edge and Brave name the version folder after the browser's version.
-static bool nvmtl_framework_is_chromium(const char *framework)
+// A framework keeps them in Helpers and Libraries, either at its top or under Versions/<any>: Electron and CEF use
+// Versions/A, Chrome and the browsers built from it name the folder after the browser's version.
+static bool nvmtl_framework_marks_angle(const char *framework)
 {
+    if (nvmtl_dir_marks_angle(framework, "Helpers", "Libraries")) return true;
     char p[PATH_MAX];
-    snprintf(p, sizeof p, "%s/Libraries", framework);
-    if (nvmtl_dir_has_chromium_gl(p)) return true;
     snprintf(p, sizeof p, "%s/Versions", framework);
     DIR *d = opendir(p);
     if (!d) return false;
@@ -679,8 +693,8 @@ static bool nvmtl_framework_is_chromium(const char *framework)
     struct dirent *e;
     while (!found && (e = readdir(d)) != NULL) {
         if (e->d_name[0] == '.') continue;
-        snprintf(p, sizeof p, "%s/Versions/%s/Libraries", framework, e->d_name);
-        found = nvmtl_dir_has_chromium_gl(p);
+        snprintf(p, sizeof p, "%s/Versions/%s", framework, e->d_name);
+        found = nvmtl_dir_marks_angle(p, "Helpers", "Libraries");
     }
     closedir(d);
     return found;
@@ -695,8 +709,9 @@ static bool nvmtl_app_uses_angle(void)
         if (end != NULL) {
             end[4] = '\0';
             char p[PATH_MAX];
-            snprintf(p, sizeof p, "%s/Contents/Frameworks/libGLESv2.dylib", app);
-            if (access(p, F_OK) == 0) return true;
+            // Electron and CEF apps keep the helper apps, and sometimes ANGLE, directly in Contents/Frameworks.
+            snprintf(p, sizeof p, "%s/Contents", app);
+            if (nvmtl_dir_marks_angle(p, "Frameworks", "Frameworks")) return true;
             snprintf(p, sizeof p, "%s/Contents/Frameworks", app);
             DIR *d = opendir(p);
             if (d) {
@@ -706,7 +721,7 @@ static bool nvmtl_app_uses_angle(void)
                     size_t n = strlen(e->d_name);
                     if (n <= 10 || strcmp(e->d_name + n - 10, ".framework") != 0) continue;
                     snprintf(p, sizeof p, "%s/Contents/Frameworks/%s", app, e->d_name);
-                    found = nvmtl_framework_is_chromium(p);
+                    found = nvmtl_framework_marks_angle(p);
                 }
                 closedir(d);
                 if (found) return true;
