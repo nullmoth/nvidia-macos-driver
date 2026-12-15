@@ -7,6 +7,7 @@
 #include <xlocale.h>
 #include <sys/stat.h>
 #include <sys/time.h>
+#include <mach-o/dyld.h>
 #include <dirent.h>
 #import "NVMTLObjects.h"
 #include <dlfcn.h>
@@ -1678,11 +1679,25 @@ static void nvmtl_fc_dump(const char *dd, NSString *ll, NSString *stage, const u
 // translation each. OFF by default: the module keeps the branches the values decide, so a variant whose constants would
 // have folded the module small in a translation of its own comes out larger here; whether that costs more in the GPU
 // compiler than the translation saved has to be measured on a card.
+// Waterfox and Firefox render through OpenGL, and the specialization-constant module misrenders there (black rectangles,
+// corrupted text, flicker), so the switch is ignored in processes that load libmozglue; other processes keep it.
+static BOOL nvmtl_fc_spec_foreign(void)
+{
+    for (uint32_t i = 0; i < _dyld_image_count(); i++) {
+        const char *n = _dyld_get_image_name(i);
+        if (n && strstr(n, "libmozglue")) return YES;
+    }
+    return NO;
+}
 static BOOL nvmtl_fc_spec_on(void)
 {
     static int on = -1;
-    if (on < 0) { const char *e = getenv("NVMTL_FC_SPEC"); on = e && e[0] == '1';
-                  nvlog("function constants: one module per function with specialization constants %s (NVMTL_FC_SPEC=%s)", on ? "on" : "off", e ?: "unset"); }
+    if (on < 0) {
+        const char *e = getenv("NVMTL_FC_SPEC");
+        const BOOL foreign = nvmtl_fc_spec_foreign();
+        on = e && e[0] == '1' && !foreign;
+        nvlog("function constants: one module per function with specialization constants %s (NVMTL_FC_SPEC=%s%s)", on ? "on" : "off", e ?: "unset", foreign ? ", ignored: libmozglue loaded" : "");
+    }
     return on;
 }
 // The specialization-constant module of an AIR function and the table of its constants, from memory, from the cache
