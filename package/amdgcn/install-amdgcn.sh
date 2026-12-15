@@ -126,7 +126,9 @@ case "$maj" in 15|26) ;; *) fail "this set is for macOS 15 and 26; this Mac runs
 # AMD (vendor 0x1002) GCN 1-3 device ids the macOS 12 drivers list: Tahiti 6780-679f, Hawaii 67b0-67bf,
 # Pitcairn/Cape Verde 6800-683f, Oland/Bonaire 6600-666f, Tonga 6920-693f, Fiji 7300-730f. Polaris 67c0-67ff, 6980-699f.
 gcn=""; polaris=""
-for id in $(ioreg -r -c IOPCIDevice -l | awk -F'<|>' '/\+-o / {d=""} /"device-id" = </ {d=$2} /"vendor-id" = <02100000>/ {if (d != "") print d}'); do
+# ioreg does not print a device's properties in a fixed order (vendor-id can come before device-id), so each "+-o"
+# block is judged when the next one starts, or at the end of the output.
+for id in $(ioreg -r -c IOPCIDevice -l | awk -F'<|>' 'function out() {if (v == "02100000" && d != "") print d; d = ""; v = ""} /\+-o / {out()} /"device-id" = </ {d = $2} /"vendor-id" = </ {v = $2} END {out()}'); do
   d=$(( 0x${id:2:2}${id:0:2} ))
   if { [ $d -ge $((0x6780)) ] && [ $d -le $((0x67bf)) ]; } || { [ $d -ge $((0x6800)) ] && [ $d -le $((0x683f)) ]; } \
      || { [ $d -ge $((0x6600)) ] && [ $d -le $((0x666f)) ]; } || { [ $d -ge $((0x6920)) ] && [ $d -le $((0x693f)) ]; } \
