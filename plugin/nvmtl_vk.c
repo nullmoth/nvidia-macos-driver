@@ -1098,20 +1098,33 @@ static int nvmtl_vk_initialize(void)
     // not write it ("Failed to create ... for shader cache (Permission denied) --- disabling": NAK recompiled every
     // start). One this process cannot use is dropped, and the rules below choose again.
     { const char *mc = getenv("MESA_SHADER_CACHE_DIR");
-      if (mc && *mc && access(mc, W_OK) != 0 && mkdir(mc, 0700) != 0) {
+      if (mc && *mc && !nvmtl_dir_writable([NSString stringWithUTF8String:mc])) {
           nvlog("vk: %s inherited MESA_SHADER_CACHE_DIR=%s, which it cannot write - choosing its own", getprogname(), mc);
           unsetenv("MESA_SHADER_CACHE_DIR"); } }
     if (!getenv("MESA_SHADER_CACHE_DIR") && !getenv("XDG_CACHE_HOME") && !getenv("NVMTL_NO_MESA_CACHE_DIR")) {
         const char *home = getenv("HOME");
-        if (!home || access(home, W_OK) != 0) {
-            char ucd[PATH_MAX], dir[PATH_MAX];
+        BOOL ok = NO;
+        if (home && *home) {
+            NSString *def = [[[NSString stringWithUTF8String:home] stringByAppendingPathComponent:@".cache"] stringByAppendingPathComponent:@"mesa_shader_cache"];
+            ok = nvmtl_dir_writable(def);
+        }
+        if (!ok) {
+            NSMutableArray<NSString *> *cand = [NSMutableArray array];
+            char ucd[PATH_MAX];
             const size_t n = confstr(_CS_DARWIN_USER_CACHE_DIR, ucd, sizeof ucd);
-            if (n > 0 && n <= sizeof ucd && snprintf(dir, sizeof dir, "%snvmtl-mesa", ucd) < (int)sizeof dir) {
-                mkdir(dir, 0700);
-                if (access(dir, W_OK) == 0) { setenv("MESA_SHADER_CACHE_DIR", dir, 1);
-                    nvlog("vk: %s has no writable HOME (%s) - Mesa shader disk cache at %s", getprogname(), home ?: "unset", dir); }
-                else nvlog("vk: %s: no writable Mesa cache dir (%s) - NAK recompiles every start", getprogname(), dir);
+            if (n > 0 && n <= sizeof ucd) {
+                [cand addObject:[[@(ucd) stringByAppendingPathComponent:@(getprogname())] stringByAppendingPathComponent:@"nvmtl-mesa"]];
+                [cand addObject:[@(ucd) stringByAppendingPathComponent:@"nvmtl-mesa"]];
             }
+            NSString *tmp = NSTemporaryDirectory();
+            // Chromium's GPU sandbox allows writes to $TMPDIR/TemporaryItems, not to the folders above
+            [cand addObject:[[tmp stringByAppendingPathComponent:@"TemporaryItems"] stringByAppendingPathComponent:@"nvmtl-mesa"]];
+            [cand addObject:[tmp stringByAppendingPathComponent:@"nvmtl-mesa"]];
+            NSString *chosen = nil;
+            for (NSString *d in cand) if (nvmtl_dir_writable(d)) { chosen = d; break; }
+            if (chosen) { setenv("MESA_SHADER_CACHE_DIR", chosen.UTF8String, 1);
+                nvlog("vk: %s: default Mesa cache dir is not writable - Mesa shader disk cache at %s", getprogname(), chosen.UTF8String); }
+            else nvlog("vk: %s: no writable Mesa cache dir - NAK recompiles every start", getprogname());
         }
     }
     /* GCN 3/4 (Tonga, Fiji, Polaris) have a 16-bit ALU, but RADV reports shaderFloat16 there only with this option (one of
