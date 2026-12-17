@@ -15,6 +15,7 @@ typedef struct {
     unsigned maxW, maxH;            // allocation size (pixels, multiple of 64)
     int bit_depth, bps;             // the session's bit depth; bytes per sample (1, or 2 for 10/12-bit)
     size_t pitch;                   // bytes
+    RmMem pool;                     // one sysmem block backing every buffer and surface below (one fd per block)
     RmMem setup, bs, probs, counts, seg[2], tiles, colmv[2], filter, intra, status, sem;
     RmMem luma[VP9_SURFACES], chroma[VP9_SURFACES];
     unsigned w[VP9_SURFACES], h[VP9_SURFACES];  // the size each surface was decoded at

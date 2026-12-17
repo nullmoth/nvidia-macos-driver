@@ -16,6 +16,7 @@ typedef struct {
     int bit_depth, bps;
     bool blackwell; int gobY, gobC;   // NVDEC 0xcfb0: decoded planes are read in Blackwell's block layout
     size_t pitch;                   // bytes
+    RmMem pool;                     // one sysmem block backing every buffer and surface below (one fd per block)
     RmMem setup, bs, cdf_def, cdf_out, tileinfo, tilestream, filter, intra, gm, fg, status, sem;
     RmMem cdf[8];                   // the CDF tables saved with each reference slot (what the engine wrote)
     RmMem tmv[AV1_SURFACES], seg[AV1_SURFACES];   // per surface: temporal MVs and segment IDs it wrote
