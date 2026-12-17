@@ -113,3 +113,6 @@ their authors intact.
 
 ## [OverlordDev](https://github.com/OverlordDev)
 - [#64](https://github.com/nullmoth/nvidia-macos-driver/pull/64) NVRMFB: clear granted VRAM with 8-byte stores (vramGrant stalls Window
+
+## [SameerAlSahab](https://github.com/SameerAlSahab)
+- [#381](https://github.com/nullmoth/nvidia-macos-driver/pull/381) Plugin: allow ANGLE Metal in Brave (Chromium based)
