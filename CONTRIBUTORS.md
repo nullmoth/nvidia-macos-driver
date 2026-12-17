@@ -92,3 +92,6 @@ their authors intact.
 
 ## [Ersiter](https://github.com/Ersiter)
 - [#313](https://github.com/nullmoth/nvidia-macos-driver/pull/313) NVRMFB: publish configured display audio associations
+
+## [imbrahiam](https://github.com/imbrahiam)
+- [#200](https://github.com/nullmoth/nvidia-macos-driver/pull/200) NVAccel: keep a surface's VRAM across page-off
