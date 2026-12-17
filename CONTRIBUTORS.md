@@ -104,3 +104,6 @@ their authors intact.
 
 ## [lsCoding666](https://github.com/lsCoding666)
 - [#142](https://github.com/nullmoth/nvidia-macos-driver/pull/142) hot-plug: bring a display connected at runtime up without restarting W
+
+## [mickys](https://github.com/mickys)
+- [#296](https://github.com/nullmoth/nvidia-macos-driver/pull/296) NVMTLDriver: upload CPU-drawn surfaces from their own pages
