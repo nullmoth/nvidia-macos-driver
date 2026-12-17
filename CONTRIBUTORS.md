@@ -58,3 +58,7 @@ their authors intact.
 ## [danlt150](https://github.com/danlt150)
 - [#58](https://github.com/nullmoth/nvidia-macos-driver/pull/58) RTX 5050 (GB207) bring-up fixes
 - [#182](https://github.com/nullmoth/nvidia-macos-driver/pull/182) System sleep and wake (S3)
+
+## [Hi-Jiajun](https://github.com/Hi-Jiajun)
+- [#263](https://github.com/nullmoth/nvidia-macos-driver/pull/263) plugin: let Chrome use Metal through ANGLE by default
+- [#284](https://github.com/nullmoth/nvidia-macos-driver/pull/284) NVRMFB: publish the display-codec association AppleHDA needs
