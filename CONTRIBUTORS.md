@@ -110,3 +110,6 @@ their authors intact.
 
 ## [missikuo](https://github.com/missikuo)
 - [#113](https://github.com/nullmoth/nvidia-macos-driver/pull/113) Document and benchmark opt-in event waits on RTX 5060 Laptop
+
+## [OverlordDev](https://github.com/OverlordDev)
+- [#64](https://github.com/nullmoth/nvidia-macos-driver/pull/64) NVRMFB: clear granted VRAM with 8-byte stores (vramGrant stalls Window
