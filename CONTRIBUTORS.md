@@ -78,3 +78,7 @@ their authors intact.
 ## [lunar-me](https://github.com/lunar-me)
 - [#128](https://github.com/nullmoth/nvidia-macos-driver/pull/128) docs: fix faulty coordination in RELEASE-1.11.0.md
 - [#129](https://github.com/nullmoth/nvidia-macos-driver/pull/129) docs: fix wrong subordinator in RELEASE-1.13.0.md
+
+## [razvanccr](https://github.com/razvanccr)
+- [#171](https://github.com/nullmoth/nvidia-macos-driver/pull/171) World of Warcraft Classic (Metal): launch, GPU faults and GI speed
+- [#304](https://github.com/nullmoth/nvidia-macos-driver/pull/304) World of Warcraft - fix black screen and crash
