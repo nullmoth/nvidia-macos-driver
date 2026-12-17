@@ -98,3 +98,6 @@ their authors intact.
 
 ## [imyago9](https://github.com/imyago9)
 - [#147](https://github.com/nullmoth/nvidia-macos-driver/pull/147) Plugin: report scheduled after IOSurface writes complete
+
+## [Leaf-tk](https://github.com/Leaf-tk)
+- [#273](https://github.com/nullmoth/nvidia-macos-driver/pull/273) NVRM: enable desktop scaling via postcomp head viewport (fix #221)
