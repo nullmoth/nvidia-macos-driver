@@ -70,3 +70,7 @@ their authors intact.
 ## [is-pan](https://github.com/is-pan)
 - [#197](https://github.com/nullmoth/nvidia-macos-driver/pull/197) docs: document tested multi-GPU display selection workaround
 - [#247](https://github.com/nullmoth/nvidia-macos-driver/pull/247) NVRM: add opt-in console GPU selection and preserve it on updates
+
+## [lukeitsback](https://github.com/lukeitsback)
+- [#348](https://github.com/nullmoth/nvidia-macos-driver/pull/348) plugin: allow ANGLE Metal on NVIDIA for Discord
+- [#349](https://github.com/nullmoth/nvidia-macos-driver/pull/349) plugin: delegate video decode to VTDecoderXPCService in sandboxed proc
