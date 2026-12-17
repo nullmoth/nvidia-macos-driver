@@ -66,3 +66,7 @@ their authors intact.
 ## [HighDelay](https://github.com/HighDelay)
 - [#223](https://github.com/nullmoth/nvidia-macos-driver/pull/223) Plugin: avoid repeated buffer scans during submission
 - [#245](https://github.com/nullmoth/nvidia-macos-driver/pull/245) NVAccel: restore parked VRAM before marking surfaces dirty
+
+## [is-pan](https://github.com/is-pan)
+- [#197](https://github.com/nullmoth/nvidia-macos-driver/pull/197) docs: document tested multi-GPU display selection workaround
+- [#247](https://github.com/nullmoth/nvidia-macos-driver/pull/247) NVRM: add opt-in console GPU selection and preserve it on updates
