@@ -86,3 +86,6 @@ their authors intact.
 ## [TararaDotJoshua](https://github.com/TararaDotJoshua)
 - [#131](https://github.com/nullmoth/nvidia-macos-driver/pull/131) NVRMFBClaim: match NVIDIA display-class devices only (it also took the
 - [#132](https://github.com/nullmoth/nvidia-macos-driver/pull/132) Device table: add the NVIDIA T-series (T400/T600/T1000, T500/T550/T600
+
+## [eisda](https://github.com/eisda)
+- [#136](https://github.com/nullmoth/nvidia-macos-driver/pull/136) Fix MSAA sample locations when programmable 1x positions are unavailab
