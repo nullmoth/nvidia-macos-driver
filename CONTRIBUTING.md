@@ -44,6 +44,14 @@ not match the change, made-up logs or measurements) are closed without review.
 Kernel changes (`kexts/`) need a boot on real hardware before they can be merged, because a bad kext stops the
 machine from starting. Say which card you booted it on.
 
+## How your pull request lands
+
+- You get a reply within seven days: merged, changes asked for, or a plain reason it cannot go in.
+- A change we take is merged as you wrote it, or picked onto `main` with you still the author. When a fix has to be
+  folded into a release commit, you are named as co-author on it and listed in [CONTRIBUTORS.md](CONTRIBUTORS.md).
+- If your fork is older than 25 November 2026, its history no longer matches ours and the pull request shows
+  hundreds of files. Open it anyway: we move your commits onto the current `main` for you and keep you as author.
+
 ## Where help is needed
 
 See the issues labelled `help wanted`. The areas with the most open problems:
