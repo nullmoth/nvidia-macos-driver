@@ -33,3 +33,14 @@ their authors intact.
 - [#466](https://github.com/nullmoth/nvidia-macos-driver/pull/466) translator: port mickys local pointer-field phi fix
 - [#468](https://github.com/nullmoth/nvidia-macos-driver/pull/468) NVRMFB: port mickys smaller modes and EDID overrides
 - [#469](https://github.com/nullmoth/nvidia-macos-driver/pull/469) translator: port mickys rate-map coordinate fallback
+
+## [watchthelight](https://github.com/watchthelight)
+- [#270](https://github.com/nullmoth/nvidia-macos-driver/pull/270) NVMTLDriver: give fetch-off [[color(n)]] reads a zeroed image
+- [#271](https://github.com/nullmoth/nvidia-macos-driver/pull/271) NVMTLDriver: A8Unorm render targets take alpha in the red lane
+- [#274](https://github.com/nullmoth/nvidia-macos-driver/pull/274) Dock badges show their numbers again
+- [#294](https://github.com/nullmoth/nvidia-macos-driver/pull/294) NVMTLDriver: keep the AIR digest on the text nvmtl_air_to_text made
+- [#317](https://github.com/nullmoth/nvidia-macos-driver/pull/317) Fixing Boot Hold Waits
+- [#318](https://github.com/nullmoth/nvidia-macos-driver/pull/318) Visible Table Links
+- [#420](https://github.com/nullmoth/nvidia-macos-driver/pull/420) NVMTLDriver: keep the swizzle on textures from automatic heaps
+- [#421](https://github.com/nullmoth/nvidia-macos-driver/pull/421) NVRMFB: mark scaled modes valid for HiDPI
+- [#422](https://github.com/nullmoth/nvidia-macos-driver/pull/422) NVMTLDriver: give back app samplers a shader's own sampler displaced
