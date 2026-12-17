@@ -116,3 +116,6 @@ their authors intact.
 
 ## [SameerAlSahab](https://github.com/SameerAlSahab)
 - [#381](https://github.com/nullmoth/nvidia-macos-driver/pull/381) Plugin: allow ANGLE Metal in Brave (Chromium based)
+
+## [steve12311](https://github.com/steve12311)
+- [#530](https://github.com/nullmoth/nvidia-macos-driver/pull/530) Plugin: create static samplers on the shader device
