@@ -107,3 +107,6 @@ their authors intact.
 
 ## [mickys](https://github.com/mickys)
 - [#296](https://github.com/nullmoth/nvidia-macos-driver/pull/296) NVMTLDriver: upload CPU-drawn surfaces from their own pages
+
+## [missikuo](https://github.com/missikuo)
+- [#113](https://github.com/nullmoth/nvidia-macos-driver/pull/113) Document and benchmark opt-in event waits on RTX 5060 Laptop
