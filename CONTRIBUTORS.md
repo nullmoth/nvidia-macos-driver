@@ -82,3 +82,7 @@ their authors intact.
 ## [razvanccr](https://github.com/razvanccr)
 - [#171](https://github.com/nullmoth/nvidia-macos-driver/pull/171) World of Warcraft Classic (Metal): launch, GPU faults and GI speed
 - [#304](https://github.com/nullmoth/nvidia-macos-driver/pull/304) World of Warcraft - fix black screen and crash
+
+## [TararaDotJoshua](https://github.com/TararaDotJoshua)
+- [#131](https://github.com/nullmoth/nvidia-macos-driver/pull/131) NVRMFBClaim: match NVIDIA display-class devices only (it also took the
+- [#132](https://github.com/nullmoth/nvidia-macos-driver/pull/132) Device table: add the NVIDIA T-series (T400/T600/T1000, T500/T550/T600
