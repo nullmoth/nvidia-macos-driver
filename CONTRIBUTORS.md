@@ -54,3 +54,7 @@ their authors intact.
 - [#181](https://github.com/nullmoth/nvidia-macos-driver/pull/181) Plugin: hash an AIR module once, not three times per dispatch
 - [#188](https://github.com/nullmoth/nvidia-macos-driver/pull/188) Translator: reuse loop and selection results across planner attempts
 - [#189](https://github.com/nullmoth/nvidia-macos-driver/pull/189) Tools: metal_selftest.sh builds and runs the Metal checks, prints one
+
+## [danlt150](https://github.com/danlt150)
+- [#58](https://github.com/nullmoth/nvidia-macos-driver/pull/58) RTX 5050 (GB207) bring-up fixes
+- [#182](https://github.com/nullmoth/nvidia-macos-driver/pull/182) System sleep and wake (S3)
