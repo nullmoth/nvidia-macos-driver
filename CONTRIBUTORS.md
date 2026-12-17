@@ -44,3 +44,13 @@ their authors intact.
 - [#420](https://github.com/nullmoth/nvidia-macos-driver/pull/420) NVMTLDriver: keep the swizzle on textures from automatic heaps
 - [#421](https://github.com/nullmoth/nvidia-macos-driver/pull/421) NVRMFB: mark scaled modes valid for HiDPI
 - [#422](https://github.com/nullmoth/nvidia-macos-driver/pull/422) NVMTLDriver: give back app samplers a shader's own sampler displaced
+
+## [modesttao](https://github.com/modesttao)
+- [#112](https://github.com/nullmoth/nvidia-macos-driver/pull/112) Translator: emit a raw-cursor helper after its callers — fixes CoreIma
+- [#115](https://github.com/nullmoth/nvidia-macos-driver/pull/115) Plugin: HDR photos — argument encoders follow the AIR layout; kernels
+- [#172](https://github.com/nullmoth/nvidia-macos-driver/pull/172) Translator tests: pick the loop header's phi in the loop-carried devic
+- [#173](https://github.com/nullmoth/nvidia-macos-driver/pull/173) Plugin: build asynchronous pipelines in parallel
+- [#177](https://github.com/nullmoth/nvidia-macos-driver/pull/177) Plugin: one private image per IOSurface for reads and writes
+- [#181](https://github.com/nullmoth/nvidia-macos-driver/pull/181) Plugin: hash an AIR module once, not three times per dispatch
+- [#188](https://github.com/nullmoth/nvidia-macos-driver/pull/188) Translator: reuse loop and selection results across planner attempts
+- [#189](https://github.com/nullmoth/nvidia-macos-driver/pull/189) Tools: metal_selftest.sh builds and runs the Metal checks, prints one
