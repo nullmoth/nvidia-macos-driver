@@ -89,3 +89,6 @@ their authors intact.
 
 ## [eisda](https://github.com/eisda)
 - [#136](https://github.com/nullmoth/nvidia-macos-driver/pull/136) Fix MSAA sample locations when programmable 1x positions are unavailab
+
+## [Ersiter](https://github.com/Ersiter)
+- [#313](https://github.com/nullmoth/nvidia-macos-driver/pull/313) NVRMFB: publish configured display audio associations
