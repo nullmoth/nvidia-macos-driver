@@ -62,3 +62,7 @@ their authors intact.
 ## [Hi-Jiajun](https://github.com/Hi-Jiajun)
 - [#263](https://github.com/nullmoth/nvidia-macos-driver/pull/263) plugin: let Chrome use Metal through ANGLE by default
 - [#284](https://github.com/nullmoth/nvidia-macos-driver/pull/284) NVRMFB: publish the display-codec association AppleHDA needs
+
+## [HighDelay](https://github.com/HighDelay)
+- [#223](https://github.com/nullmoth/nvidia-macos-driver/pull/223) Plugin: avoid repeated buffer scans during submission
+- [#245](https://github.com/nullmoth/nvidia-macos-driver/pull/245) NVAccel: restore parked VRAM before marking surfaces dirty
