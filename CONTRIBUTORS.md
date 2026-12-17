@@ -6,3 +6,30 @@ and the matching credit commits put the work back under its author's name.
 
 For contributions from HighDelay's fork (nvidia-macos-driver-nvk), the original commits are in this history with
 their authors intact.
+
+## [GeekAudio](https://github.com/GeekAudio)
+- [#199](https://github.com/nullmoth/nvidia-macos-driver/pull/199) NVRMFB: report the panel's physical size (imageWidth/imageHeight)
+- [#323](https://github.com/nullmoth/nvidia-macos-driver/pull/323) NVAccel: publish the GPU core temperature in PerformanceStatistics
+- [#432](https://github.com/nullmoth/nvidia-macos-driver/pull/432) Plugin: depth images record their real bytes per texel (Depth16 2, St…
+- [#434](https://github.com/nullmoth/nvidia-macos-driver/pull/434) Translator: handle cube samples through array views
+- [#435](https://github.com/nullmoth/nvidia-macos-driver/pull/435) Translator: inline Apple GL helpers
+- [#436](https://github.com/nullmoth/nvidia-macos-driver/pull/436) Plugin: return the command buffer from encoders
+- [#437](https://github.com/nullmoth/nvidia-macos-driver/pull/437) Plugin: keep array lengths in struct reflection
+- [#438](https://github.com/nullmoth/nvidia-macos-driver/pull/438) Plugin: keep captured NV12 frames in order
+- [#439](https://github.com/nullmoth/nvidia-macos-driver/pull/439) Plugin: fix descriptor masks for framebuffer fetch
+- [#440](https://github.com/nullmoth/nvidia-macos-driver/pull/440) Plugin: support Apple's ARGB8 texture format
+- [#441](https://github.com/nullmoth/nvidia-macos-driver/pull/441) Plugin: report depth texture types correctly
+- [#442](https://github.com/nullmoth/nvidia-macos-driver/pull/442) Plugin: order uploads after GPU reads
+- [#443](https://github.com/nullmoth/nvidia-macos-driver/pull/443) Plugin: avoid trace ID lock conflicts
+- [#444](https://github.com/nullmoth/nvidia-macos-driver/pull/444) Plugin: validate block alignment in BC mip copies
+- [#445](https://github.com/nullmoth/nvidia-macos-driver/pull/445) Plugin: present drawables on a separate queue
+- [#446](https://github.com/nullmoth/nvidia-macos-driver/pull/446) Plugin: recognize reused completion slots
+- [#447](https://github.com/nullmoth/nvidia-macos-driver/pull/447) Translator: support depth gather_compare
+- [#448](https://github.com/nullmoth/nvidia-macos-driver/pull/448) Translator: fix sampler2D choices across compare chains
+- [#457](https://github.com/nullmoth/nvidia-macos-driver/pull/457) translator: handle empty inline assembly in ANGLE shaders
+- [#458](https://github.com/nullmoth/nvidia-macos-driver/pull/458) plugin: order managed uploads after initialization clears
+- [#461](https://github.com/nullmoth/nvidia-macos-driver/pull/461) plugin: fix black Launchpad icons with unknown IOSurface usage
+- [#465](https://github.com/nullmoth/nvidia-macos-driver/pull/465) plugin: add details to failed texture blits
+- [#466](https://github.com/nullmoth/nvidia-macos-driver/pull/466) translator: port mickys local pointer-field phi fix
+- [#468](https://github.com/nullmoth/nvidia-macos-driver/pull/468) NVRMFB: port mickys smaller modes and EDID overrides
+- [#469](https://github.com/nullmoth/nvidia-macos-driver/pull/469) translator: port mickys rate-map coordinate fallback
