@@ -74,3 +74,7 @@ their authors intact.
 ## [lukeitsback](https://github.com/lukeitsback)
 - [#348](https://github.com/nullmoth/nvidia-macos-driver/pull/348) plugin: allow ANGLE Metal on NVIDIA for Discord
 - [#349](https://github.com/nullmoth/nvidia-macos-driver/pull/349) plugin: delegate video decode to VTDecoderXPCService in sandboxed proc
+
+## [lunar-me](https://github.com/lunar-me)
+- [#128](https://github.com/nullmoth/nvidia-macos-driver/pull/128) docs: fix faulty coordination in RELEASE-1.11.0.md
+- [#129](https://github.com/nullmoth/nvidia-macos-driver/pull/129) docs: fix wrong subordinator in RELEASE-1.13.0.md
