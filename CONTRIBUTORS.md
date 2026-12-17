@@ -101,3 +101,6 @@ their authors intact.
 
 ## [Leaf-tk](https://github.com/Leaf-tk)
 - [#273](https://github.com/nullmoth/nvidia-macos-driver/pull/273) NVRM: enable desktop scaling via postcomp head viewport (fix #221)
+
+## [lsCoding666](https://github.com/lsCoding666)
+- [#142](https://github.com/nullmoth/nvidia-macos-driver/pull/142) hot-plug: bring a display connected at runtime up without restarting W
