@@ -10,6 +10,10 @@ folder; with none the test says so and exits 2 (not a pass)."""
 import os, pathlib, subprocess, sys, tempfile
 root = pathlib.Path(__file__).resolve().parents[1]
 src = root / 'vendor/nvenc/src'
+shared_readers = (src / 'hevcparse.c').read_text().count('static Br r')
+print('%s  HEVC parameter-set parsers keep their bit readers on the stack' % ('ok  ' if not shared_readers else 'FAIL'))
+if shared_readers:
+    sys.exit(1)
 
 def bits(*parts):
     s = ''.join(parts)
