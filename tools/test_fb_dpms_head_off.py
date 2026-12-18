@@ -17,7 +17,9 @@ def ok(s):
         return False
     return ('hr->modeSetConfig.bActive = NV_FALSE;' in body and 'hr->modeSetConfig.numDisplays = 0;' in body
             and 'activeChanged = hr->flags.displaysChanged = NV_TRUE' in body
-            and 'if (ok) fHeadSlept = true;' in s[sl:sl + 120]
+            and 'if (ok) {' in s[sl:sl + 140]
+            and 'fHeadSlept = true;' in s[sl:sl + 140]
+            and 'removeProperty("NVRMLastModeLinkBpc");' in s[sl:sl + 140]
             and 'PE_parse_boot_argn("-nvrmnodpms"' in s and 'if (!rmGpuReady()) {' in s)
 
 assert ok(src), 'display sleep no longer turns the head off (#90)'
