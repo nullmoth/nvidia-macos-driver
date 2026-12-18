@@ -1955,6 +1955,30 @@ static BOOL nvmtl_fcwarm_join(NSString *path) {
     return !timedOut;
 }
 
+// Background jobs are joined above the live miss path. Two application threads can still
+// miss the same variant together, including when there is no cache directory. Only the
+// owner translates while its peers wait. No cache lock is held during either operation.
+static NSMutableDictionary<NSString *, dispatch_group_t> *gFcLive;
+static dispatch_group_t nvmtl_fc_live_begin(NSString *key, dispatch_time_t deadline) {
+    os_unfair_lock_lock(&gFcWarmLock);
+    if (!gFcLive) gFcLive = [NSMutableDictionary dictionary];
+    dispatch_group_t other = gFcLive[key], mine = nil;
+    if (!other) {
+        mine = dispatch_group_create();
+        dispatch_group_enter(mine);
+        gFcLive[key] = mine;
+    }
+    os_unfair_lock_unlock(&gFcWarmLock);
+    if (other) dispatch_group_wait(other, deadline);
+    return mine;
+}
+static void nvmtl_fc_live_end(NSString *key, dispatch_group_t mine) {
+    os_unfair_lock_lock(&gFcWarmLock);
+    [gFcLive removeObjectForKey:key];
+    os_unfair_lock_unlock(&gFcWarmLock);
+    dispatch_group_leave(mine);
+}
+
 NSData *nvmtl_translate_with_fc_cached(NSString *ll, NSString *stage, NSString *name, NSDictionary *constants,
                                        const uint32_t *idx, const uint32_t *sizes,
                                        const uint8_t *const *payloads, size_t n, NSString **err)
@@ -1973,6 +1997,8 @@ NSData *nvmtl_translate_with_fc_cached(NSString *ll, NSString *stage, NSString *
     NSData *hit = fcCacheOn ? [nvmtl_memo() objectForKey:memoKey] : nil;
     if (hit) { gFcHit++; gFcMemoHit++; nvmtl_cache_touch(path); nvmtl_fc_note_lookup(); return hit; }   // keep the trimmer's age order (off the caller)
     if (fcCacheOn && path) hit = nvmtl_cache_read(path);
+    // One wait budget across both background and live translations.
+    dispatch_time_t deadline = dispatch_time(DISPATCH_TIME_NOW, (int64_t)NVMTL_FCWARM_JOIN_SEC * NSEC_PER_SEC);
     if (fcCacheOn && path && !hit && nvmtl_fcwarm_join(path)) hit = nvmtl_cache_read(path);
     uint32_t magic = 0;
     if (hit.length >= 20 && hit.length % 4 == 0) {
@@ -1987,23 +2013,34 @@ NSData *nvmtl_translate_with_fc_cached(NSString *ll, NSString *stage, NSString *
             return hit;
         }
     }
-    gFcMiss++;
-    NSData *result = nvmtl_translate_with_fc(ll, stage, idx, sizes, payloads, n, err);
-    if (result && fcCacheOn && path && nvmtl_fcwarm_on() &&
-        clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) - t0 >= (uint64_t)NVMTL_FCWARM_RECORD_MS * 1000000ull)
-        nvmtl_fcwarm_record(airDigest, json);
-    if (result) {
-        if (path) {
-            NSData *stored = [result copy]; NSString *file = [path copy];
-            nvmtl_cache_io(^{ if (nvmtl_cache_write(file, stored) == 0) gFcStored++; });
+    dispatch_group_t mine = fcCacheOn && memoKey ? nvmtl_fc_live_begin(memoKey, deadline) : nil;
+    @try {
+        // Recheck even as owner: the previous owner may have finished after our first miss.
+        // A timeout, eviction or failed translation leaves each caller its normal retry and error.
+        if (fcCacheOn && memoKey) {
+            hit = [nvmtl_memo() objectForKey:memoKey];
+            if (hit) { gFcHit++; gFcMemoHit++; nvmtl_cache_touch(path); nvmtl_fc_note_lookup(); return hit; }
         }
-        if (fcCacheOn && nvmtl_is_spirv(result)) [nvmtl_memo() setObject:result forKey:memoKey cost:result.length];
-        nvlog("fc cache: miss %s %lu B %.1f ms [%lu hit, %lu miss, %lu stored]", name.UTF8String,
-              (unsigned long)result.length, (clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) - t0) / 1e6,
-              gFcHit, gFcMiss, gFcStored);
+        gFcMiss++;
+        NSData *result = nvmtl_translate_with_fc(ll, stage, idx, sizes, payloads, n, err);
+        if (result && fcCacheOn && path && nvmtl_fcwarm_on() &&
+            clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) - t0 >= (uint64_t)NVMTL_FCWARM_RECORD_MS * 1000000ull)
+            nvmtl_fcwarm_record(airDigest, json);
+        if (result) {
+            if (path) {
+                NSData *stored = [result copy]; NSString *file = [path copy];
+                nvmtl_cache_io(^{ if (nvmtl_cache_write(file, stored) == 0) gFcStored++; });
+            }
+            if (fcCacheOn && nvmtl_is_spirv(result)) [nvmtl_memo() setObject:result forKey:memoKey cost:result.length];
+            nvlog("fc cache: miss %s %lu B %.1f ms [%lu hit, %lu miss, %lu stored]", name.UTF8String,
+                  (unsigned long)result.length, (clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) - t0) / 1e6,
+                  gFcHit, gFcMiss, gFcStored);
+        }
+        nvmtl_fc_note_lookup();
+        return result;
+    } @finally {
+        if (mine) nvmtl_fc_live_end(memoKey, mine);
     }
-    nvmtl_fc_note_lookup();
-    return result;
 }
 
 static int nvmtl_reflect_air(NVMTLFunction *function, NSString *ll, NSString *stage,
