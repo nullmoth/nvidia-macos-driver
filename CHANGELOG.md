@@ -5,6 +5,9 @@
 ### Changed
 - Metal through ANGLE is turned on for every Chromium-based browser, Electron app and CEF host, and any app that ships ANGLE itself, found by what the app bundle holds (Chromium's GPU helper app, or ANGLE's own library) instead of by a list of app names. Opera, Arc, Vivaldi and any other Chromium-based app are covered without being named. `NVMTL_ANGLE_METAL=1` and `=0` still override it.
 
+### Fixed
+- The pointer has the right size on a scaled (HiDPI) desktop: the hardware cursor's image is now resized with the desktop. On a 4K display set to look like 2560x1440 it was a third too large (#759).
+
 ## 3.4.1
 
 ### Fixed
