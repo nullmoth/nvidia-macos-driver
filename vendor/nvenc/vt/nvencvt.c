@@ -1049,10 +1049,23 @@ typedef OSStatus (*FigRegistryItemCopyDescriptionFn)(const void *, CFDictionaryR
 // the old CF-native type and says 0 for every dictionary on macOS 26, frozen copies are __NSFrozenDictionaryM
 static bool dict_is_mutable(CFDictionaryRef d) { const char *c = object_getClassName((id)d); return c && !strcmp(c, "__NSDictionaryM"); }
 
+// Firefox and Waterfox replace the malloc zone with jemalloc (libmozglue), whose zone_from_ptr aborts on pointers it
+// did not allocate. The scan below probes arbitrary data words with malloc_zone_from_ptr, so skip the rename there;
+// the encoders register normally and only keep VideoToolbox's default names.
+static bool foreign_malloc_zone(void)
+{
+    for (uint32_t i = 0; i < _dyld_image_count(); i++) {
+        const char *n = _dyld_get_image_name(i);
+        if (n && strstr(n, "libmozglue")) return true;
+    }
+    return false;
+}
+
 static void *find_vt_encoder_registry(void)
 {
     FigRegistryCreateFn create = (FigRegistryCreateFn)dlsym(RTLD_DEFAULT, "FigRegistryCreate");
     if (!create) return NULL;
+    if (foreign_malloc_zone()) return NULL;
     void *mine = NULL;   // a registry of our own: its isa and type ID identify FigRegistry objects
     if (create(NULL, CFSTR("org.nvenc.registry-probe"), &mine) || !mine) return NULL;
     uintptr_t isa = ((const uintptr_t *)mine)[0]; CFTypeID tid = CFGetTypeID(mine);
