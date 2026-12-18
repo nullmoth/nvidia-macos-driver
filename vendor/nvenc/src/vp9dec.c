@@ -45,14 +45,21 @@ int vp9dec_open(Vp9Dec *d, Rm *rm, unsigned maxW, unsigned maxH, int bit_depth)
         { &d->counts, sizeof(nvdec_vp9EntropyCounts_t) }, { &d->seg[0], sbs * GIP_ASIC_VP9_CTB_SEG_SIZE },
         { &d->seg[1], sbs * GIP_ASIC_VP9_CTB_SEG_SIZE }, { &d->tiles, 0x1000 }, { &d->colmv[0], sbs * 1024 },
         { &d->colmv[1], sbs * 1024 }, { &d->filter, flt }, { &d->intra, (size_t)d->maxW * 8 * (size_t)d->bps }, { &d->status, 0x1000 }, { &d->sem, 0x1000 } };
-    for (size_t i = 0; i < sizeof b / sizeof b[0]; i++) {
-        if (rm_mem_alloc(rm, b[i].m, (b[i].size + 0xfff) & ~(size_t)0xfff, 0x1000, true, true, true)) { fprintf(stderr, "vp9dec: alloc failed\n"); return -1; }
-        memset(b[i].m->cpu, 0, b[i].m->size);
-    }
     const size_t luma = nvenc_in_plane_size(d->pitch, d->maxH) + 65536, chroma = nvenc_in_plane_size(d->pitch, d->maxH / 2) + 65536;
-    for (int i = 0; i < VP9_SURFACES; i++)
-        if (rm_mem_alloc(rm, &d->luma[i], (luma + 0xfff) & ~(size_t)0xfff, 0x1000, true, true, true) ||
-            rm_mem_alloc(rm, &d->chroma[i], (chroma + 0xfff) & ~(size_t)0xfff, 0x1000, true, true, true)) { fprintf(stderr, "vp9dec: surface alloc failed\n"); return -1; }
+    // One sysmem block carries every buffer and surface (see av1dec.c: one fd and IOKit user client per rm_mem_alloc).
+    #define VP9_ALIGN(sz) (((sz) + 0xfff) & ~(size_t)0xfff)
+    size_t total = 0;
+    for (size_t i = 0; i < sizeof b / sizeof b[0]; i++) total += VP9_ALIGN(b[i].size);
+    total += (size_t)VP9_SURFACES * (VP9_ALIGN(luma) + VP9_ALIGN(chroma));
+    if (rm_mem_alloc(rm, &d->pool, total, 0x1000, true, true, true)) { fprintf(stderr, "vp9dec: alloc failed\n"); return -1; }
+    memset(d->pool.cpu, 0, d->pool.size);
+    const uint8_t *pc = (const uint8_t *)d->pool.cpu; const NvU64 pg = d->pool.gpu; size_t off = 0;
+    #define VP9_CARVE(ptr, sz) do { size_t n_ = VP9_ALIGN(sz); memset((ptr), 0, sizeof *(ptr)); (ptr)->size = n_; (ptr)->sysmem = true; \
+        (ptr)->cpu = (void *)(pc + off); (ptr)->gpu = pg + off; (ptr)->map.fd = -1; off += n_; } while (0)
+    for (size_t i = 0; i < sizeof b / sizeof b[0]; i++) VP9_CARVE(b[i].m, b[i].size);
+    for (int i = 0; i < VP9_SURFACES; i++) { VP9_CARVE(&d->luma[i], luma); VP9_CARVE(&d->chroma[i], chroma); }
+    #undef VP9_CARVE
+    #undef VP9_ALIGN
     chan_mthd(&d->chan, 0, NVC56F_SET_OBJECT, 1, rm_class(rm, RM_CLS_NVDEC));
     return 0;
 }
@@ -64,6 +71,7 @@ void vp9dec_close(Vp9Dec *d)
                    &d->filter, &d->intra, &d->status, &d->sem };
     for (size_t i = 0; i < sizeof m / sizeof m[0]; i++) rm_mem_free(d->rm, m[i]);
     for (int i = 0; i < VP9_SURFACES; i++) { rm_mem_free(d->rm, &d->luma[i]); rm_mem_free(d->rm, &d->chroma[i]); }
+    rm_mem_free(d->rm, &d->pool);
 }
 
 void vp9dec_release(Vp9Dec *d, int surf) { if (surf >= 0 && surf < VP9_SURFACES) d->busy[surf] = false; }
