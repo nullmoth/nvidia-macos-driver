@@ -1044,6 +1044,13 @@ static NVMTLTexture *nvmtl_texbuf_make(NVMTLBuffer *b, MTLTextureDescriptor *d, 
           st ? "read/write" : "read", (unsigned long)offset, (__bridge void *)t);
     return t;
 }
+// Formats a linear blit can filter that nvmtl_mip_autofill, which averages 8-bit channels on the CPU, leaves out.
+static BOOL nvmtl_mips_after_copy(MTLPixelFormat f) {
+    switch (f) {
+        case MTLPixelFormatR16Float: case MTLPixelFormatRG16Float: case MTLPixelFormatRGBA16Float:
+        case MTLPixelFormatRGB10A2Unorm: case MTLPixelFormatBGR10A2Unorm: case MTLPixelFormatRG11B10Float: return YES;
+        default: return NO; }
+}
 @implementation NVMTLBuffer
 @dynamic sparseBufferTier;
 - (IOSurfaceRef)iosurface { return NULL; }
@@ -1058,6 +1065,12 @@ static NVMTLTexture *nvmtl_texbuf_make(NVMTLBuffer *b, MTLTextureDescriptor *d, 
     MTLTextureDescriptor *cd = [d copy]; cd.storageMode = MTLStorageModeShared;
     id<MTLTexture> c = [[self device] newTextureWithDescriptor:cd];
     if (c) [c replaceRegion:MTLRegionMake2D(0, 0, d.width, d.height) mipmapLevel:0 withBytes:(char *)base + offset bytesPerRow:bpr];
+    // The buffer holds level 0 only. replaceRegion fills the smaller levels for 8-bit formats (nvmtl_mip_autofill); the wider
+    // ones are made here, or a minified draw samples empty levels: WindowServer wraps app icons as mipmapped RGBA16Float.
+    if (c && d.mipmapLevelCount > 1 && nvmtl_mips_after_copy(d.pixelFormat)) {
+        NVMTLTexture *t = (NVMTLTexture *)c;
+        if (nvmtl_vk_image_gen_mipmaps(t->_q, [t nvi])) nvlog("newTiledTextureWithDescriptor: mip levels of the %lux%lu copy FAILED", (unsigned long)d.width, (unsigned long)d.height);
+    }
     { static int said; if (!said++) nvlog("newTiledTextureWithDescriptor: linear view refused -> copied texture (%lux%lu bpr %lu; said once)",
                                           (unsigned long)d.width, (unsigned long)d.height, (unsigned long)bpr); }
     return c;
