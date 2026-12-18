@@ -3,6 +3,8 @@
 // channel (engineType), bind, object, schedule, work-submit token.
 #pragma once
 #include "rm.h"
+#include <stdint.h>
+#include <time.h>
 
 typedef struct {
     Rm *rm;
@@ -33,3 +35,24 @@ size_t chan_push_used(Chan *c);                // bytes of push buffer in use
 NvU32 chan_error(Chan *c);                     // RM's error notifier status (0 = none)
 // the channel's last MMU fault (NV906F_CTRL_CMD_GET_MMU_FAULT_INFO; RM clears it on read)
 NV_STATUS chan_fault(Chan *c, NvU64 *addr, NvU32 *type, char str[32]);
+
+// Preserve the one-second completion deadline and the immediate fast path.
+// On GA10x, yield the CPU in short intervals while the hardware owns the job.
+static inline void nvdec_wait_ampere(volatile uint32_t *completion, uint32_t expected, double submit_ms)
+{
+    if (*completion == expected) return;
+    const uint64_t start = (uint64_t)(submit_ms * 1000000.0);
+    const uint64_t deadline = start + 1000000000ULL;
+    const uint64_t spin_until = start + 50000ULL;
+    while (*completion != expected) {
+        const uint64_t now = clock_gettime_nsec_np(CLOCK_MONOTONIC);
+        if (now >= deadline) return;
+        if (now < spin_until) {
+            __builtin_ia32_pause();
+            continue;
+        }
+        const uint64_t remaining = deadline - now;
+        const struct timespec delay = { .tv_nsec = (long)(remaining < 50000ULL ? remaining : 50000ULL) };
+        nanosleep(&delay, NULL);
+    }
+}

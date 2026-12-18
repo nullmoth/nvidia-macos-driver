@@ -308,7 +308,10 @@ static int decode_pending(H264Dec *d)
               DRF_DEF(C9B0, _SEMAPHORE_D, _OPERATION, _RELEASE) | DRF_DEF(C9B0, _SEMAPHORE_D, _PAYLOAD_SIZE, _32BIT));
     const double t0 = now_ms();
     chan_submit(c);
-    while (sv[0] != val && now_ms() - t0 < 1000) { }
+    if (rm_class(d->rm, RM_CLS_NVDEC) == 0xc7b0)
+        nvdec_wait_ampere(sv, val, t0);
+    else
+        while (sv[0] != val && now_ms() - t0 < 1000) { }
     d->engine_ms = now_ms() - t0;
     if (sv[0] != val) { fprintf(stderr, "dec: no completion (error notifier 0x%x)\n", chan_error(c)); return -1; }
     chan_done(c);
