@@ -40,6 +40,7 @@ not match the change, made-up logs or measurements) are closed without review.
 - Comments in code explain why the code does what it does. They are not a log of when you found something.
 - Sign off every commit (`git commit -s`). It certifies you wrote the change or may submit it under this
   repository's licence (Developer Certificate of Origin, <https://developercertificate.org>).
+- The licence is GPL-3.0-only (`LICENSE`); what you contribute is released under it.
 
 Kernel changes (`kexts/`) need a boot on real hardware before they can be merged, because a bad kext stops the
 machine from starting. Say which card you booted it on.

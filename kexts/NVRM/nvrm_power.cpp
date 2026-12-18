@@ -1,7 +1,7 @@
 /*
  * NullMoth NVIDIA driver for macOS
  * Copyright (c) 2026 NullMoth Systems.
- * SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+ * SPDX-License-Identifier: GPL-3.0-only
  *
  * Notebook power budget. A notebook GPU boots at the VBIOS default power limit; the laptop's real budget is applied by
  * telling the GPU firmware to enter TGP mode. With boot-arg nvrmtgp=1 this manager does that once the GPU is up, only

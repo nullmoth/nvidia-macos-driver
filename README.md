@@ -193,10 +193,11 @@ older ABI loads, but NVRMFB refuses all its VRAM requests and the desktop stays 
 
 ## License
 
-Free of charge, source code included. Nobody may sell it or use it to make money.
+Free software, source code included.
 
-- `plugin/`, `kexts/`, `build/`, `package/`: PolyForm Noncommercial 1.0.0 (see `LICENSE`), © NullMoth Systems.
-  Personal, research, educational and non-profit use is allowed; any commercial use is not.
+- `plugin/`, `kexts/`, `build/`, `package/`: GNU General Public License v3.0 only (see `LICENSE`), © NullMoth Systems
+  and contributors. Anyone may use, change and share it; a changed or redistributed copy must stay GPL-3.0 with its
+  source. Releases up to and including 3.4.1 were published under PolyForm Noncommercial 1.0.0 and keep that licence.
 - `translator/`: LGPL-3.0-or-later (see `translator/LICENSE`): it is based on metal2vulkan, whose licence carries over.
 - `nvk/`: changes to Mesa (MIT).
 - GSP firmware: NVIDIA's redistributable firmware licence.

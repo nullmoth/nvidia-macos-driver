@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0 */
+/* SPDX-License-Identifier: GPL-3.0-only */
 #ifndef NVMTL_FD_TOKEN_H
 #define NVMTL_FD_TOKEN_H
 #include <errno.h>

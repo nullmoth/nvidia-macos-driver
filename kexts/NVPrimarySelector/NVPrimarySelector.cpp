@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+// SPDX-License-Identifier: GPL-3.0-only
 // Local experiment. Select the firmware console's GPU without initializing RM.
 #include <IOKit/IOService.h>
 #include <IOKit/IOTimerEventSource.h>

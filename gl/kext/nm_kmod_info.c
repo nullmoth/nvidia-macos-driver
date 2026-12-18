@@ -1,7 +1,7 @@
 /*
  * NullMoth NVIDIA driver for macOS
  * Copyright (c) 2026 NullMoth Systems.
- * SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+ * SPDX-License-Identifier: GPL-3.0-only
  *
  * The module information every kext carries: the kernel's kext linker refuses a kext without it. The start and
  * stop routines come from the kernel module library the kext links (they run the C++ static constructors and

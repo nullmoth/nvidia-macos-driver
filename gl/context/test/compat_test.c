@@ -1,7 +1,7 @@
 /*
  * NullMoth NVIDIA driver for macOS
  * Copyright (c) 2026 NullMoth Systems.
- * SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+ * SPDX-License-Identifier: GPL-3.0-only
  *
  * Host test of three shims in nm_compat.c. The shim source and this file are both built with the three names
  * prefixed (build line in build_context.sh), so the calls below reach the shims and not the host's own. Works in a fresh private directory under the build output.

@@ -1,7 +1,7 @@
 /*
  * NullMoth NVIDIA driver for macOS
  * Copyright (c) 2026 NullMoth Systems.
- * SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+ * SPDX-License-Identifier: GPL-3.0-only
  */
 
 /* nvmtl_yuv422.h - Metal's packed 4:2:2 pixel formats MTLPixelFormatGBGR422 (240) and MTLPixelFormatBGRG422 (241).

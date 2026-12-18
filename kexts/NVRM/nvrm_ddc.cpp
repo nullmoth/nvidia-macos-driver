@@ -1,6 +1,6 @@
 /*
  * Copyright (c) 2026 NullMoth Systems.
- * SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+ * SPDX-License-Identifier: GPL-3.0-only
  */
 // DDC/CI for NVRMFB. The resource manager registers an I2C adapter per DDC port and per DisplayPort AUX channel at GPU
 // init (RmI2cAddGpuPorts) through nv_i2c_add_adapter(); on this platform that returned nothing, so the table stayed empty.

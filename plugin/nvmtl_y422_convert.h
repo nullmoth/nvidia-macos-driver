@@ -1,7 +1,7 @@
 /*
  * NullMoth NVIDIA driver for macOS
  * Copyright (c) 2026 NullMoth Systems.
- * SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+ * SPDX-License-Identifier: GPL-3.0-only
  */
 
 /* nvmtl_y422_convert.h - GPU decode of packed 4:2:2 rows to RGBA8 (source tools/y422_convert.comp, pixel rule

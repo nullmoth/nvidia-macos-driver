@@ -1,7 +1,7 @@
 /*
  * NullMoth NVIDIA driver for macOS
  * Copyright (c) 2026 NullMoth Systems.
- * SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+ * SPDX-License-Identifier: GPL-3.0-only
  *
  * The geometry check follows PrimeBridge's BootFramebuffer::attach (https://github.com/myvoow/PrimeBridge),
  * MIT License, Copyright (c) 2026 myvoow. The MIT notice is kept in NOTICE and in gopfb.cpp.

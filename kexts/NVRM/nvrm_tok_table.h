@@ -1,6 +1,6 @@
 /*
  * Copyright (c) 2026 NullMoth Systems.
- * SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+ * SPDX-License-Identifier: GPL-3.0-only
  */
 // How large a user client's table of token mappings is. The table used to be allocated at its limit (4096 entries) by
 // the first token mapping a client made, whatever it went on to hold. A client is cheap to open and any local user may

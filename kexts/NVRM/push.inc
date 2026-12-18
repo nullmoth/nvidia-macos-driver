@@ -1,7 +1,7 @@
 /*
  * NullMoth NVIDIA driver for macOS
  * Copyright (c) 2026 NullMoth Systems.
- * SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+ * SPDX-License-Identifier: GPL-3.0-only
  */
 
 struct gbuf { NvHandle hPhys, hVirt; NvU64 gpuva; volatile void *cpu; NvU64 size; io_connect_t mc; };

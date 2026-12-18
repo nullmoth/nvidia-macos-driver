@@ -1,7 +1,7 @@
 /*
  * NullMoth driver for macOS
  * Copyright (c) 2026 NullMoth Systems.
- * SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+ * SPDX-License-Identifier: GPL-3.0-only
  */
 
 // NMTrust: lets macOS keep code signing (AMFI) switched on while the driver's own files load.

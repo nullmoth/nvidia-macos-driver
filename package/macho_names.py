@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # NullMoth driver for macOS
 # Copyright (c) 2026 NullMoth Systems.
-# SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+# SPDX-License-Identifier: GPL-3.0-only
 """macho_names.py: read and change the library names a Mach-O file carries, without Apple's developer tools.
 
     macho_names.py list FILE                          one line per name: <command> <name>

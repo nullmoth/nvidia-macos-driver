@@ -4,12 +4,12 @@ What each part of the driver package came from, under which licence, and what ha
 plain: nothing here may come from taking apart a closed binary, and everything that is somebody else's keeps its licence
 and credit. `NOTICE` is the short form that ships; the texts are in `licenses/`.
 
-## 1. Written here (PolyForm Noncommercial 1.0.0, `LICENSE`)
+## 1. Written here (GPL-3.0-only, `LICENSE`)
 
 NullMoth's own code: the kexts' glue and policy (`kexts/NVRM`, `NVRMFB`, `NVRMAGDC`, `NMIntelFB`, `NMHDA`, `NMDRM`,
 `NVPrimarySelector`), the Metal plugin (`plugin/`), the installers (`package/`), the build scripts and the tests. Every one
-of these files carries an SPDX line. The 107 files checked on this branch name PolyForm-Noncommercial-1.0.0 and nothing
-else; none contains GPL text.
+of these files carries an SPDX line. Since 17 December 2026 they name GPL-3.0-only (PolyForm-Noncommercial-1.0.0
+before, through release 3.4.1).
 
 Not copied from the PolyForm-licensed `mickys/nvidia-macos-driver`: `NOTICE` records the three places where an idea came from
 that project (EDID override files, the shared VRAM import cache, the browser surface default), each implemented
@@ -109,11 +109,11 @@ on "our own libraries or `libnvencvt`":
 
 The vendored library's own changes are listed in `vendor/nvenc/SOURCE`.
 
-## 3. GPL and PolyForm in the dependency list
+## 3. Licences in the dependency list
 
-* The kexts link NVIDIA's open modules under their MIT licence. The GPL alternative of that dual licence is not taken, and
-  no file in this tree is GPL.
-* The translator is LGPL-3.0-or-later and is a separate dynamic library the plugin loads; its source and licence ship with
+* The kexts link NVIDIA's open modules under their MIT licence. MIT is compatible with the driver's GPL-3.0; the GPL-2.0
+  alternative of that dual licence is not taken.
+* The translator is LGPL-3.0-or-later (compatible with GPL-3.0) and is a separate dynamic library the plugin loads; its source and licence ship with
   the repository. Its crates are permissive.
 * NMX (separate repository): the NPU kext is GPL-2.0 by design and is its own product; xe, i915 and amdgpu are MIT; LinuxKPI
   and the FreeBSD layer are BSD. `xkpi/all-xe.sh` stops the build if a GPL file is left in the xe sources, and

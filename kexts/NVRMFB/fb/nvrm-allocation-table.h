@@ -1,6 +1,6 @@
 /*
  * Copyright (c) 2026 NullMoth Systems.
- * SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+ * SPDX-License-Identifier: GPL-3.0-only
  */
 #pragma once
 // Calls must hold the shared display/allocation gate. A cookie never repeats.

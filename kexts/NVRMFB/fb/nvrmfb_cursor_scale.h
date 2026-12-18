@@ -1,6 +1,6 @@
 /*
  * Copyright (c) 2026 NullMoth Systems.
- * SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+ * SPDX-License-Identifier: GPL-3.0-only
  */
 // The cursor plane sits on the raster, after the desktop has been scaled to it, so the head never scales the cursor.
 // macOS draws the cursor for the desktop: on a 5120x2880 desktop shown on a 3840x2160 raster it came out 4/3 too large.

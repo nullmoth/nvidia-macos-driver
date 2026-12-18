@@ -1,6 +1,6 @@
 /*
  * Copyright (c) 2026 NullMoth Systems.
- * SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+ * SPDX-License-Identifier: GPL-3.0-only
  */
 // DDC/CI transfers between NVRMFB (the I2C interface macOS sees) and NVRM (the resource manager). Identical copies live in
 // kexts/NVRMFB and kexts/NVRM; tools/test_fb_ddc.py checks they match. NVRMFB calls

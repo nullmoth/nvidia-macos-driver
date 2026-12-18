@@ -1,7 +1,7 @@
 /*
  * NullMoth NVIDIA driver for macOS
  * Copyright (c) 2026 NullMoth Systems.
- * SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+ * SPDX-License-Identifier: GPL-3.0-only
  *
  * Which RM escapes show that a client has work for the GPU: allocating a GPFIFO channel (NV_ESC_RM_ALLOC whose hClass is
  * a *_CHANNEL_GPFIFO class). The RTD3 idle test counts only clients that did (kexts/NVRM/nv_rtd3_policy.h). Plain C so a

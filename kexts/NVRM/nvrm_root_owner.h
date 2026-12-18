@@ -1,7 +1,7 @@
 /*
  * NullMoth NVIDIA driver for macOS
  * Copyright (c) 2026 NullMoth Systems.
- * SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+ * SPDX-License-Identifier: GPL-3.0-only
  *
  * Which RM clients a connection created. Escape 0xE2 (surface VRAM share) names a target RM client and the share is
  * made by the accelerator's KERNEL client (nvrm_surfshare.cpp), so the RM's own check that a user client belongs to the

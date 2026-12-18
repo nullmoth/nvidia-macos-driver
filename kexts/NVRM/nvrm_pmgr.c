@@ -1,7 +1,7 @@
 /*
  * NullMoth NVIDIA driver for macOS
  * Copyright (c) 2026 NullMoth Systems.
- * SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+ * SPDX-License-Identifier: GPL-3.0-only
  *
  * Sends the GPU firmware its platform power budget (TGP mode) for nvrm_power.cpp. Compiled with the RM's own command
  * line for osapi.c (rmcc.py) because it needs the GPU object. Only this one control is reachable from here: there is

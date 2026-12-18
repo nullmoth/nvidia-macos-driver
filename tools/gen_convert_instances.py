@@ -210,7 +210,7 @@ words = list(__import__("struct").unpack("<%dI" % (spv.stat().st_size // 4), spv
 print("assembled + VALID: %d words (%d B)" % (len(words), spv.stat().st_size))
 
 hdr = ["/*", " * NullMoth NVIDIA driver for macOS", " * Copyright (c) 2026 NullMoth Systems.",
-       " * SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0", " */", "",
+       " * SPDX-License-Identifier: GPL-3.0-only", " */", "",
        "static const uint32_t nvmtl_convert_instances_spv[] = {"]
 for n in range(0, len(words), 8):
     hdr.append("    " + " ".join("0x%08xu," % w for w in words[n:n + 8]))

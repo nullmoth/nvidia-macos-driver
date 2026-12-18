@@ -1,6 +1,6 @@
 /*
  * Copyright (c) 2026 NullMoth Systems.
- * SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+ * SPDX-License-Identifier: GPL-3.0-only
  */
 // Driver off on a Resizable BAR card: BAR1 lost. IOPCIFamily can fail to size a large 64-bit BAR (RTX 5060 test: BAR1's upper
 // half was written as a 16-byte BAR of its own and the firmware's screen range went to another device), so the firmware

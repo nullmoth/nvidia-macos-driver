@@ -1,6 +1,6 @@
 /*
  * Copyright (c) 2026 NullMoth Systems.
- * SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+ * SPDX-License-Identifier: GPL-3.0-only
  */
 #pragma once
 static inline bool nvrmCheckedPitch(unsigned width, unsigned alignment, unsigned *out)

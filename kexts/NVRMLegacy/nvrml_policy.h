@@ -1,6 +1,6 @@
 /*
  * Copyright (c) 2026 NullMoth Systems.
- * SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+ * SPDX-License-Identifier: GPL-3.0-only
  */
 // Who may allocate what through NVRMLegacy, as pure functions so tools/test_nvrml_policy.py runs them on the host.
 // The kext supplies the facts (uid, class, the caller's flags, the boot-arg); nothing here touches the kernel.

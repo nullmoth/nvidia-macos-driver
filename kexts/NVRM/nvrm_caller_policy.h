@@ -1,6 +1,6 @@
 /*
  * Copyright (c) 2026 NullMoth Systems.
- * SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+ * SPDX-License-Identifier: GPL-3.0-only
  */
 // Who may do what through the kext's user clients, as pure functions so tools/test_caller_policy.py runs them on the
 // host. The kext supplies the facts (uid, bar ranges, RAM size); nothing here touches the kernel.

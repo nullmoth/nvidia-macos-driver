@@ -1,6 +1,6 @@
 /*
  * Copyright (c) 2026 NullMoth Systems.
- * SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+ * SPDX-License-Identifier: GPL-3.0-only
  */
 // Panel brightness through the eDP DPCD (VESA eDP 1.4 section on backlight control), for internal panels the resource manager
 // registers no backlight for: no ACPI brightness method and nothing the firmware knows how to drive, so NVKMS reports no

@@ -1,6 +1,6 @@
 /*
  * Copyright (c) 2026 NullMoth Systems.
- * SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+ * SPDX-License-Identifier: GPL-3.0-only
  */
 // Derived refresh rates (boot-arg nvfbderived=1, off by default; #478). A 240 or 300 Hz panel publishes only its high rates, and
 // a compositor that cannot make 4.17 ms a frame drops frames at 240 Hz where 120 Hz would be steady. The native timing with the

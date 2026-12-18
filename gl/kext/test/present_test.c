@@ -1,7 +1,7 @@
 /*
  * NullMoth NVIDIA driver for macOS
  * Copyright (c) 2026 NullMoth Systems.
- * SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+ * SPDX-License-Identifier: GPL-3.0-only
  *
  * Host test of nm_present.h. The scanout sits between two guard areas; every arm checks the guards afterwards,
  * so a copy that leaves the scanout fails the arm that caused it. NM_PRESENT_NO_CLIP builds the control: the

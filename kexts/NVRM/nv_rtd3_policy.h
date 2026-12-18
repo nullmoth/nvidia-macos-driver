@@ -1,7 +1,7 @@
 /*
  * NullMoth NVIDIA driver for macOS
  * Copyright (c) 2026 NullMoth Systems.
- * SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+ * SPDX-License-Identifier: GPL-3.0-only
  *
  * When a discrete laptop GPU may have its power resource switched off (D3cold), and the order that keeps it safe.
  * A pure state machine so a host test runs the same code as the kext (tools/test_nv_rtd3_policy.py).

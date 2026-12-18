@@ -1,7 +1,7 @@
 /*
  * NullMoth NVIDIA driver for macOS
  * Copyright (c) 2026 NullMoth Systems.
- * SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+ * SPDX-License-Identifier: GPL-3.0-only
  */
 
 /* nvmtl_sparse_map.h - the arithmetic of sparse texture mapping (NVMTL_SPARSE_TEXTURES=1): which tile blocks a region covers, which
