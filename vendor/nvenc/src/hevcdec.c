@@ -91,14 +91,22 @@ static unsigned sample(const uint8_t *p, size_t x, size_t y, size_t pitch, int b
     return (unsigned)(p[o] | p[o + 1] << 8) >> shift;
 }
 
-void hevcdec_read_nv12(HevcDec *d, int surf, uint8_t *y, size_t ystride, uint8_t *uv, size_t uvstride, unsigned w, unsigned h, unsigned x0, unsigned y0)
+unsigned hevcdec_read_nv12(HevcDec *d, int surf, uint8_t *y, size_t ystride, uint8_t *uv, size_t uvstride, unsigned w, unsigned h, unsigned x0, unsigned y0, bool parallel)
 {
     const size_t b = (size_t)d->bps, cp = d->chroma_format == 3 ? 2 * d->pitch : d->pitch;
     const unsigned cw = d->chroma_format == 3 ? w : (w + 1) / 2, ch = d->chroma_format == 3 ? h : (h + 1) / 2;
     if (!x0 && !y0) {
+        if (d->bit_depth == 10 && d->chroma_format == 1 && w == 3840 && h == 2160 &&
+            __builtin_cpu_supports("avx2") &&
+            !(((uintptr_t)d->luma[surf].cpu | (uintptr_t)d->chroma[surf].cpu) & 15)) {
+            const double start = now_ms();
+            nvenc_in_untile_420(y, ystride, d->luma[surf].cpu, uv, uvstride,
+                                d->chroma[surf].cpu, w * b, h, d->pitch, parallel);
+            return (unsigned)((now_ms() - start) * 1000);
+        }
         nvenc_in_untile_plane(y, ystride, d->luma[surf].cpu, w * b, h, d->pitch);
         nvenc_in_untile_plane(uv, uvstride, d->chroma[surf].cpu, 2 * cw * b, ch, cp);
-        return;
+        return 0;
     }
     // a conformance window that crops the left / top: sample by sample (rare)
     const unsigned cx0 = d->chroma_format == 3 ? x0 : x0 / 2, cy0 = d->chroma_format == 3 ? y0 : y0 / 2;
@@ -106,6 +114,7 @@ void hevcdec_read_nv12(HevcDec *d, int surf, uint8_t *y, size_t ystride, uint8_t
         y[r * ystride + x * b + k] = ((const uint8_t *)d->luma[surf].cpu)[nvenc_in_offset((x0 + x) * b + k, y0 + r, d->pitch)];
     for (unsigned r = 0; r < ch; r++) for (unsigned x = 0; x < 2 * cw; x++) for (size_t k = 0; k < b; k++)
         uv[r * uvstride + x * b + k] = ((const uint8_t *)d->chroma[surf].cpu)[nvenc_in_offset((2 * cx0 + x) * b + k, cy0 + r, cp)];
+    return 0;
 }
 
 void hevcdec_read_yuv(HevcDec *d, int surf, uint8_t *dst, const int crop[4], unsigned w, unsigned h)
