@@ -431,3 +431,46 @@ open row.
 - NMX tree: `tools/test_nmx_hybrid.cpp`.
 - `tools/hy_nometal_bucket.py`: sorts kernel logs from machines with no Metal device into the causes the accelerator logs
   (accelerator never started, no head and no other accelerated GPU, panel on a GPU macOS cannot accelerate, late head).
+
+## Panel wired to the NVIDIA GPU (MUX / dGPU-direct)
+
+Some gaming laptops can switch the built-in panel from the integrated GPU to the NVIDIA GPU with a MUX. In that mode
+this driver owns the panel, and macOS starts on it. On **AMD** platforms the boot can stop before macOS even loads:
+
+```
+PCI configuration
+```
+
+and stay there. It happens reliably as soon as the NVIDIA driver is installed and the MUX is set to dGPU-direct.
+
+This is not a driver problem. `IOPCIFamily` walks the PCIe root ports of the AMD chipset and treats one of them as a
+hotplug port, so the bus enumeration never finishes. The fix is a kernel patch in the OpenCore configuration:
+
+```xml
+<key>Base</key>      <string>__ZN17IOPCIConfigurator18IOPCIIsHotplugPortEP16IOPCIConfigEntry</string>
+<key>Identifier</key><string>com.apple.iokit.IOPCIFamily</string>
+<key>Find</key>       <data>hAB1Sw==</data>      <!-- 84 00 75 4b -->
+<key>Replace</key>    <data>AADrAA==</data>      <!-- 00 00 eb 00 -->
+<key>Mask</key>       <data>/wD//w==</data>      <!-- ff 00 ff ff -->
+<key>ReplaceMask</key><data>AAD/AA==</data>      <!-- 00 00 ff 00 -->
+<key>MinKernel</key>  <string>22.0.0</string>
+<key>MaxKernel</key>  <string>25.99.99</string>
+```
+
+`CaseySJ | IOPCIIsHotplugPort` in `Kernel -> Patch`. It ships disabled in most AMD templates; enable it.
+
+Note for **Hawk Point** CPUs (Ryzen 7040/8040 refresh, e.g. 8845HS): the patch is still left disabled by the current
+OpCore-Simplify condition, because `Hawk Point` is missing from its codename list. See
+lzhoang2801/OpCore-Simplify#748 and nullmoth/1401#209. Enable the patch by hand until that lands.
+
+### Test environment
+
+| Item | Value |
+|---|---|
+| Laptop | ASUS TUF Gaming A15 FA507UV |
+| CPU | AMD Ryzen 7 8845HS (Hawk Point) |
+| dGPU | RTX 4060 Laptop |
+| macOS | 26.7.3 (25G342) |
+| OpenCore | 0.9.x (DBG-109) |
+
+With the patch enabled the machine boots in dGPU-direct mode and the panel comes up on the NVIDIA GPU.
