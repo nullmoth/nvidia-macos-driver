@@ -216,6 +216,7 @@ pub(in crate::native::emitter) fn is_air_texture_operation(callee: &str) -> bool
         || callee.starts_with("air.get_height_texture")
         || callee.starts_with("air.get_depth_texture")
         || callee.starts_with("air.get_array_size_texture")
+        || callee.starts_with("air.get_array_size_depth")
         || callee.starts_with("air.get_width_depth")
         || callee.starts_with("air.get_height_depth")
         || callee.starts_with("air.get_depth_depth")
