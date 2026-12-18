@@ -2,7 +2,8 @@ use crate::buffer_addresses::TABLE_BINDING;
 use rspirv::{binary::Assemble, dr::{Instruction, Operand}, spirv::*};
 use std::collections::{HashMap, HashSet};
 
-pub const TABLE_ENTRIES: u32 = 64;
+// Matches NVMTL_TABLE_BYTES in plugin/nvmtl_vk.c: 2 * NVMTL_NBUF (64) + NVMTL_NTEX (128).
+pub const TABLE_ENTRIES: u32 = 192;
 
 fn id(o: &Operand) -> Option<u32> { if let Operand::IdRef(v) = o { Some(*v) } else { None } }
 
@@ -149,5 +150,64 @@ OpFunctionEnd
         assert_eq!(convert(&once).unwrap(), once);
         let plain = spirv_tools::assembler::create(Some(spirv_tools::TargetEnv::Vulkan_1_2)).assemble(K, Default::default()).unwrap().as_bytes().to_vec();
         assert_eq!(convert(&plain).unwrap(), plain, "binding 3 is not the table");
+    }
+    #[test] fn texture_slots_64_through_191_stay_in_bounds_after_uniform_conversion() {
+        const T: &str = r#"
+OpCapability Shader
+OpMemoryModel Logical GLSL450
+OpEntryPoint GLCompute %main "main" %tab %out
+OpExecutionMode %main LocalSize 1 1 1
+OpDecorate %tarr ArrayStride 8
+OpDecorate %tblock Block
+OpMemberDecorate %tblock 0 Offset 0
+OpDecorate %tab DescriptorSet 0
+OpDecorate %tab Binding 640
+OpDecorate %oarr ArrayStride 4
+OpDecorate %oblock Block
+OpMemberDecorate %oblock 0 Offset 0
+OpDecorate %out DescriptorSet 0
+OpDecorate %out Binding 0
+%void = OpTypeVoid
+%uint = OpTypeInt 32 0
+%uv2 = OpTypeVector %uint 2
+%zero = OpConstant %uint 0
+%c64 = OpConstant %uint 64
+%c191 = OpConstant %uint 191
+%tarr = OpTypeRuntimeArray %uv2
+%tblock = OpTypeStruct %tarr
+%ptblock = OpTypePointer StorageBuffer %tblock
+%pu = OpTypePointer StorageBuffer %uint
+%tab = OpVariable %ptblock StorageBuffer
+%oarr = OpTypeRuntimeArray %uint
+%oblock = OpTypeStruct %oarr
+%poblock = OpTypePointer StorageBuffer %oblock
+%out = OpVariable %poblock StorageBuffer
+%fn = OpTypeFunction %void
+%main = OpFunction %void None %fn
+%label = OpLabel
+%p64 = OpAccessChain %pu %tab %zero %c64 %zero
+%v64 = OpLoad %uint %p64
+%p191 = OpAccessChain %pu %tab %zero %c191 %zero
+%v191 = OpLoad %uint %p191
+%sum = OpIAdd %uint %v64 %v191
+%po = OpAccessChain %pu %out %zero %zero
+OpStore %po %sum
+OpReturn
+OpFunctionEnd
+"#;
+        let b = spirv_tools::assembler::create(Some(spirv_tools::TargetEnv::Vulkan_1_2)).assemble(T, Default::default()).unwrap().as_bytes().to_vec();
+        let out = convert(&b).unwrap();
+        validate_scalar(&out);
+        let m = rspirv::dr::load_bytes(&out).unwrap();
+        let consts: HashMap<u32, u32> = m.types_global_values.iter().filter(|i| i.class.opcode == Op::Constant)
+            .filter_map(|i| match (i.result_id, i.operands.first()) { (Some(r), Some(Operand::LiteralBit32(v))) => Some((r, *v)), _ => None }).collect();
+        let arr_len = m.types_global_values.iter().find_map(|i| {
+            (i.class.opcode == Op::TypeArray).then(|| i.operands.get(1).and_then(id)).flatten()
+        }).and_then(|cid| consts.get(&cid).copied()).expect("Uniform table OpTypeArray length");
+        assert_eq!(arr_len, 192);
+        let max_idx = m.all_inst_iter().filter(|i| i.class.opcode == Op::AccessChain)
+            .filter_map(|i| i.operands.get(2).and_then(id).and_then(|cid| consts.get(&cid).copied()))
+            .max().expect("constant table index");
+        assert!(max_idx < arr_len, "table index {max_idx} exceeds Uniform array length {arr_len}");
     }
 }
