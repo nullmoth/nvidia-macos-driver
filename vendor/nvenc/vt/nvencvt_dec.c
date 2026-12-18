@@ -515,6 +515,16 @@ static OSStatus set_output(DState *s, VTVideoDecoderSession session, CMVideoForm
             CFNumberRef w2 = CFNumberCreate(NULL, kCFNumberIntType, &s->w), h2 = CFNumberCreate(NULL, kCFNumberIntType, &s->h);
             CFDictionarySetValue(m, kCVPixelBufferWidthKey, w2); CFDictionarySetValue(m, kCVPixelBufferHeightKey, h2);
             CFRelease(w2); CFRelease(h2);
+            // A client that names only the pixel format (Chrome does: { PixelFormatType = 420v }) would get plain memory
+            // buffers from this pool, and Chrome's GPU process hits NOTREACHED when it imports one as a video frame
+            // (GPU process crashed after 3 decoded frames, Chrome fell back to dav1d/vpx). Add the surface keys the
+            // session attributes above carry unless the client set them itself; NVDEC_NOMETAL still leaves Metal out.
+            if (!CFDictionaryContainsKey(m, kCVPixelBufferIOSurfacePropertiesKey)) {
+                CFDictionaryRef e = CFDictionaryCreate(NULL, NULL, NULL, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+                CFDictionarySetValue(m, kCVPixelBufferIOSurfacePropertiesKey, e); CFRelease(e);
+            }
+            if (!getenv("NVDEC_NOMETAL") && !CFDictionaryContainsKey(m, kCVPixelBufferMetalCompatibilityKey))
+                CFDictionarySetValue(m, kCVPixelBufferMetalCompatibilityKey, kCFBooleanTrue);
             CVPixelBufferPoolRef pool = NULL;
             if (CVPixelBufferPoolCreate(kCFAllocatorDefault, NULL, m, &pool) == kCVReturnSuccess && pool) s->ownPool = pool;
             else if (pool) CVPixelBufferPoolRelease(pool);
