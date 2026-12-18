@@ -125,7 +125,9 @@ step "1. this Mac"
 maj=$(sw_vers -productVersion | cut -d. -f1)
 [ "$maj" = 26 ] || fail "this set is for macOS 26; this Mac runs $(sw_vers -productVersion)"
 found=""
-for id in $(ioreg -r -c IOPCIDevice -l | awk -F'<|>' '/\+-o / {d=""} /"device-id" = </ {d=$2} /"vendor-id" = <86800000>/ {if (d != "") print d}'); do
+# ioreg does not print a device's properties in a fixed order (vendor-id can come before device-id), so each "+-o"
+# block is judged when the next one starts, or at the end of the output.
+for id in $(ioreg -r -c IOPCIDevice -l | awk -F'<|>' 'function out() {if (v == "86800000" && d != "") print d; d = ""; v = ""} /\+-o / {out()} /"device-id" = </ {d = $2} /"vendor-id" = </ {v = $2} END {out()}'); do
   d=$(printf '%04x' $(( 0x${id:2:2}${id:0:2} )))
   for s in $SNB_IDS; do [ "$d" = "$s" ] && found=$d; done
 done

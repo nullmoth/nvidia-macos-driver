@@ -159,8 +159,9 @@ fi
 step "1. this Mac"
 case $(sw_vers -productVersion) in 26.*) ;; *) fail "macOS 26 only";; esac
 found=""
-# ioreg lists each device's properties alphabetically, so device-id comes before vendor-id inside one "+-o" block.
-for id in $(ioreg -r -c IOPCIDevice -l | awk -F'<|>' '/\+-o / {d=""} /"device-id" = </ {d=$2} /"vendor-id" = <de100000>/ {if (d != "") print d}'); do
+# ioreg does not print a device's properties in a fixed order (vendor-id can come before device-id), so each "+-o"
+# block is judged when the next one starts, or at the end of the output.
+for id in $(ioreg -r -c IOPCIDevice -l | awk -F'<|>' 'function out() {if (v == "de100000" && d != "") print d; d = ""; v = ""} /\+-o / {out()} /"device-id" = </ {d = $2} /"vendor-id" = </ {v = $2} END {out()}'); do
   dev=$(( 0x${id:2:2}${id:0:2} ))
   if [ $dev -ge $((0x1340)) ] && [ $dev -lt $((0x1d80)) ]; then found=$(printf "10de:%04x" $dev); break; fi
 done

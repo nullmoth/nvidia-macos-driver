@@ -124,8 +124,9 @@ maj=$(sw_vers -productVersion | cut -d. -f1)
 # Kepler PCI device ids (NVIDIA vendor 0x10de): GK107 0fc0-0fff, GK110 1000-103f, GK104 1180-11bf, GK106 11c0-11ff,
 # GK208 1280-12ff.
 kepler=""
-# ioreg lists each device's properties alphabetically, so device-id comes before vendor-id inside one "+-o" block.
-for id in $(ioreg -r -c IOPCIDevice -l | awk -F'<|>' '/\+-o / {d=""} /"device-id" = </ {d=$2} /"vendor-id" = <de100000>/ {if (d != "") print d}'); do
+# ioreg does not print a device's properties in a fixed order (vendor-id can come before device-id), so each "+-o"
+# block is judged when the next one starts, or at the end of the output.
+for id in $(ioreg -r -c IOPCIDevice -l | awk -F'<|>' 'function out() {if (v == "de100000" && d != "") print d; d = ""; v = ""} /\+-o / {out()} /"device-id" = </ {d = $2} /"vendor-id" = </ {v = $2} END {out()}'); do
   d=$(( 0x${id:2:2}${id:0:2} ))
   if { [ $d -ge $((0x0fc0)) ] && [ $d -le $((0x103f)) ]; } || { [ $d -ge $((0x1180)) ] && [ $d -le $((0x11ff)) ]; } \
      || { [ $d -ge $((0x1280)) ] && [ $d -le $((0x12ff)) ]; }; then kepler=$(printf '%04x' $d); fi

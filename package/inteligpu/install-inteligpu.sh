@@ -141,10 +141,10 @@ maj=$(sw_vers -productVersion | cut -d. -f1)
 # by Golden Gate's package for Apple's drivers, which carries this set once macOS 26 runs it (docs/BROADWELL-FULL.md).
 [ "$maj" = 27 ] && fail "on macOS 27 this set is installed from this machine's macOS 26: install it there, then refresh Golden Gate from macOS 26"
 [ "$maj" = 26 ] || fail "this set is for macOS 26; this Mac runs $(sw_vers -productVersion)"
-# Intel (vendor 0x8086) display-class PCI devices. ioreg prints keys sorted (class-code, device-id, vendor-id), all
-# little-endian: class-code <00000300> = display, device-id <DDdd0000>.
-ids=$(ioreg -r -c IOPCIDevice -l | awk -F'<|>' '/\+-o / {d=""; c=""} /"class-code" = </ {c=$2} /"device-id" = </ {d=$2}
-  /"vendor-id" = <86800000>/ {if (d != "" && substr(c, 5, 2) == "03") print d}')
+# Intel (vendor 0x8086) display-class PCI devices, all little-endian: class-code <00000300> = display, device-id
+# <DDdd0000>. ioreg does not print the keys in a fixed order, so each "+-o" block is judged when the next starts.
+ids=$(ioreg -r -c IOPCIDevice -l | awk -F'<|>' 'function out() {if (v == "86800000" && d != "" && substr(c, 5, 2) == "03") print d; d = ""; c = ""; v = ""}
+  /\+-o / {out()} /"class-code" = </ {c = $2} /"device-id" = </ {d = $2} /"vendor-id" = </ {v = $2} END {out()}')
 dev=""; gen=""
 for id in $ids; do
   d=$(printf '%04x' $(( 0x${id:2:2}${id:0:2} )))
