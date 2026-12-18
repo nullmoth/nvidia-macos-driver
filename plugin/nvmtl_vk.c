@@ -4685,18 +4685,49 @@ static int nvmtl_fbfetch_on(void)
     return on;
 }
 #define NVMTL_STENCIL_EMU_OFFSET 160u   /* the translator's native::stencil_export::STENCIL_EXPORT_PUSH_OFFSET */
-/* the translator's stencil-export lowering: a push-constant block member at offset 160 (stencil emulation, see NVMTL_SEMU_DRAW) */
+static const uint32_t *nvmtl_spirv_type(const uint32_t *w, size_t nw, uint32_t opcode, uint32_t id)
+{
+    for (size_t i = 5; i < nw; ) {
+        const uint32_t wc = w[i] >> 16;
+        if (!wc || wc > nw - i) return NULL;
+        if ((w[i] & 0xffffu) == opcode && wc >= 2 && w[i + 1] == id) return &w[i];
+        i += wc;
+    }
+    return NULL;
+}
+/* Match the translator's stencil-export push-constant ABI, not an arbitrary Offset decoration.
+ * Eevee's ordinary uniform structs also contain members at offset 160. Treating those shaders as
+ * stencil exporters changes the application's stencil reference during a draw and can reject
+ * pixels that should pass. Blender 4.2's deferred combine shader exposed this false match. */
 uint32_t nvmtl_spirv_stencil_emu(const void *code, size_t bytes)
 {
     const uint32_t *w = (const uint32_t *)code; const size_t nw = bytes / 4;
-    if (nw < 5 || w[0] != 0x07230203u) return 0;
+    if (bytes % 4 || nw < 5 || w[0] != 0x07230203u) return 0;
+    uint32_t pointer = 0;
     for (size_t i = 5; i < nw; ) {
         uint32_t wc = w[i] >> 16, op = w[i] & 0xffffu;
-        if (!wc || i + wc > nw) break;
-        if (op == 72 && wc == 5 && w[i + 3] == 35 && w[i + 4] == 160u) return 1;   // OpMemberDecorate .. Offset 160
+        if (!wc || wc > nw - i) return 0;
+        if (op == 59 && wc >= 4 && w[i + 3] == 9) { // OpVariable PushConstant
+            if (pointer) return 0;
+            pointer = w[i + 1];
+        }
         i += wc;
     }
-    return 0;
+    if (!pointer) return 0;
+    const uint32_t *p = nvmtl_spirv_type(w, nw, 32, pointer); // OpTypePointer
+    if (!p || (p[0] >> 16) != 4 || p[2] != 9) return 0;
+    const uint32_t *s = nvmtl_spirv_type(w, nw, 30, p[3]); // OpTypeStruct, one member
+    if (!s || (s[0] >> 16) != 3) return 0;
+    const uint32_t *t = nvmtl_spirv_type(w, nw, 21, s[2]); // OpTypeInt, 32 bits
+    if (!t || (t[0] >> 16) != 4 || t[2] != 32) return 0;
+    int block = 0, offset = 0;
+    for (size_t i = 5; i < nw; i += w[i] >> 16) {
+        const uint32_t wc = w[i] >> 16, op = w[i] & 0xffffu;
+        if (op == 71 && wc == 3 && w[i + 1] == s[1] && w[i + 2] == 2) block = 1;
+        if (op == 72 && wc == 5 && w[i + 1] == s[1] && w[i + 2] == 0 && w[i + 3] == 35
+            && w[i + 4] == NVMTL_STENCIL_EMU_OFFSET) offset = 1;
+    }
+    return block && offset;
 }
 uint32_t nvmtl_spirv_fetch_mask(const void *code, size_t bytes)
 {
