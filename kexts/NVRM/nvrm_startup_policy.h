@@ -78,10 +78,18 @@ static inline bool nvrmGspTimeoutFatal(bool crashReport, bool classificationOn, 
 // to 4 GB or more (a 64 MB laptop BAR1 resized to 8 GB) can only live above 4 GB, so it needs the fallback range when
 // other PCI devices already sit up there. 2.6.3 refused every unplaced BAR1 below 4 GB, and a 64 MB BAR1 that 2.6.2
 // had resized stayed at 64 MB: the desktop froze on a stale frame.
-static inline bool nvrmFallbackWindowAllowed(unsigned long long firmwareBar1, unsigned long long resizeTo, bool above4GRouted)
+//
+// `forceGrow` is the opt-in boot-arg nvrmbar1grow=1 (#489): an MXM card whose Resizable BAR tops out at 256 MB is resized
+// 64 -> 256 MB, which cannot be done in place inside the window the firmware gave a 64 MB BAR1, so the desktop froze on
+// the stale firmware frame. With the arg the fallback range is also used when the resize is a real growth (resizeTo
+// larger than the BAR1 the card has now, passed as currentBar1) while still below 4 GB. Off by default: a board that
+// starts with BAR1 left where it is (see above) keeps that behaviour.
+static inline bool nvrmFallbackWindowAllowed(unsigned long long firmwareBar1, unsigned long long resizeTo, bool above4GRouted,
+                                             bool forceGrow = false, unsigned long long currentBar1 = 0)
 {
     const unsigned long long k4GB = 4ULL << 30;
     if (firmwareBar1 >= k4GB) return true;
+    if (forceGrow && currentBar1 && resizeTo > currentBar1) return true;
     return resizeTo >= k4GB && above4GRouted;
 }
 

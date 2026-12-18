@@ -196,6 +196,14 @@ pub(in crate::passes) fn lower_pull_interpolation(
     if name.contains("f16") {
         return Err(format!("{name}: half-precision interpolants are not supported"));
     }
+    if name.starts_with("air.interpolate_center_") {
+        // interpolant::interpolate_at_center(): the value at the pixel centre is what the rasteriser delivers for the input
+        // anyway, so it is a plain load of the Input variable, which keeps the perspective decoration it was declared with.
+        if args.len() != 1 {
+            return Err(format!("{name} expects 1 operand(s), got {}", args.len()));
+        }
+        return Ok(vec![Instruction::new(Op::Load, Some(rty), Some(res), vec![Operand::IdRef(args[0])])]);
+    }
     let (op, expected_args) = if name.starts_with("air.interpolate_offset_") {
         (GLSLstd450::InterpolateAtOffset, 2)
     } else if name.starts_with("air.interpolate_sample_") {

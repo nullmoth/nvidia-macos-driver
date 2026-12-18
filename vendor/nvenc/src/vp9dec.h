@@ -15,6 +15,7 @@ typedef struct {
     unsigned maxW, maxH;            // allocation size (pixels, multiple of 64)
     int bit_depth, bps;             // the session's bit depth; bytes per sample (1, or 2 for 10/12-bit)
     size_t pitch;                   // bytes
+    RmMem pool;                     // one sysmem block backing every buffer and surface below (one fd per block)
     RmMem setup, bs, probs, counts, seg[2], tiles, colmv[2], filter, intra, status, sem;
     RmMem luma[VP9_SURFACES], chroma[VP9_SURFACES];
     unsigned w[VP9_SURFACES], h[VP9_SURFACES];  // the size each surface was decoded at
@@ -24,6 +25,7 @@ typedef struct {
     int seg_prev, mv_prev;          // which seg[] holds PrevSegmentIds, which colmv[] the previous frame's MVs
     int last_w, last_h, last_show;  // the previous decoded frame (compute_image_size, 7.2.6)
     bool have_last;
+    bool blackwell; int gobY, gobC;  // NVDEC 0xcfb0: decoded planes are read in Blackwell's block layout
     bool turing;                    // NVDEC 0xc4b0 (GTX 1650): no SET_INTRA_TOP_BUF_OFFSET
     size_t flt_above, flt_bsd;      // offsets in the filter buffer
     NvU32 semval;

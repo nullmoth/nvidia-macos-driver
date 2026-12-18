@@ -29,6 +29,20 @@ static inline int nvrm_audio_fallback_allowed(unsigned external, int mst, int co
     return external == 1 && !mst && !config_error;
 }
 
+// With one external display and no ELD to match on, the codec pin that reports presence (pin sense bit 31) is the one
+// the display is on. Returns its index, or -1 when no pin or more than one does (then the caller keeps pin 4).
+// GTX 16 cards route a single monitor to pins other than 4 (a GTX 1660 Ti user found pin 6 by hand).
+static inline int nvrm_audio_presence_pin(const uint32_t *sense, size_t count)
+{
+    int found = -1;
+    for (size_t i = 0; sense && i < count; ++i) {
+        if (!(sense[i] & 0x80000000u)) continue;
+        if (found >= 0) return -1;
+        found = (int)i;
+    }
+    return found;
+}
+
 struct nvrm_audio_identity {
     uint8_t product[4], connection, name_size, sad_count;
     uint8_t name[31], sad[45];

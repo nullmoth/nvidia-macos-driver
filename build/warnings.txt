@@ -13,6 +13,7 @@ nvrmfb 0
 nvrmagdc 0
 nmsmn 0
 nmhda 0
+nmtrust 0
 nmkbdbacklight 0
 translator 0
 # link notes, counted on their own
@@ -26,4 +27,5 @@ nmintelfb-link 0
 nmdrm-link 0
 primary-selector-link 0
 nmhda-link 0
+nmtrust-link 0
 nmkbdbacklight-link 0

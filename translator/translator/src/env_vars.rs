@@ -229,6 +229,7 @@ fn present(name: &str) -> bool {
     std::env::var_os(name).is_some()
 }
 
+#[allow(dead_code)]
 pub fn val_par() -> usize {
     std::env::var("METAL2VULKAN_VAL_PAR")
         .ok()

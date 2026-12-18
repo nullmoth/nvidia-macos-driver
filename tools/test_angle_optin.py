@@ -7,15 +7,15 @@ import tempfile
 
 root = pathlib.Path(__file__).resolve().parents[1]
 source = (root / 'plugin/NVMTLDevice.m').read_text()
-# The constructor calls the Chrome-family helper defined just above it, so both are lifted together. The test binary is
-# named "policy", which is not a Chrome process, so the six cases below are the default-off path.
-start = source.index('static bool nvmtl_angle_chrome_family(void)')
+# The constructor calls the bundle check defined just above it, so they are lifted together. The test binary is a
+# plain tool outside any app and loads no ANGLE, so the six cases below are the default-off path.
+start = source.index('static bool nvmtl_dir_has_name_ending(const char *dir, const char *ending)')
 end = source.index('// Another GPU that offers Metal', start)   # the ANGLE rule ends where the hybrid GPU choice begins
 constructor = source[start:end]
 with tempfile.TemporaryDirectory() as directory:
     file = pathlib.Path(directory) / 'policy.c'
     exe = pathlib.Path(directory) / 'policy'
-    file.write_text('#include <libproc.h>\n#include <limits.h>\n#include <mach-o/dyld.h>\n#include <stdbool.h>\n#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n#include <syslog.h>\n#include <unistd.h>\n' + constructor + '\nint main(void) { const char *v = getenv("ANGLE_FEATURE_OVERRIDES_DISABLED"); puts(v ? v : "<unset>"); return 0; }\n')
+    file.write_text('#include <dirent.h>\n#include <libproc.h>\n#include <limits.h>\n#include <mach-o/dyld.h>\n#include <stdbool.h>\n#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n#include <syslog.h>\n#include <unistd.h>\n' + constructor + '\nint main(void) { const char *v = getenv("ANGLE_FEATURE_OVERRIDES_DISABLED"); puts(v ? v : "<unset>"); return 0; }\n')
     subprocess.run(['cc', str(file), '-o', str(exe)], check=True)
     cases = [(None, None, '<unset>'), ('0', None, '<unset>'), ('0', 'otherRule', 'otherRule'),
              (None, 'otherRule', 'otherRule'), ('1', None, 'disableMetalOnNvidia'),

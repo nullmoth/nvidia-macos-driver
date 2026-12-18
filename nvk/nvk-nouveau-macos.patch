@@ -1,0 +1,725 @@
+diff -ruN a/meson.build b/meson.build
+--- a/meson.build
++++ b/meson.build
+@@ -818,7 +818,29 @@
+   # We should prevent libdrm from being available when the target doesn't have it to avoid transitive
+   # dependencies (such as vk-runtime) linking to it
+   dep_libdrm = null_dep
++endif
++# macOS: NVK's nouveau backend talks to the nouveau kext through /dev/dri and the macOS libdrm (it maps GEM objects
++# with drmNmxMmap, because a kext cannot implement mmap(2) on a device node). It is a private dependency of the
++# nouveau winsys and NVK only: dep_libdrm stays empty on darwin, so HAVE_LIBDRM, the DRM WSI paths and the runtime's
++# syncobj code are NOT switched on for everything else (they would change the NVRM path, which is the default).
++with_nvk_macos_nouveau = host_machine.system() == 'darwin' and with_nouveau_vk and get_option('nvk-macos-nouveau')
++if with_nvk_macos_nouveau
++  # never the wrap fallback: upstream libdrm refuses darwin and has no drmNmxMmap; only the macOS libdrm will do
++  dep_libdrm_nouveau = dependency('libdrm', version : '>=' + _drm_ver, required : true, allow_fallback : false)
++  if not cc.has_function('drmNmxMmap', dependencies : dep_libdrm_nouveau, prefix : '#include <xf86drm.h>\n' +
++                         'extern void *drmNmxMmap(size_t, int, int, int, off_t);')
++    error('nvk-macos-nouveau needs the macOS libdrm (libdrm-macos.patch): this libdrm has no drmNmxMmap')
++  endif
++  # Linked weakly and found beside NVK (@loader_path): a Mac without the macOS libdrm (every NVRM-only install) still
++  # loads NVK for its NVRM devices, and no build-machine path is recorded as an rpath.
++  dep_libdrm_nouveau = declare_dependency(
++    dependencies : dep_libdrm_nouveau.partial_dependency(compile_args : true, includes : true),
++    link_args : ['-L' + dep_libdrm_nouveau.get_variable(pkgconfig : 'libdir'), '-Wl,-weak-ldrm',
++                 '-Wl,-rpath,@loader_path'])
++else
++  dep_libdrm_nouveau = dep_libdrm
+ endif
++
+ if dep_libdrm.found()
+   pre_args += '-DHAVE_LIBDRM'
+   if with_dri_platform == 'drm' and with_dri
+diff -ruN a/meson.options b/meson.options
+--- a/meson.options
++++ b/meson.options
+@@ -923,3 +923,12 @@
+   value : true,
+   description : 'Build panfrost disassemblers. Explicitly setting this option to false will cause the panfrost stack to build without disassemblers. This should be left enabled for distro builds.'
+ )
++
++option(
++  'nvk-macos-nouveau',
++  type : 'boolean',
++  value : false,
++  description : 'macOS only: also build NVK\'s nouveau backend (nvkmd/nouveau + the nouveau winsys) against the ' +
++                'macOS libdrm, so NVK can drive a card exposed by the nouveau kext through /dev/dri. The NVRM ' +
++                'backend stays the default and is always built; the backend is picked per device at enumeration.'
++)
+diff -ruN a/src/nouveau/meson.build b/src/nouveau/meson.build
+--- a/src/nouveau/meson.build
++++ b/src/nouveau/meson.build
+@@ -3,9 +3,12 @@
+ 
+ inc_nouveau_winsys=include_directories('winsys')
+ subdir('headers')
+-# nvmtl: macOS has no DRM / libdrm_nouveau; NVK talks to NVRM (vulkan/nvkmd/nvrm)
+-#subdir('drm')
+-#subdir('winsys')
++# nvmtl: NVK talks to NVRM (vulkan/nvkmd/nvrm). With -Dnvk-macos-nouveau=true it can also talk to the nouveau kext
++# through /dev/dri (vulkan/nvkmd/nouveau over this winsys); without it macOS has no DRM here.
++if with_nvk_macos_nouveau
++  subdir('drm')
++  subdir('winsys')
++endif
+ if with_nouveau_vk
+   subdir('rust')
+   subdir('nil')
+diff -ruN a/src/nouveau/vulkan/meson.build b/src/nouveau/vulkan/meson.build
+--- a/src/nouveau/vulkan/meson.build
++++ b/src/nouveau/vulkan/meson.build
+@@ -115,7 +115,8 @@
+   'nvk_wsi.h',
+   'layers/nvk_app_workarounds.c',
+   'layers/nvk_app_workarounds.h',
+-# nvmtl: macOS has no DRM; NVK talks to NVRM (nvrm_files) instead of nouveau.ko
++# nvmtl: NVK talks to NVRM (nvrm_files) instead of nouveau.ko; the nouveau backend is added below only with
++# -Dnvk-macos-nouveau=true (the nouveau kext through /dev/dri)
+ # 'nvkmd/nouveau/nvkmd_nouveau.h',
+ # 'nvkmd/nouveau/nvkmd_nouveau_ctx.c',
+ # 'nvkmd/nouveau/nvkmd_nouveau_dev.c',
+@@ -184,7 +185,7 @@
+ )
+ 
+ nvk_deps = [
+-# dep_libdrm,
++# dep_libdrm,   (macOS: dep_libdrm_nouveau is added below with -Dnvk-macos-nouveau=true)
+   dep_elf,
+   idep_nak,
+   idep_nil,
+@@ -217,6 +218,38 @@
+   include_directories('nvkmd/nvrm/open-gpu-kernel-modules/src/common/sdk/nvidia/inc'),
+   include_directories('nvkmd/nvrm/open-gpu-kernel-modules/src/nvidia/inc/kernel'),
+ ]
++
++if with_nvk_macos_nouveau
++  # The nouveau backend, built like upstream builds it on Linux: with HAVE_LIBDRM, next to the DRM syncobj code its
++  # syncs need. On macOS dep_libdrm is empty, so the runtime and util libraries do not carry vk_drm_syncobj.c /
++  # u_sync_provider.c; they are built here, once. HAVE_LIBDRM is defined for this library only: the rest of NVK keeps
++  # the macOS configuration (no DRM WSI, no DRM copy-payload path), so NVRM devices behave exactly as before.
++  # (util/drm_is_nouveau.h pulls in util/libdrm.h, whose HAVE_LIBDRM-less stubs collide with the real xf86drm.h.)
++  libnvk_macos_drm = static_library(
++    'nvk_macos_drm',
++    [
++      files(
++        'nvkmd/nouveau/nvkmd_nouveau.h',
++        'nvkmd/nouveau/nvkmd_nouveau_ctx.c',
++        'nvkmd/nouveau/nvkmd_nouveau_dev.c',
++        'nvkmd/nouveau/nvkmd_nouveau_mem.c',
++        'nvkmd/nouveau/nvkmd_nouveau_pdev.c',
++        'nvkmd/nouveau/nvkmd_nouveau_va.c',
++        'nvkmd/nouveau/nvkmd_nouveau_macos.c',
++        meson.project_source_root() / 'src/vulkan/runtime/vk_drm_syncobj.c',
++        meson.project_source_root() / 'src/util/u_sync_provider.c',
++      ),
++    ],
++    c_args : [no_override_init_args, '-DHAVE_LIBDRM=1', '-DNVK_MACOS_NOUVEAU=1', '-DNVTYPES_USE_STDINT=1'],
++    include_directories : nvk_include_directories,
++    dependencies : [nvk_deps, dep_libdrm_nouveau, idep_nouveau_ws],
++    gnu_symbol_visibility : 'hidden',
++  )
++  nvk_deps += [
++    dep_libdrm_nouveau,
++    declare_dependency(link_with : [libnvk_macos_drm, libnouveau_ws]),
++  ]
++endif
+ 
+ nvk_bindings_rs_gen = rust.bindgen(
+   input: ['rust/bindings.h', nvk_drirc[1]],
+@@ -304,6 +337,9 @@
+ )
+ 
+ nvk_flags = ['-DNVTYPES_USE_STDINT=1']
++if with_nvk_macos_nouveau
++  nvk_flags += '-DNVK_MACOS_NOUVEAU=1'
++endif
+ 
+ if host_machine.system() == 'darwin'
+   nvk_deps += dependency('appleframeworks', modules : ['IOKit', 'CoreFoundation'])
+diff -ruN a/src/nouveau/vulkan/nvk_device.c b/src/nouveau/vulkan/nvk_device.c
+--- a/src/nouveau/vulkan/nvk_device.c
++++ b/src/nouveau/vulkan/nvk_device.c
+@@ -12,6 +12,9 @@
+ #include "nvk_shader.h"
+ #include "layers/nvk_app_workarounds.h"
+ #include "nvkmd/nvkmd.h"
++#ifdef NVK_MACOS_NOUVEAU
++#include "nvkmd/nouveau/nvkmd_nouveau.h"
++#endif
+ 
+ #include "vk_common_entrypoints.h"
+ #include "vk_drm_syncobj.h"
+@@ -276,7 +279,17 @@
+       if (result != VK_SUCCESS)
+          goto fail_init;
+ 
++#ifdef NVK_MACOS_NOUVEAU
++      /* macOS: a nouveau device's syncs are DRM syncobjs and need the real provider (nvkmd_nouveau_macos.c); the
++       * NVRM device has no DRM fd and keeps what it had (the HAVE_LIBDRM-less stub, i.e. no provider). */
++      const int nvk_drm_fd = nvkmd_dev_get_drm_fd(dev->nvkmd);
++      if (nvk_drm_fd >= 0)
++         dev->vk.sync = nvkmd_nouveau_macos_sync_provider(nvk_drm_fd);
++      else
++         vk_device_set_drm_fd(&dev->vk, nvk_drm_fd);
++#else
+       vk_device_set_drm_fd(&dev->vk, nvkmd_dev_get_drm_fd(dev->nvkmd));
++#endif
+       dev->vk.command_buffer_ops = &nvk_cmd_buffer_ops;
+ 
+       dev->vk.get_timestamp = nvk_device_get_timestamp;
+diff -ruN a/src/nouveau/vulkan/nvk_device_memory.c b/src/nouveau/vulkan/nvk_device_memory.c
+--- a/src/nouveau/vulkan/nvk_device_memory.c
++++ b/src/nouveau/vulkan/nvk_device_memory.c
+@@ -96,6 +96,10 @@
+    return flags;
+ }
+ 
++#ifdef NVK_MACOS_NOUVEAU
++extern const struct nvkmd_dev_ops nvkmd_nvrm_dev_ops;   /* nvkmd_nvrm_dev.c */
++#endif
++
+ /* item 7 b78: see nvkmd_nvrm_surface_dirty. */
+ __attribute__((visibility("default"))) uint32_t   /* exported: plugin dlsym */
+ nvmtl_nvk_surface_dirty(VkDevice device, uint32_t surfaceID, uint32_t plane)
+@@ -103,6 +107,11 @@
+    VK_FROM_HANDLE(nvk_device, dev, device);
+    if (dev == NULL || dev->nvkmd == NULL)
+       return 0x80000002u;   /* NVRM_SS_OFF */
++#ifdef NVK_MACOS_NOUVEAU
++   /* a nouveau device has no NVRM client to send the escape to; nvkmd_nvrm_surface_dirty would read it as one */
++   if (dev->nvkmd->ops != &nvkmd_nvrm_dev_ops)
++      return 0x80000002u;   /* NVRM_SS_OFF: the kernel did not take it, the plugin keeps its own copy-out */
++#endif
+    return nvkmd_nvrm_surface_dirty(dev->nvkmd, surfaceID, plane);
+ }
+ 
+diff -ruN a/src/nouveau/vulkan/nvk_physical_device.c b/src/nouveau/vulkan/nvk_physical_device.c
+--- a/src/nouveau/vulkan/nvk_physical_device.c
++++ b/src/nouveau/vulkan/nvk_physical_device.c
+@@ -1650,6 +1650,21 @@
+                              nvkmd->kmd_info.has_alloc_tiled,
+                              &supported_extensions);
+    supported_extensions.EXT_external_memory_host = nvkmd->kmd_info.has_host_import;   /* b72 host-pointer import: probe-gated */
++#ifdef NVK_MACOS_NOUVEAU
++   /* macOS nouveau (the kext through /dev/dri): no dma-buf files, no placed maps, and syncobjs that cannot leave
++    * the process (nvkmd_nouveau_pdev.c). Do not offer what would fail at first use. The NVRM device is unchanged. */
++   if (nvkmd->ops == &nvkmd_nouveau_pdev_ops) {
++      if (!nvkmd->kmd_info.has_dma_buf) {
++         supported_extensions.KHR_external_memory_fd = false;
++         supported_extensions.EXT_external_memory_dma_buf = false;
++         supported_extensions.EXT_image_drm_format_modifier = false;
++      }
++      if (!nvkmd->kmd_info.has_map_fixed || !nvkmd->kmd_info.has_overmap)
++         supported_extensions.EXT_map_memory_placed = false;
++      supported_extensions.KHR_external_semaphore_fd = false;
++      supported_extensions.KHR_external_fence_fd = false;
++   }
++#endif
+ 
+    struct vk_features supported_features;
+    nvk_get_device_features(&nvkmd->dev_info, &supported_extensions,
+diff -ruN a/src/nouveau/vulkan/nvkmd/nouveau/nvkmd_nouveau.h b/src/nouveau/vulkan/nvkmd/nouveau/nvkmd_nouveau.h
+--- a/src/nouveau/vulkan/nvkmd/nouveau/nvkmd_nouveau.h
++++ b/src/nouveau/vulkan/nvkmd/nouveau/nvkmd_nouveau.h
+@@ -7,6 +7,9 @@
+ 
+ #include "nvkmd/nvkmd.h"
+ #include "vk_drm_syncobj.h"
++#ifdef __APPLE__
++#include "vk_sync_timeline.h"
++#endif
+ #include "util/u_dynarray.h"
+ #include "util/vma.h"
+ 
+@@ -27,7 +30,13 @@
+    int primary_fd;
+ 
+    struct vk_sync_type syncobj_sync_type;
++#ifdef __APPLE__
++   /* macOS: timeline semaphores are emulated on binary syncobjs if the kext reports no DRM_CAP_SYNCOBJ_TIMELINE */
++   struct vk_sync_timeline_type timeline_sync_type;
++   const struct vk_sync_type *sync_types[3];
++#else
+    const struct vk_sync_type *sync_types[2];
++#endif
+ };
+ 
+ NVKMD_DECL_SUBCLASS(pdev, nouveau);
+@@ -37,6 +46,13 @@
+                                        enum nvk_debug debug_flags,
+                                        struct nvkmd_pdev **pdev_out);
+ 
++#ifdef __APPLE__
++/* nvkmd_nouveau_macos.c: the DRM syncobj provider a macOS nouveau device installs as vk_device::sync */
++struct util_sync_provider;
++struct util_sync_provider *nvkmd_nouveau_macos_sync_provider(int drm_fd);
++extern const struct nvkmd_pdev_ops nvkmd_nouveau_pdev_ops;
++#endif
++
+ #define NVKMD_NOUVEAU_HEAP_START ((uint64_t)4096)
+ #define NVKMD_NOUVEAU_HEAP_END ((uint64_t)(1ull << 38))
+ #define NVKMD_NOUVEAU_REPLAY_HEAP_START NVKMD_NOUVEAU_HEAP_END
+diff -ruN a/src/nouveau/vulkan/nvkmd/nouveau/nvkmd_nouveau_macos.c b/src/nouveau/vulkan/nvkmd/nouveau/nvkmd_nouveau_macos.c
+--- a/src/nouveau/vulkan/nvkmd/nouveau/nvkmd_nouveau_macos.c
++++ b/src/nouveau/vulkan/nvkmd/nouveau/nvkmd_nouveau_macos.c
+@@ -0,0 +1,28 @@
++/*
++ * Copyright 2026 NullMoth Systems
++ * SPDX-License-Identifier: MIT
++ */
++
++/*
++ * macOS nouveau backend: the DRM syncobj provider.
++ *
++ * On macOS dep_libdrm is empty, so HAVE_LIBDRM is not defined for NVK and util/u_sync_provider.h gives NVK a
++ * util_sync_provider_drm() that returns NULL (the NVRM backend has no DRM fd and needs none). The nouveau backend's
++ * syncs are DRM syncobjs (vk_drm_syncobj.c), whose operations go through vk_device::sync, so a nouveau device needs
++ * the real provider. This file, vk_drm_syncobj.c and u_sync_provider.c are built together with HAVE_LIBDRM=1 in a
++ * separate library (src/nouveau/vulkan/meson.build, libnvk_macos_drm), and nvk_device.c installs the provider
++ * through this one function. The NVRM path never calls it.
++ */
++
++#include "nvkmd_nouveau.h"
++#include "util/u_sync_provider.h"
++
++#if !HAVE_LIBDRM
++#error "nvkmd_nouveau_macos.c must be built with HAVE_LIBDRM=1 (libnvk_macos_drm)"
++#endif
++
++struct util_sync_provider *
++nvkmd_nouveau_macos_sync_provider(int drm_fd)
++{
++   return util_sync_provider_drm(drm_fd);
++}
+diff -ruN a/src/nouveau/vulkan/nvkmd/nouveau/nvkmd_nouveau_mem.c b/src/nouveau/vulkan/nvkmd/nouveau/nvkmd_nouveau_mem.c
+--- a/src/nouveau/vulkan/nvkmd/nouveau/nvkmd_nouveau_mem.c
++++ b/src/nouveau/vulkan/nvkmd/nouveau/nvkmd_nouveau_mem.c
+@@ -6,6 +6,7 @@
+ #include "nvkmd_nouveau.h"
+ 
+ #include "nouveau_bo.h"
++#include "nouveau_nmx.h"
+ #include "vk_log.h"
+ 
+ #include <sys/mman.h>
+@@ -241,8 +242,21 @@
+    if (map_flags & NVKMD_MEM_MAP_FIXED)
+       flags |= MAP_FIXED;
+ 
++#ifdef __APPLE__
++   /* macOS: the kext maps the GEM object through NMX_DRM_IOCTL_MMAP, which picks the address itself; a placed
++    * map cannot be honoured, so it is refused (the pdev reports has_map_fixed = false and NVK does not offer
++    * VK_EXT_map_memory_placed on this backend). */
++   if (map_flags & NVKMD_MEM_MAP_FIXED) {
++      return vk_errorf(log_obj, VK_ERROR_MEMORY_MAP_FAILED,
++                       "placed (fixed-address) maps are not available on macOS nouveau");
++   }
++   (void)fixed_addr;
++   void *map = drmNmxMmap(mem->base.size_B, prot, flags,
++                          dev->ws_dev->fd, mem->bo->map_handle);
++#else
+    void *map = mmap(fixed_addr, mem->base.size_B, prot, flags,
+                     dev->ws_dev->fd, mem->bo->map_handle);
++#endif
+    if (map == MAP_FAILED)
+       return vk_error(log_obj, VK_ERROR_MEMORY_MAP_FAILED);
+ 
+@@ -258,7 +272,11 @@
+ {
+    struct nvkmd_nouveau_mem *mem = nvkmd_nouveau_mem(_mem);
+ 
++#ifdef __APPLE__
++   drmNmxMunmap(map, mem->base.size_B);
++#else
+    munmap(map, mem->base.size_B);
++#endif
+ }
+ 
+ static VkResult
+@@ -269,6 +287,16 @@
+ {
+    struct nvkmd_nouveau_mem *mem = nvkmd_nouveau_mem(_mem);
+ 
++#ifdef __APPLE__
++   /* macOS: the mapping belongs to the kext (made by NMX_DRM_IOCTL_MMAP and released by NMX_DRM_IOCTL_MUNMAP);
++    * an anonymous MAP_FIXED over it would leave the kext's record pointing at memory it no longer owns. The pdev
++    * reports has_overmap = false, so this is only reached by a caller that ignored that. */
++   (void)mem;
++   (void)map;
++   (void)flags;
++   return vk_errorf(log_obj, VK_ERROR_MEMORY_MAP_FAILED,
++                    "overmap (VK_MEMORY_UNMAP_RESERVE_BIT_EXT) is not available on macOS nouveau");
++#else
+    void *new_map = mmap(map, mem->base.size_B, PROT_NONE,
+                         MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+    if (new_map == MAP_FAILED) {
+@@ -279,6 +307,7 @@
+    assert(new_map == map);
+ 
+    return VK_SUCCESS;
++#endif
+ }
+ 
+ static VkResult
+diff -ruN a/src/nouveau/vulkan/nvkmd/nouveau/nvkmd_nouveau_pdev.c b/src/nouveau/vulkan/nvkmd/nouveau/nvkmd_nouveau_pdev.c
+--- a/src/nouveau/vulkan/nvkmd/nouveau/nvkmd_nouveau_pdev.c
++++ b/src/nouveau/vulkan/nvkmd/nouveau/nvkmd_nouveau_pdev.c
+@@ -6,12 +6,14 @@
+ #include "nvkmd_nouveau.h"
+ 
+ #include "nouveau_device.h"
++#include "nouveau_nmx.h"
+ #include "util/cache_ops.h"
+ #include "util/os_misc.h"
+ #include "util/drm_is_nouveau.h"
+ #include "vk_log.h"
+ 
+ #include <fcntl.h>
++#include <stdio.h>
+ #include <string.h>
+ #include <sys/stat.h>
+ #include <xf86drm.h>
+@@ -85,6 +87,9 @@
+                        "stat() failed on %s: %m",
+                        drm_device->nodes[DRM_NODE_RENDER]);
+    }
++#ifdef __APPLE__
++   nouveau_nmx_fix_rdev(drm_device->nodes[DRM_NODE_RENDER], &st);   /* clone node: see nouveau_nmx.h */
++#endif
+    const dev_t render_dev = st.st_rdev;
+ 
+    struct nvkmd_nouveau_pdev *pdev = CALLOC_STRUCT(nvkmd_nouveau_pdev);
+@@ -97,11 +102,19 @@
+    pdev->base.debug_flags = debug_flags;
+    pdev->base.dev_info = ws_dev->info;
+    pdev->base.kmd_info = (struct nvkmd_info) {
++#ifdef __APPLE__
++      /* macOS: the kext has no dma-buf files, and its maps (NMX_DRM_IOCTL_MMAP) cannot be placed or overmapped.
++       * nvk_physical_device.c turns the extensions that need these off for this backend. */
++      .has_dma_buf = false,
++      .has_map_fixed = false,
++      .has_overmap = false,
++#else
+       .has_dma_buf = true,
+-      .has_get_vram_used = nouveau_ws_device_vram_used(ws_dev) != 0,
+-      .has_alloc_tiled = nouveau_ws_device_has_tiled_bo(ws_dev),
+       .has_map_fixed = true,
+       .has_overmap = true,
++#endif
++      .has_get_vram_used = nouveau_ws_device_vram_used(ws_dev) != 0,
++      .has_alloc_tiled = nouveau_ws_device_has_tiled_bo(ws_dev),
+       .has_compression = (ws_dev->nouveau_version >= 0x01000403 &&
+                           ws_dev->info.cls_eng3d >= TURING_A) ||
+                          (ws_dev->nouveau_version >= 0x01000402 &&
+@@ -123,15 +136,46 @@
+ 
+    /* DRM primary is optional */
+    if ((drm_device->available_nodes & (1 << DRM_NODE_PRIMARY)) &&
+-       !stat(drm_device->nodes[DRM_NODE_PRIMARY], &st))
++       !stat(drm_device->nodes[DRM_NODE_PRIMARY], &st)) {
++#ifdef __APPLE__
++      nouveau_nmx_fix_rdev(drm_device->nodes[DRM_NODE_PRIMARY], &st);
++#endif
+       pdev->base.drm.primary_dev = st.st_rdev;
++   }
+ 
+    pdev->primary_fd = -1;
+    pdev->ws_dev = ws_dev;
+ 
+    pdev->syncobj_sync_type = vk_drm_syncobj_get_type(ws_dev->fd);
++#ifdef __APPLE__
++   /* macOS: a syncobj cannot leave the process. Exporting one as an opaque fd or a sync_file needs anon-inode
++    * files and sync_file, which the kext does not have; with these NULL the runtime reports no external
++    * semaphore/fence handle types for this device instead of offering one that fails at use. */
++   pdev->syncobj_sync_type.import_opaque_fd = NULL;
++   pdev->syncobj_sync_type.export_opaque_fd = NULL;
++   pdev->syncobj_sync_type.import_sync_file = NULL;
++   pdev->syncobj_sync_type.export_sync_file = NULL;
++   if (pdev->syncobj_sync_type.features == 0) {
++      /* vk_drm_syncobj_get_type could not create a syncobj: the node has no DRM syncobj ioctls */
++      FREE(pdev);
++      nouveau_ws_device_destroy(ws_dev);
++      return vk_errorf(log_obj, VK_ERROR_INCOMPATIBLE_DRIVER,
++                       "%s: DRM syncobjs unavailable, NVK cannot submit",
++                       drm_device->nodes[DRM_NODE_RENDER]);
++   }
++#endif
+    pdev->sync_types[0] = &pdev->syncobj_sync_type;
+    pdev->sync_types[1] = NULL;
++#ifdef __APPLE__
++   if (!(pdev->syncobj_sync_type.features & VK_SYNC_FEATURE_TIMELINE)) {
++      /* Linux nouveau (6.6+) always has timeline syncobjs; on the kext it depends on its DRM core, so say so */
++      fprintf(stderr, "nvk: %s: no timeline syncobjs (DRM_CAP_SYNCOBJ_TIMELINE), timeline semaphores emulated\n",
++              drm_device->nodes[DRM_NODE_RENDER]);
++      pdev->timeline_sync_type = vk_sync_timeline_get_type(&pdev->syncobj_sync_type);
++      pdev->sync_types[1] = &pdev->timeline_sync_type.sync;
++      pdev->sync_types[2] = NULL;
++   }
++#endif
+    pdev->base.sync_types = pdev->sync_types;
+ 
+    *pdev_out = &pdev->base;
+diff -ruN a/src/nouveau/vulkan/nvkmd/nvkmd.c b/src/nouveau/vulkan/nvkmd/nvkmd.c
+--- a/src/nouveau/vulkan/nvkmd/nvkmd.c
++++ b/src/nouveau/vulkan/nvkmd/nvkmd.c
+@@ -7,8 +7,16 @@
+ #include "nv_push.h"
+ #include "util/cache_ops.h"
+ #include "util/u_math.h"
+-/* nvmtl: macOS has no DRM; the NVRM backend (nvkmd/nvrm) replaces nouveau. */
++/* nvmtl: the NVRM backend (nvkmd/nvrm) is the default. With -Dnvk-macos-nouveau=true (NVK_MACOS_NOUVEAU) the
++ * nouveau backend is built too, for cards the nouveau kext exposes through /dev/dri. */
+ #include "nvrm/nvkmd_nvrm.h"
++#ifdef NVK_MACOS_NOUVEAU
++#include "nouveau/nvkmd_nouveau.h"
++#include <stdio.h>
++#include <xf86drm.h>
++/* libdrm is linked weakly (meson.build): without it beside NVK this is NULL and only the NVRM backend enumerates */
++extern __typeof__(drmGetDevices2) drmGetDevices2 __attribute__((weak_import));
++#endif
+ 
+ #include <inttypes.h>
+ #include <unistd.h>
+@@ -83,13 +91,108 @@
+    simple_mtx_init(&mem->map_mutex, mtx_plain);
+ }
+ 
++#ifdef NVK_MACOS_NOUVEAU
++/* PCI addresses the NVRM backend already offered, so a card is never listed twice: a GPU is owned by one kext, but
++ * if both ever answered for the same slot the NVRM device (the default backend) wins. */
++#define NVKMD_ENUM_MAX_PCI 16
++struct nvkmd_enum_seen {
++   nvkmd_enum_pdev_visitor visitor;
++   void *arg;
++   unsigned count;
++   struct { uint16_t domain; uint8_t bus, dev; } pci[NVKMD_ENUM_MAX_PCI];
++};
++
++static VkResult
++nvkmd_enum_record_nvrm(struct nvkmd_pdev *pdev, void *_seen)
++{
++   struct nvkmd_enum_seen *seen = _seen;
++   if (seen->count < NVKMD_ENUM_MAX_PCI) {
++      seen->pci[seen->count].domain = pdev->dev_info.pci.domain;
++      seen->pci[seen->count].bus = pdev->dev_info.pci.bus;
++      seen->pci[seen->count].dev = pdev->dev_info.pci.dev;
++      seen->count++;
++   }
++   return seen->visitor(pdev, seen->arg);
++}
++
++static bool
++nvkmd_enum_seen_pci(const struct nvkmd_enum_seen *seen, const struct nv_device_info *info)
++{
++   /* the NVRM backend records slot only (function 0), so compare domain:bus:device */
++   for (unsigned i = 0; i < seen->count; i++) {
++      if (seen->pci[i].domain == info->pci.domain && seen->pci[i].bus == info->pci.bus &&
++          seen->pci[i].dev == info->pci.dev)
++         return true;
++   }
++   return false;
++}
++
++/* The nouveau kext's DRM nodes, found through the macOS libdrm (it lists /dev/dri). A node whose kernel driver is not
++ * "nouveau" (drmGetVersion), or a non-NVIDIA device, is skipped inside nvkmd_nouveau_try_create_pdev. */
++static VkResult
++nvkmd_nouveau_enum_drm(struct vk_object_base *log_obj,
++                       enum nvk_debug debug_flags,
++                       const struct nvkmd_enum_seen *seen)
++{
++   if (drmGetDevices2 == NULL)
++      return VK_SUCCESS;   /* no macOS libdrm beside NVK: no nouveau devices */
++
++   drmDevicePtr devices[8];
++   int max_devices = drmGetDevices2(0, devices, ARRAY_SIZE(devices));
++   if (max_devices < 1)
++      return VK_SUCCESS;   /* no /dev/dri nodes: no nouveau devices */
++
++   VkResult result = VK_SUCCESS;
++   for (int i = 0; i < max_devices; i++) {
++      struct nvkmd_pdev *pdev = NULL;
++      result = nvkmd_nouveau_try_create_pdev(devices[i], log_obj, debug_flags, &pdev);
++      if (result == VK_ERROR_INCOMPATIBLE_DRIVER) {
++         result = VK_SUCCESS;
++         continue;
++      }
++      if (result != VK_SUCCESS)
++         break;
++
++      if (nvkmd_enum_seen_pci(seen, &pdev->dev_info)) {
++         /* rare (one kext owns a GPU), so always said: why this node is not listed */
++         fprintf(stderr, "nvk: %s skipped: the NVRM backend already lists %04x:%02x:%02x\n",
++                 devices[i]->nodes[DRM_NODE_RENDER], pdev->dev_info.pci.domain,
++                 pdev->dev_info.pci.bus, pdev->dev_info.pci.dev);
++         nvkmd_pdev_destroy(pdev);
++         continue;
++      }
++
++      /* the visitor owns pdev from here, success or not */
++      result = seen->visitor(pdev, seen->arg);
++      if (result == VK_ERROR_INCOMPATIBLE_DRIVER) {
++         result = VK_SUCCESS;
++         continue;
++      }
++      if (result != VK_SUCCESS)
++         break;
++   }
++
++   drmFreeDevices(devices, max_devices);
++   return result;
++}
++#endif
++
+ VkResult
+ nvkmd_enum_pdev(struct vk_object_base *log_obj,
+                 enum nvk_debug debug_flags,
+                 nvkmd_enum_pdev_visitor visitor,
+                 void *arg)
+ {
++#ifdef NVK_MACOS_NOUVEAU
++   /* NVRM first (the default backend), then the nouveau kext's /dev/dri nodes */
++   struct nvkmd_enum_seen seen = { .visitor = visitor, .arg = arg };
++   VkResult result = nvkmd_nvrm_enum_pdev(log_obj, debug_flags, nvkmd_enum_record_nvrm, &seen);
++   if (result != VK_SUCCESS)
++      return result;
++   return nvkmd_nouveau_enum_drm(log_obj, debug_flags, &seen);
++#else
+    return nvkmd_nvrm_enum_pdev(log_obj, debug_flags, visitor, arg);
++#endif
+ }
+ 
+ VkResult MUST_CHECK
+diff -ruN a/src/nouveau/winsys/meson.build b/src/nouveau/winsys/meson.build
+--- a/src/nouveau/winsys/meson.build
++++ b/src/nouveau/winsys/meson.build
+@@ -17,7 +17,7 @@
+   ],
+   c_args: [ cc.get_supported_arguments('-Wno-gnu-variable-sized-type-not-at-end') ],
+   dependencies : [
+-    dep_libdrm,
++    dep_libdrm_nouveau,   # = dep_libdrm except on macOS, where it is the macOS libdrm (see the root meson.build)
+     dep_valgrind,
+     idep_nvidia_headers,
+   ],
+diff -ruN a/src/nouveau/winsys/nouveau_bo.c b/src/nouveau/winsys/nouveau_bo.c
+--- a/src/nouveau/winsys/nouveau_bo.c
++++ b/src/nouveau/winsys/nouveau_bo.c
+@@ -9,6 +9,7 @@
+ #include <stddef.h>
+ #include <sys/mman.h>
+ #include <xf86drm.h>
++#include "nouveau_nmx.h"
+ 
+ #include "nvidia/classes/cl9097.h"
+ #include "nvidia/classes/clc597.h"
+@@ -168,8 +169,15 @@
+ static struct nouveau_ws_bo *
+ nouveau_ws_bo_from_dma_buf_locked(struct nouveau_ws_device *dev, int fd)
+ {
+-   uint32_t handle;
++   uint32_t handle = 0;
++#ifdef __APPLE__
++   /* macOS: no dma-buf files exist to import (see nouveau_ws_bo_dma_buf); the import fails here, loudly */
++   (void)fd;
++   errno = ENOTSUP;
++   int ret = -ENOTSUP;
++#else
+    int ret = drmPrimeFDToHandle(dev->fd, fd, &handle);
++#endif
+    if (ret != 0)
+       return NULL;
+ 
+@@ -267,8 +275,14 @@
+       prot |= PROT_WRITE;
+ 
+ 
++#ifdef __APPLE__
++   /* macOS: the kext maps the GEM object through NMX_DRM_IOCTL_MMAP (see nouveau_nmx.h) */
++   void *res = drmNmxMmap(bo->size, prot, MAP_SHARED,
++                          bo->dev->fd, bo->map_handle);
++#else
+    void *res = mmap(NULL, bo->size, prot, MAP_SHARED,
+                     bo->dev->fd, bo->map_handle);
++#endif
+    if (res == MAP_FAILED)
+       return NULL;
+ 
+@@ -278,7 +292,11 @@
+ void
+ nouveau_ws_bo_unmap(struct nouveau_ws_bo *bo, void *ptr)
+ {
++#ifdef __APPLE__
++   drmNmxMunmap(ptr, bo->size);
++#else
+    munmap(ptr, bo->size);
++#endif
+ }
+ 
+ bool
+@@ -296,5 +314,13 @@
+ int
+ nouveau_ws_bo_dma_buf(struct nouveau_ws_bo *bo, int *fd)
+ {
++#ifdef __APPLE__
++   /* macOS: the kext has no dma-buf files (drm_prime has nothing to export into), so there is nothing to hand out */
++   (void)bo;
++   *fd = -1;
++   errno = ENOTSUP;
++   return -ENOTSUP;
++#else
+    return drmPrimeHandleToFD(bo->dev->fd, bo->handle, DRM_CLOEXEC | O_RDWR, fd);
++#endif
+ }
+diff -ruN a/src/nouveau/winsys/nouveau_nmx.h b/src/nouveau/winsys/nouveau_nmx.h
+--- a/src/nouveau/winsys/nouveau_nmx.h
++++ b/src/nouveau/winsys/nouveau_nmx.h
+@@ -0,0 +1,48 @@
++/*
++ * Copyright 2026 NullMoth Systems
++ * SPDX-License-Identifier: MIT
++ */
++#ifndef NOUVEAU_NMX_H
++#define NOUVEAU_NMX_H
++
++/*
++ * macOS glue for the nouveau winsys and NVK's nouveau backend (built with -Dnvk-macos-nouveau=true).
++ *
++ * Mapping: a kext cannot implement mmap(2) on a device node, so the NullMoth DRM nodes map GEM objects through an
++ * ioctl (NMX_DRM_IOCTL_MMAP); the macOS libdrm wraps it as drmNmxMmap / drmNmxMunmap (libdrm-macos.patch) and
++ * remembers which node each mapping came from. Its public header does not declare them, so they are declared here,
++ * with the exact signatures of xf86drm.c. drmNmxMmap takes no address: a mapping cannot be placed (MAP_FIXED).
++ *
++ * Device numbers: the DRM nodes are clone devices (every lookup of /dev/dri/renderD128 gets a new minor), so the
++ * st_rdev that stat() reports never names the node twice. The macOS libdrm identifies a node by the number in its
++ * name, so a device number handed back to libdrm (drmGetDeviceFromDevId) or reported to applications
++ * (VK_EXT_physical_device_drm) is rebuilt the same way: card0 -> minor 0, renderD128 -> minor 128. Same rule as
++ * src/util/drm_node_rdev.h in the NullMoth Mesa tree for the other drivers.
++ */
++
++#ifdef __APPLE__
++
++#include <stdio.h>
++#include <string.h>
++#include <sys/stat.h>
++#include <sys/types.h>
++
++void *drmNmxMmap(size_t length, int prot, int flags, int fd, off_t offset);
++int drmNmxMunmap(void *addr, size_t length);
++
++static inline void
++nouveau_nmx_fix_rdev(const char *path, struct stat *st)
++{
++   const char *base = strrchr(path, '/');
++   int id;
++
++   if (base == NULL || !S_ISCHR(st->st_mode))
++      return;
++   base++;
++   if (sscanf(base, "card%d", &id) == 1 || sscanf(base, "renderD%d", &id) == 1)
++      st->st_rdev = makedev(major(st->st_rdev), id);
++}
++
++#endif /* __APPLE__ */
++
++#endif /* NOUVEAU_NMX_H */

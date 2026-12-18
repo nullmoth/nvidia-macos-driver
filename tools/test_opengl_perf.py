@@ -157,6 +157,9 @@ static _Atomic unsigned long gRes2Tick;
 static long refs;
 static id lastReleased;
 static void nvmtl_resref(id o,int d) { refs+=d; if(d<0) lastReleased=o; }
+// the argument guard (BUG-07) has its own oracle (b8 patches bug07_resset_guard_oracle); these tests are about the set, so it accepts everything
+static BOOL nvmtl_resset_arg_ok(const void *op, void *ret) __attribute__((unused));
+static BOOL nvmtl_resset_arg_ok(const void *op, void *ret) { (void)op; (void)ret; return YES; }
 ''' + iface + '\n' + impl + r'''
 @interface EqualResource : NSObject { @public unsigned key; } @end
 @implementation EqualResource

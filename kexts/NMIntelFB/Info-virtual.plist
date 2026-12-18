@@ -13,7 +13,7 @@
       <key>CFBundleIdentifier</key><string>com.nullmoth.NMIntelFBVirtual</string>
       <key>IOClass</key><string>NMIntelFBLoader</string>
       <!-- a loader only: it attaches the virtual panel under the NVIDIA PCI device when debug.nmintelfb_attach=1 is written
-           after boot, so a hang there never needs hands (10-10) -->
+           after boot, so a hang there never needs hands -->
       <key>IOProviderClass</key><string>IOResources</string>
       <key>IOResourceMatch</key><string>IOKit</string>
       <key>IOMatchCategory</key><string>NMIntelFBVirtual</string>

@@ -1,0 +1,33 @@
+#!/bin/bash
+set -euo pipefail
+
+root=$(cd "$(dirname "$0")" && pwd -P)
+renderer_override=${CUDA_VK_ICD_LIBRARY:-}
+if [[ -n $renderer_override && ( $renderer_override != /* || ! -f $renderer_override ) ]]; then
+    printf 'CUDA_VK_ICD_LIBRARY must name an existing NVK dylib by absolute path.\n' >&2
+    exit 1
+fi
+unset DYLD_FALLBACK_LIBRARY_PATH DYLD_INSERT_LIBRARIES GGML_BACKEND_PATH
+export DYLD_LIBRARY_PATH="$root/bin"
+export GGML_CUDA_PDL=0
+export NVK_CUDA_VA_GUARD_RANGE="${NVK_CUDA_VA_GUARD_RANGE:-0x200000000:0x1000000000}"
+if [[ -d $root/targets ]]; then
+    source "$root/select-target.sh"
+    select_inference_target "$root" "$renderer_override"
+    export CUDA_VK_ICD_LIBRARY="$INFERENCE_RENDERER"
+    export DYLD_LIBRARY_PATH="$INFERENCE_PROFILE/bin:$root/bin"
+    export GGML_BACKEND_PATH="$INFERENCE_PROFILE/bin/libggml-cuda.so"
+    # sm_120: let llama.cpp size MMQ tiles for the 99 KiB opt-in the NVK compute path configures
+    # (validated on RTX 5060: full test-backend-ops sweep passes with it). Set it to 0 to keep the Vulkan limit.
+    if [[ ${INFERENCE_PROFILE##*/} == sm_120 ]]; then
+        export NVK_CUDA_SHARED_OPTIN="${NVK_CUDA_SHARED_OPTIN:-101376}"
+    fi
+fi
+# With every layer on the GPU the CPU threads only add overhead. llama-completion's own default
+# made Qwen3-8B 27% slower on macOS 26 (54.6 vs 76.7 tokens/s with any explicit count), so pass
+# -t 4 unless the caller chose a thread count. (Added by NullMoth for the bundled copy.)
+threads=(-t 4)
+for arg in "$@"; do
+    case $arg in -t|--threads|--threads=*) threads=() ;; esac
+done
+exec "$root/bin/llama-completion" --device CUDA0 "${threads[@]}" "$@"

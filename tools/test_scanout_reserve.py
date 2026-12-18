@@ -23,7 +23,7 @@ def check(name, ok, detail=''):
 hdr = root / 'kexts/NVRMFB/fb/nvrmfb_scanout_reserve.h'
 src = (root / 'kexts/NVRMFB/fb/nvrm-fb.cpp').read_text()
 check('the rule has its own header', hdr.exists())
-check('the start-up reservation goes through the rule', 'fAllocSize = nvrmfb_scanout_reserve(fAllocSize, fSize, pitchAlign);' in src)
+check('the start-up reservation goes through the rule', 'fAllocSize = nvrmfb_scanout_reserve_for(fAllocSize, fSize, pitchAlign, fBarLen, gNDpy > 0 ? (unsigned)gNDpy : 1u);' in src)
 check('a monitor identified later is measured against the memory really allocated',
       'nvrmfb_scanout_fits(fScalerMaxW, fScalerMaxH, fPitchAlign, fMemBytes)' in src)
 check('the old comparison against the first EDID\'s reservation is gone', 'const bool short_ = fAllocSize > keepAlloc;' not in src)

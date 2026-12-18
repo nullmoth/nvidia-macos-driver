@@ -6,6 +6,7 @@
 // above nullmoth's 1000), NVENCVT_NO_REGISTER, NVENCVT_LOG, NVENCVT_DEPTH, NVENCVT_ENGINE, NVENCVT_STATS=<file> (or touch
 // /tmp/nvencvt.stats: statistics every 2 s to /tmp/nvencvt-stats.log, also in apps that get no environment).
 #include "nvencvt_diag.h"
+#include "nvencvt_engine.h"
 #include "enc.h"
 #include "av1hdr.h"
 #include "rm.h"
@@ -158,6 +159,7 @@ static void stats_print(State *s)
 }
 
 static int gEngineUse[2];   // active sessions per NVENC engine in this process (guarded by gEngineLock)
+static int gEngineFailed[2];   // an engine that would not open while the other one did (guarded by gEngineLock)
 static pthread_mutex_t gEngineLock = PTHREAD_MUTEX_INITIALIZER;
 
 static State *state(VTVideoEncoderRef e) { return *(State **)CMBaseObjectGetDerivedStorage(e); }
@@ -526,17 +528,19 @@ static OSStatus open_encoder(State *s)
     c.depth = getenv("NVENCVT_DEPTH") ? atoi(getenv("NVENCVT_DEPTH")) : 2;   // frames in flight
     // the engine with fewer sessions in this process (a second session runs on NVENC1, in parallel)
     pthread_mutex_lock(&gEngineLock);
-    c.engine = gEngineUse[1] < gEngineUse[0] ? 1 : 0;
+    c.engine = nvencvt_engine_choose(gEngineUse, gEngineFailed);
     if (getenv("NVENCVT_ENGINE")) c.engine = atoi(getenv("NVENCVT_ENGINE")) & 1;
     gEngineUse[c.engine]++; s->engine = c.engine;
     pthread_mutex_unlock(&gEngineLock);
     int eo = enc_open(&s->enc, &c);
-    if (eo && c.engine == 1) {   // one NVENC only (GTX 1650, RTX 4060): the second session shares NVENC0
+    if (eo) {   // one NVENC only (GTX 1650, RTX 4060): it may be instance 0 or instance 1, so try the other one
+        const int first = c.engine, other = first ^ 1;
         enc_close(&s->enc);
-        LOG("no NVENC1: on NVENC0");
-        pthread_mutex_lock(&gEngineLock); gEngineUse[1]--; gEngineUse[0]++; pthread_mutex_unlock(&gEngineLock);
-        c.engine = 0; s->engine = 0;
+        LOG("no NVENC%d: on NVENC%d", first, other);
+        pthread_mutex_lock(&gEngineLock); gEngineUse[first]--; gEngineUse[other]++; pthread_mutex_unlock(&gEngineLock);
+        c.engine = other; s->engine = other;
         eo = enc_open(&s->enc, &c);
+        if (!eo) { pthread_mutex_lock(&gEngineLock); gEngineFailed[first] = 1; pthread_mutex_unlock(&gEngineLock); }
     }
     if (eo) {
         enc_close(&s->enc);
@@ -610,7 +614,10 @@ static void emit(State *s, VTEncoderFrameRef frame, CMTime pts, CMTime dur, CMTi
     if (!st) {
         CFArrayRef att = CMSampleBufferGetSampleAttachmentsArray(sb, true);
         CFMutableDictionaryRef a = (CFMutableDictionaryRef)CFArrayGetValueAtIndex(att, 0);
-        CFDictionarySetValue(a, kCMSampleAttachmentKey_NotSync, fr->idr ? kCFBooleanFalse : kCFBooleanTrue);
+        // Apple's encoders mark only the frames that are NOT keyframes (NotSync = true) and leave the key absent on a keyframe.
+        // Setting it to false on a keyframe made apps that look for the key's absence (remote-desktop clients, #388 #358) never
+        // find one.
+        if (!fr->idr) CFDictionarySetValue(a, kCMSampleAttachmentKey_NotSync, kCFBooleanTrue);
         CFDictionarySetValue(a, kCMSampleAttachmentKey_DependsOnOthers, fr->idr ? kCFBooleanFalse : kCFBooleanTrue);
         if (s->bf && !s->av1) CFDictionarySetValue(a, kCMSampleAttachmentKey_IsDependedOnByOthers, b ? kCFBooleanFalse : kCFBooleanTrue);
     }
@@ -1042,10 +1049,23 @@ typedef OSStatus (*FigRegistryItemCopyDescriptionFn)(const void *, CFDictionaryR
 // the old CF-native type and says 0 for every dictionary on macOS 26, frozen copies are __NSFrozenDictionaryM
 static bool dict_is_mutable(CFDictionaryRef d) { const char *c = object_getClassName((id)d); return c && !strcmp(c, "__NSDictionaryM"); }
 
+// Firefox and Waterfox replace the malloc zone with jemalloc (libmozglue), whose zone_from_ptr aborts on pointers it
+// did not allocate. The scan below probes arbitrary data words with malloc_zone_from_ptr, so skip the rename there;
+// the encoders register normally and only keep VideoToolbox's default names.
+static bool foreign_malloc_zone(void)
+{
+    for (uint32_t i = 0; i < _dyld_image_count(); i++) {
+        const char *n = _dyld_get_image_name(i);
+        if (n && strstr(n, "libmozglue")) return true;
+    }
+    return false;
+}
+
 static void *find_vt_encoder_registry(void)
 {
     FigRegistryCreateFn create = (FigRegistryCreateFn)dlsym(RTLD_DEFAULT, "FigRegistryCreate");
     if (!create) return NULL;
+    if (foreign_malloc_zone()) return NULL;
     void *mine = NULL;   // a registry of our own: its isa and type ID identify FigRegistry objects
     if (create(NULL, CFSTR("org.nvenc.registry-probe"), &mine) || !mine) return NULL;
     uintptr_t isa = ((const uintptr_t *)mine)[0]; CFTypeID tid = CFGetTypeID(mine);

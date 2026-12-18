@@ -1,0 +1,352 @@
+diff -ruN a/src/nouveau/vulkan/nvk_physical_device.c b/src/nouveau/vulkan/nvk_physical_device.c
+--- a/src/nouveau/vulkan/nvk_physical_device.c
++++ b/src/nouveau/vulkan/nvk_physical_device.c
+@@ -478,7 +478,10 @@
+       .storagePushConstant8 = true,
+       .shaderBufferInt64Atomics = info->cls_eng3d >= KEPLER_B,
+       .shaderSharedInt64Atomics = info->cls_eng3d >= KEPLER_B,
+-      .shaderFloat16 = info->sm >= 70,
++      /* Below SM 7.0 NAK computes 16-bit float arithmetic in 32-bit (nak_nir.c lower_bit_size_cb) and rounds back;
++       * conversions and 16-bit storage are native from Maxwell on. Advertising it lets Maxwell and Pascal run the
++       * half-precision shaders Metal is full of instead of refusing them. */
++      .shaderFloat16 = info->sm >= 50,
+       .shaderInt8 = true,
+       .descriptorIndexing = true,
+       .shaderInputAttachmentArrayDynamicIndexing = true,
+diff -ruN a/src/nouveau/vulkan/nvkmd/nvrm/nvRmApi.c b/src/nouveau/vulkan/nvkmd/nvrm/nvRmApi.c
+--- a/src/nouveau/vulkan/nvkmd/nvrm/nvRmApi.c
++++ b/src/nouveau/vulkan/nvkmd/nvrm/nvRmApi.c
+@@ -175,6 +175,28 @@
+ 
+ 	mapping->address = NULL;
+ #if defined(__APPLE__) && !defined(__HAIKU__)
++	if (nvrm_xnu_is_legacy()) {
++		/* NVRMLegacy: RM_MAP_MEMORY maps into this task and returns the address; no memory connection is used.
++		 * Framebuffer memory is write-combined, register space (USERD) and system memory keep the default. */
++		/* NVOS33 flags 25:23 = caching type (2 = write-combined). The 620 headers this build uses removed the field;
++		 * the bridge reads it with the 610 definition. */
++		NvU32 f = flags;
++		if (!isSysMem && !registers && !nvrm_no_wc())
++			f = (f & ~(7u << 23)) | (2u << 23);
++		nv_ioctl_nvos33_parameters_with_fd lp = {
++			.params = { .hClient = api->hClient, .hDevice = hDevice, .hMemory = hMemory, .offset = offset,
++			            .length = length, .pLinearAddress = 0, .flags = f },
++			.fd = -1,
++		};
++		if (nvRmIoctl(api->fd, NV_ESC_RM_MAP_MEMORY, &lp, sizeof(lp)) < 0)
++			return NV_ERR_GENERIC;
++		if (lp.params.status != NV_OK)
++			return lp.params.status;
++		mapping->stubLinearAddress = lp.params.pLinearAddress;
++		mapping->address = NvP64_VALUE(lp.params.pLinearAddress);
++		mapping->size = length;
++		return NV_OK;
++	}
+ 	// a hub connection when the kext supports them (nvrm_xnu.c, HUB CONNECTIONS); -1 = one connection for this map
+ 	const int hubFd = allowHub ? nvrm_xnu_hub_begin(nodeName) : -1;
+ #else
+@@ -286,7 +308,9 @@
+ #ifdef __HAIKU__
+ 	delete_area(mapping->area);
+ #else
+-	NVRM_MUNMAP(mapping->address, mapping->size);
++	/* NVRMLegacy made the mapping in the kernel and removes it with RM_UNMAP_MEMORY below. */
++	if (!nvrm_xnu_is_legacy())
++		NVRM_MUNMAP(mapping->address, mapping->size);
+ #endif
+ 
+ 	NVOS34_PARAMETERS p = {
+diff -ruN a/src/nouveau/vulkan/nvkmd/nvrm/nvkmd_nvrm.h b/src/nouveau/vulkan/nvkmd/nvrm/nvkmd_nvrm.h
+--- a/src/nouveau/vulkan/nvkmd/nvrm/nvkmd_nvrm.h
++++ b/src/nouveau/vulkan/nvkmd/nvrm/nvkmd_nvrm.h
+@@ -18,6 +18,9 @@
+ #include <stdlib.h>
+ 
+ #include "nvRmApi.h"
++#ifndef __APPLE__
++static inline int nvrm_xnu_is_legacy(void) { return 0; }
++#endif
+ 
+ #include "nvtypes.h"
+ #include "ctrl/ctrl2080/ctrl2080fb.h" // NV2080_CTRL_CMD_FB_GET_SEMAPHORE_SURFACE_LAYOUT
+@@ -169,6 +172,8 @@
+    struct nvkmd_ctx base;
+    struct nvkmd_mem *notifier;
+    struct nvkmd_mem *userD;
++   /* NVRMLegacy: USERD is the channel's own control page, mapped from the channel object */
++   struct NvRmApiMapping legacyUserD;
+    struct nvkmd_mem *gpFifo;
+    struct nvkmd_mem *cmdBuf;
+    struct nvkmd_mem *sem;
+diff -ruN a/src/nouveau/vulkan/nvkmd/nvrm/nvkmd_nvrm_ctx.c b/src/nouveau/vulkan/nvkmd/nvrm/nvkmd_nvrm_ctx.c
+--- a/src/nouveau/vulkan/nvkmd/nvrm/nvkmd_nvrm_ctx.c
++++ b/src/nouveau/vulkan/nvkmd/nvrm/nvkmd_nvrm_ctx.c
+@@ -44,6 +44,12 @@
+  * /Library/GPUBundles/nvmtl/nvrm610.conf. Purpose: bisect the r3 sync/submit switches that hang WindowServer's fence. */
+ #include <stdio.h>
+ #include <string.h>
++/* USERD: our own memory on the 610 RM; the channel's control page on NVRMLegacy (see channel creation). */
++static inline KeplerBControlGPFifo *nvrm_userd(const struct nvkmd_nvrm_exec_ctx *c)
++{
++   return c->legacyUserD.address ? (KeplerBControlGPFifo *)c->legacyUserD.address : (KeplerBControlGPFifo *)c->userD->map;
++}
++
+ static const char *nvmtl_conf_getenv(const char *name)
+ {
+    const char *e = getenv(name);
+@@ -137,7 +143,7 @@
+       const struct nvkmd_nvrm_slot *sl = &nvkmd_nvrm_slots[i];
+       if (sl->ctx == NULL) continue;
+       const struct nvkmd_nvrm_exec_ctx *c = sl->ctx;
+-      const KeplerBControlGPFifo *u = c->userD->map;
++      const KeplerBControlGPFifo *u = nvrm_userd(c);
+       const NvNotification *err = &((NvNotification *)c->notifier->map)[NV_CHANNELGPFIFO_NOTIFICATION_TYPE_ERROR];
+       int acqOwner = -1;
+       for (unsigned j = 0; j < NVRM_CTX_MAX; j++)
+@@ -346,7 +352,7 @@
+    if (ctx == NULL)
+       return VK_SUCCESS;   // it was unregistered, so it was idle: the caller looks again
+    NvNotification *err = &((NvNotification *)ctx->notifier->map)[NV_CHANNELGPFIFO_NOTIFICATION_TYPE_ERROR];
+-   KeplerBControlGPFifo *userD = ctx->userD->map;
++   KeplerBControlGPFifo *userD = nvrm_userd(ctx);
+    fprintf(stderr, "nvrm: wait TIMEOUT - no progress in %ld ms: sem %llu want %llu (flushed %llu)  GPGet %u GPPut %u  error notifier status 0x%x info32 0x%x info16 0x%x\n",
+            ms, (unsigned long long)__atomic_load_n((uint64_t *)ctx->sem->map, __ATOMIC_ACQUIRE),
+            (unsigned long long)want, (unsigned long long)ctx->wSeq, userD->GPGet, userD->GPPut,
+@@ -773,6 +779,14 @@
+ 		.userdOffset   = {0},
+ 		.engineType    = engineType,
+ 	};
++   if (nvrm_xnu_is_legacy()) {
++      /* The legacy RM reads the block NVIDIA's own driver fills: error notifier, buffer, GPFIFO offset and entries,
++       * flags. Everything after them is cleared, so no newer field lands on an older one. USERD is the RM's. */
++      NV_CHANNEL_ALLOC_PARAMS lp = { .hObjectError = createChannelParams.hObjectError,
++                                     .gpFifoOffset = createChannelParams.gpFifoOffset,
++                                     .gpFifoEntries = createChannelParams.gpFifoEntries };
++      createChannelParams = lp;
++   }
+    {
+       NV_STATUS chs = nvRmApiAlloc(&rm, chanParent, &ctx->hChannel, pdev->channelClass, &createChannelParams);
+       if (chs != NV_OK && createChannelParams.flags) {   /* PRIVILEGED refused: 610's flag, retried plain */
+@@ -798,6 +812,12 @@
+ 	NVA06F_CTRL_GPFIFO_SCHEDULE_PARAMS scheduleParams = {.bEnable = NV_TRUE};
+ 	NV_CHECK(nvRmApiControl(&rm, ctx->hChannel, NVA06F_CTRL_CMD_GPFIFO_SCHEDULE, &scheduleParams, sizeof(scheduleParams)));
+ 
++	if (nvrm_xnu_is_legacy()) {
++		/* USERD = the channel's control page, mapped from the channel object as NVIDIA's own driver does
++		 * (nvGpFifoChannel::MapControlRegisters: 0x200 bytes, uncached). No work-submit token: no doorbell. */
++		NV_CHECK(nvRmApiMapRegisters(&rm, pdev->hDevice, ctx->hChannel, 0, 0x200, &ctx->legacyUserD));
++		goto legacy_channel_ready;
++	}
+ 	NVC36F_CTRL_GPFIFO_SET_WORK_SUBMIT_TOKEN_NOTIF_INDEX_PARAMS notifParams = {
+ 		.index = NV_CHANNELGPFIFO_NOTIFICATION_TYPE_WORK_SUBMIT_TOKEN
+ 	};
+@@ -815,6 +835,7 @@
+ 		&tokenParams,
+ 		sizeof(tokenParams)
+ 	));
++legacy_channel_ready: ;   /* a label must precede a statement before C23 */
+ 
+    /* GTX 1650 (TU117),: the copy object on a GRAPHICS channel failed here (VK_ERROR_UNKNOWN) and no queue came up.
+     * Ampere+ RM pairs a CE object on a GR channel with the GR engine's partner CE itself (channel_descendant.c, "GRCE
+@@ -1035,7 +1056,7 @@
+    struct nvkmd_nvrm_pdev *pdev = nvkmd_nvrm_pdev(dev->base.pdev);
+    NvNotification *notifiers = ctx->notifier->map;
+    NvNotification *submitTokenNotifier = &notifiers[NV_CHANNELGPFIFO_NOTIFICATION_TYPE_WORK_SUBMIT_TOKEN];
+-   KeplerBControlGPFifo *userD = ctx->userD->map;
++   KeplerBControlGPFifo *userD = nvrm_userd(ctx);
+ 
+    VkResult r = nvrm_gsub_gpfifo_reserve(ctx, log_obj);
+    if (r != VK_SUCCESS)
+@@ -1058,8 +1079,11 @@
+    // channel one semaphore short, CPU readback correct, ringing again recovered it). A read through BAR1 cannot
+    // complete before the earlier writes on that path have landed.
+    (void)*(volatile NvU32 *)&userD->GPPut;
+-   volatile NvU32 *doorbell = (void*)((NvU8*)pdev->usermodeMap.address + NVC361_NOTIFY_CHANNEL_PENDING);
+-   *doorbell = submitTokenNotifier->info32;
++   /* Kepler..Pascal (NVRMLegacy): the host fetches GP_PUT from USERD itself; there is no doorbell to ring. */
++   if (pdev->usermodeMap.address) {
++      volatile NvU32 *doorbell = (void*)((NvU8*)pdev->usermodeMap.address + NVC361_NOTIFY_CHANNEL_PENDING);
++      *doorbell = submitTokenNotifier->info32;
++   }
+ 
+    const unsigned cur = ctx->curSlot, next = (cur + 1) % NVRM_CMD_SLOTS;
+    ctx->slotSeq[cur] = ctx->wSeq;
+@@ -1162,6 +1186,8 @@
+    nvRmApiFree(&rm, ctx->subchannels.hEng3d);
+    nvRmApiFree(&rm, ctx->subchannels.hM2mf);
+    nvRmApiFree(&rm, ctx->subchannels.hCompute);
++   if (ctx->legacyUserD.address)   /* the channel's control page goes before the channel */
++      nvRmApiUnmapMemory(&rm, pdev->hDevice, ctx->hChannel, 0, &ctx->legacyUserD);
+    nvRmApiFree(&rm, ctx->hChannel);
+    nvRmApiFree(&rm, ctx->hCtxShare);   /* b81: 0 = never made, nvRmApiFree ignores it */
+    nvRmApiFree(&rm, ctx->hTsg);
+@@ -1212,7 +1238,7 @@
+ 
+    NvNotification *notifiers = ctx->notifier->map;
+    NvNotification *submitTokenNotifier = &notifiers[NV_CHANNELGPFIFO_NOTIFICATION_TYPE_WORK_SUBMIT_TOKEN];
+-   KeplerBControlGPFifo *userD = ctx->userD->map;
++   KeplerBControlGPFifo *userD = nvrm_userd(ctx);
+    uint64_t *semAdr = (uint64_t*)ctx->sem->map;
+    uint64_t semAdrGpu = ctx->sem->va->addr;
+ 
+@@ -1242,8 +1268,11 @@
+    // channel one semaphore short, CPU readback correct, ringing again recovered it). A read through BAR1 cannot
+    // complete before the earlier writes on that path have landed.
+    (void)*(volatile NvU32 *)&userD->GPPut;
+-   volatile NvU32 *doorbell = (void*)((NvU8*)pdev->usermodeMap.address + NVC361_NOTIFY_CHANNEL_PENDING);
+-   *doorbell = submitTokenNotifier->info32;
++   /* Kepler..Pascal (NVRMLegacy): the host fetches GP_PUT from USERD itself; there is no doorbell to ring. */
++   if (pdev->usermodeMap.address) {
++      volatile NvU32 *doorbell = (void*)((NvU8*)pdev->usermodeMap.address + NVC361_NOTIFY_CHANNEL_PENDING);
++      *doorbell = submitTokenNotifier->info32;
++   }
+ 
+    // bounded wait: unbounded before. On macOS osEvent is a dup of /dev/null (always readable), so
+    // poll returned at once and a hung channel spun a core forever with no diagnostic. NVRM_FLUSH_TIMEOUT_MS (default 5000).
+diff -ruN a/src/nouveau/vulkan/nvkmd/nvrm/nvkmd_nvrm_pdev.c b/src/nouveau/vulkan/nvkmd/nvrm/nvkmd_nvrm_pdev.c
+--- a/src/nouveau/vulkan/nvkmd/nvrm/nvkmd_nvrm_pdev.c
++++ b/src/nouveau/vulkan/nvkmd/nvrm/nvkmd_nvrm_pdev.c
+@@ -485,7 +485,9 @@
+ 
+    NV_CHECK(nvRmApiAlloc(&rm, pdev->hClient, &pdev->hDevice, NV01_DEVICE_0, &ap0080));
+    NV_CHECK(nvRmApiAlloc(&rm, pdev->hDevice, &pdev->hSubdevice, NV20_SUBDEVICE_0, &ap2080));
+-   NV_CHECK(nvRmApiControl(&rm, pdev->hSubdevice, NV2080_CTRL_CMD_FB_GET_SEMAPHORE_SURFACE_LAYOUT, &pdev->semSurfLayout, sizeof(pdev->semSurfLayout)));
++   /* Semaphore surfaces are Hopper RM; the legacy RM has no such control and nothing here needs it. */
++   if (nvrm_xnu_is_legacy()) memset(&pdev->semSurfLayout, 0, sizeof(pdev->semSurfLayout));
++   else NV_CHECK(nvRmApiControl(&rm, pdev->hSubdevice, NV2080_CTRL_CMD_FB_GET_SEMAPHORE_SURFACE_LAYOUT, &pdev->semSurfLayout, sizeof(pdev->semSurfLayout)));
+ 
+ 
+    NV2080_CTRL_MC_GET_ARCH_INFO_PARAMS archInfoParams = {};
+@@ -518,6 +520,17 @@
+ 			{.index = NV0080_CTRL_GR_INFO_INDEX_LITTER_NUM_SM_PER_TPC},
+ 		},
+ 	};
++   if (nvrm_xnu_is_legacy()) {
++      /* The legacy RM refuses a whole list for one index it does not know, so each is asked on its own; a missing
++       * one keeps the Maxwell value (64 warps per SM, 1 SM per TPC). The SM version is required. */
++      static const uint32_t dflt[3] = { 0, 64, 1 };
++      for (unsigned i = 0; i < 3; i++) {
++         NV0080_CTRL_GR_GET_INFO_V2_PARAMS one = { .grInfoListSize = 1, .grInfoList = { { .index = grGetInfoParams.grInfoList[i].index } } };
++         NV_STATUS gs = nvRmApiControl(&rm, pdev->hDevice, NV0080_CTRL_CMD_GR_GET_INFO_V2, &one, sizeof(one));
++         grGetInfoParams.grInfoList[i].data = gs == NV_OK ? one.grInfoList[0].data : dflt[i];
++         if (i == 0) NV_CHECK(gs);
++      }
++   } else
+    NV_CHECK(nvRmApiControl(&rm, pdev->hDevice, NV0080_CTRL_CMD_GR_GET_INFO_V2, &grGetInfoParams, sizeof(grGetInfoParams)));
+    uint32_t smVersion = grGetInfoParams.grInfoList[0].data;
+    if (nvmtl_cfg_getenv("NVRM_XNU_TRACE")) fprintf(stderr, "nvrm: GR_GET_INFO SM_VERSION %#x chipset %#x -> nak sm %u\n", smVersion, archInfoParams.architecture | archInfoParams.implementation, nvkmd_nvrm_sm_for_chipset(archInfoParams.architecture | archInfoParams.implementation, smVersion));
+@@ -527,7 +540,20 @@
+    uint32_t gpcCount = 0;
+    uint32_t tpcCount = 0;
+    NV2080_CTRL_GR_GET_GPC_MASK_PARAMS gpcMaskParams = {};
+-   NV_CHECK(nvRmApiControl(&rm, pdev->hSubdevice, NV2080_CTRL_CMD_GR_GET_GPC_MASK, &gpcMaskParams, sizeof(gpcMaskParams)));
++   NV_STATUS gpcMaskStatus = nvRmApiControl(&rm, pdev->hSubdevice, NV2080_CTRL_CMD_GR_GET_GPC_MASK, &gpcMaskParams, sizeof(gpcMaskParams));
++   if (gpcMaskStatus != NV_OK && nvrm_xnu_is_legacy()) {
++      /* The legacy RM has no GPC/TPC mask controls: the GPC and TPC counts come from GR info instead. */
++      const uint32_t idx[2] = { NV0080_CTRL_GR_INFO_INDEX_LITTER_NUM_GPCS, NV0080_CTRL_GR_INFO_INDEX_SHADER_PIPE_SUB_COUNT };
++      uint32_t val[2] = { 1, 0 };
++      for (unsigned i = 0; i < 2; i++) {
++         NV0080_CTRL_GR_GET_INFO_V2_PARAMS one = { .grInfoListSize = 1, .grInfoList = { { .index = idx[i] } } };
++         if (nvRmApiControl(&rm, pdev->hDevice, NV0080_CTRL_CMD_GR_GET_INFO_V2, &one, sizeof(one)) == NV_OK && one.grInfoList[0].data)
++            val[i] = one.grInfoList[0].data;
++      }
++      gpcCount = val[0];
++      tpcCount = val[1];
++      if (!tpcCount) { vkRes = vk_errorf(log_obj, VK_ERROR_INITIALIZATION_FAILED, "nvrm: legacy RM gave no TPC count"); goto error; }
++   } else NV_CHECK(gpcMaskStatus);
+ 	for (uint32_t gpcId = 0; gpcId < 32; gpcId++) {
+ 		if ((1U << gpcId) & gpcMaskParams.gpcMask) {
+ 			gpcCount++;
+@@ -601,12 +627,15 @@
+    	.has_alloc_tiled = true,
+    	/* 26.3: upstream gates ALL compression on this (nvk_image_can_compress); nvk-compress proved RM's
+    	 * compressed kinds on GB206 (kind 0x8, COMPR_REQUIRED, PREFER_ZBC), so the NVRM backend has it. */
+-   	.has_compression = true,
++   	.has_compression = !nvrm_xnu_is_legacy(),   /* compressed kinds are proven on the 610 RM only */
+    };
+ 
+    pdev->channelClass = nvkmd_nvrm_pdev_find_supported_class(pdev, ARRAY_SIZE(sChannelClasses), sChannelClasses);
+    pdev->base.dev_info.cls_gpfifo = pdev->channelClass;   /* 26.3 field: the GPFIFO channel class */
+    uint32_t usermodeClass = nvkmd_nvrm_pdev_find_supported_class(pdev, ARRAY_SIZE(sUsermodeClasses), sUsermodeClasses);
++   /* Kepler, Maxwell and Pascal have no usermode doorbell: the host fetches GP_PUT from USERD by itself. */
++   if (nvrm_xnu_is_legacy()) { pdev->hUsermode = 0; memset(&pdev->usermodeMap, 0, sizeof(pdev->usermodeMap)); }
++   else
+ 
+    /* b81 trace 112/117: HOPPER_USERMODE_A with its params (bBar1Mapping 0 = the BAR0 doorbell page, bPriv 0),
+     * mapped 64 KB, as 610 does.  WAS TURING_USERMODE_A with NULL params mapped 4 KB. Refusal -> the old class. */
+@@ -637,7 +666,11 @@
+       .flags = NV_VASPACE_ALLOCATION_FLAGS_RETRY_PTE_ALLOC_IN_SYS,
+       .vaBase = 0x200000000ull,
+    };
+-   NV_CHECK(nvRmApiAlloc(&rm, pdev->hDevice, &pdev->hVaSpace, FERMI_VASPACE_A, &vaSpaceParams));
++   /* On the legacy RM a channel runs in its device's default VA space (NVIDIA's own driver never names one), so
++    * reservations go there too: hVaSpace 0. They are placed from 8 GiB up (nvkmd_nvrm_va.c), clear of the shader
++    * shared and local windows. */
++   if (nvrm_xnu_is_legacy()) pdev->hVaSpace = 0;
++   else NV_CHECK(nvRmApiAlloc(&rm, pdev->hDevice, &pdev->hVaSpace, FERMI_VASPACE_A, &vaSpaceParams));
+ 
+ 
+    /* Nouveau uses the OS page size for all pages, regardless of whether they
+diff -ruN a/src/nouveau/vulkan/nvkmd/nvrm/nvkmd_nvrm_va.c b/src/nouveau/vulkan/nvkmd/nvrm/nvkmd_nvrm_va.c
+--- a/src/nouveau/vulkan/nvkmd/nvrm/nvkmd_nvrm_va.c
++++ b/src/nouveau/vulkan/nvkmd/nvrm/nvkmd_nvrm_va.c
+@@ -59,6 +59,11 @@
+ 		.alignment = align_B,
+ 		.hVASpace = pdev->hVaSpace,
+ 	};
++	if (nvrm_xnu_is_legacy()) {   /* the device's default VA space: keep clear of the shader windows below 4 GiB */
++		params.flags |= NVOS32_ALLOC_FLAGS_USE_BEGIN_END;
++		params.rangeLo = 0x200000000ull;
++		params.rangeHi = 0xffffffffffull;
++	}
+ 	switch (pte_kind) {
+ 		case 0x1:
+ 			params.type = NVOS32_TYPE_DEPTH;
+diff -ruN a/src/nouveau/vulkan/nvkmd/nvrm/nvrm_xnu.c b/src/nouveau/vulkan/nvkmd/nvrm/nvrm_xnu.c
+--- a/src/nouveau/vulkan/nvkmd/nvrm/nvrm_xnu.c
++++ b/src/nouveau/vulkan/nvkmd/nvrm/nvrm_xnu.c
+@@ -100,6 +100,17 @@
+ }
+ 
+ 
++static int gLegacy = -1;   /* -1 = not yet known */
++int nvrm_xnu_is_legacy(void)
++{
++    if (gLegacy < 0) {
++        io_service_t s = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("NVRMLegacy"));
++        gLegacy = s != 0;
++        if (s) IOObjectRelease(s);
++    }
++    return gLegacy;
++}
++
+ int nvrm_xnu_open(const char *node)
+ {
+     uint32_t type = (node && strstr(node, "ctl")) ? 0 : 1;
+@@ -155,7 +166,12 @@
+         svc = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("NVRM"));
+         open_type = type;
+     }
+-    if (!svc) { fprintf(stderr, "nvrm_xnu: no NVAccel and no NVRM service\n"); errno = ENODEV; return -1; }
++    if (!svc && !(want_id && *want_id)) {   /* older GeForce cards: NVIDIA's own RM behind the bridge kext */
++        svc = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("NVRMLegacy"));
++        open_type = type;
++        if (svc) gLegacy = 1;
++    }
++    if (!svc) { fprintf(stderr, "nvrm_xnu: no NVAccel, NVRM or NVRMLegacy service\n"); errno = ENODEV; return -1; }
+     io_connect_t conn = 0;
+     kern_return_t kr = IOServiceOpen(svc, mach_task_self(), open_type, &conn);
+     if (kr != KERN_SUCCESS && open_type != type) {
+diff -ruN a/src/nouveau/vulkan/nvkmd/nvrm/nvrm_xnu.h b/src/nouveau/vulkan/nvkmd/nvrm/nvrm_xnu.h
+--- a/src/nouveau/vulkan/nvkmd/nvrm/nvrm_xnu.h
++++ b/src/nouveau/vulkan/nvkmd/nvrm/nvrm_xnu.h
+@@ -10,6 +10,9 @@
+ extern "C" {
+ #endif
+ int   nvrm_xnu_open(const char *node);
++/* 1 when the GPU is driven through NVRMLegacy.kext (NVIDIA's own RM for Kepler/Maxwell/Pascal): CPU mappings come back
++ * from RM_MAP_MEMORY as task addresses, and the channel has no usermode doorbell. */
++int   nvrm_xnu_is_legacy(void);
+ int   nvrm_xnu_ioctl(int fd, uint32_t cmd, void *data, uint32_t size);   /* 0 or an errno */
+ void *nvrm_xnu_mmap(int fd, size_t length);                              /* MAP_FAILED on error */
+ void *nvrm_xnu_mmap_wc(int fd, size_t length, int writeCombine);         /* patch_nvk_wc.py: kIOMapWriteCombineCache */

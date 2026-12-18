@@ -39,6 +39,9 @@ HARNESS = r'''
 static _Atomic unsigned long gRes2Tick;
 static _Atomic long gRefs, gMade, gGone;
 static inline void nvmtl_resref(id o, int d) { atomic_fetch_add(&gRefs, d); }
+// the argument guard (BUG-07) has its own oracle (b8 patches bug07_resset_guard_oracle); these tests are about the set, so it accepts everything
+static BOOL nvmtl_resset_arg_ok(const void *op, void *ret) __attribute__((unused));
+static BOOL nvmtl_resset_arg_ok(const void *op, void *ret) { (void)op; (void)ret; return YES; }
 @@RESSET@@
 @interface Tok : NSObject @end
 @implementation Tok
@@ -83,11 +86,13 @@ def run(label, objects, header, d):
 new_obj = (root / 'plugin/NVMTLObjects.m').read_text()
 new_hdr = (root / 'plugin/NVMTLObjects.h').read_text()
 # the set as it stood just before the fix (the commit that made sealing a one-step take, 39d70bc, had the leak)
-BEFORE = '39d70bc'
-git = lambda p: subprocess.run(['git', '-C', str(root), 'show', f'{BEFORE}:{p}'], capture_output=True, text=True)
-old_obj, old_hdr = git('plugin/NVMTLObjects.m'), git('plugin/NVMTLObjects.h')
-if old_obj.returncode or old_hdr.returncode:
-    sys.exit('could not read the NVMTLResSet before the fix - negative control is UNKNOWN, not clean')
+# (the commit before the fix is no longer in the history, so the control is today's source with the fix taken out: copying goes through the autoreleased -allObjects array again)
+BEFORE = 'planted'
+COPY = 'NSMutableSet *m = [_s mutableCopy];'
+if new_obj.count(COPY) != 1:
+    sys.exit('the set copy line was not found - negative control is UNKNOWN, not clean')
+old_obj = subprocess.CompletedProcess([], 0, new_obj.replace(COPY, 'NSMutableSet *m = [NSMutableSet setWithArray:[_s allObjects]];'), '')
+old_hdr = subprocess.CompletedProcess([], 0, new_hdr, '')
 
 with tempfile.TemporaryDirectory() as d:
     made, gone, refs, after = run('new', new_obj, new_hdr, d)

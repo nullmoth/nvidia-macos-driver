@@ -168,3 +168,116 @@ pub(super) fn lower_stencil_export(module: &mut Module) -> bool {
     module.functions[fi].blocks = blocks;
     true
 }
+
+/// The fallback for a module `lower_stencil_export` cannot take: the stencil output becomes a Private variable (its writes
+/// go nowhere), and the capability, the execution mode and the extension are removed, so the Vulkan driver never sees a
+/// stencil export it cannot honour. Returns whether a stencil output was found and dropped.
+pub(super) fn drop_stencil_export(module: &mut Module) -> bool {
+    let Some(var) = module.annotations.iter().find_map(|a| {
+        (a.class.opcode == Op::Decorate
+            && a.operands.get(1) == Some(&Operand::Decoration(Decoration::BuiltIn))
+            && a.operands.get(2) == Some(&Operand::BuiltIn(BuiltIn::FragStencilRefEXT)))
+        .then(|| match a.operands.first() {
+            Some(Operand::IdRef(id)) => Some(*id),
+            _ => None,
+        })
+        .flatten()
+    }) else {
+        return false;
+    };
+    let Some(var_ptr_ty) = module.types_global_values.iter().find(|i| i.result_id == Some(var)).and_then(|v| v.result_type) else {
+        return false;
+    };
+    let Some(Operand::IdRef(value_ty)) =
+        module.types_global_values.iter().find(|i| i.result_id == Some(var_ptr_ty)).and_then(|p| p.operands.get(1)).cloned()
+    else {
+        return false;
+    };
+    let private_ptr = match find_type(module, Op::TypePointer, &[Operand::StorageClass(StorageClass::Private), Operand::IdRef(value_ty)]) {
+        Some(id) => id,
+        None => {
+            let id = module.fresh_id();
+            let at = module.types_global_values.iter().position(|i| i.result_id == Some(var)).unwrap_or(module.types_global_values.len());
+            module.types_global_values.insert(
+                at,
+                Instruction::new(Op::TypePointer, None, Some(id), vec![Operand::StorageClass(StorageClass::Private), Operand::IdRef(value_ty)]),
+            );
+            id
+        }
+    };
+    module.annotations.retain(|a| {
+        !(a.class.opcode == Op::Decorate
+            && a.operands.first() == Some(&Operand::IdRef(var))
+            && a.operands.get(1) == Some(&Operand::Decoration(Decoration::BuiltIn)))
+    });
+    if let Some(pos) = module.types_global_values.iter().position(|i| i.result_id == Some(var)) {
+        let mut v = module.types_global_values.remove(pos);
+        v.result_type = Some(private_ptr);
+        v.operands = vec![Operand::StorageClass(StorageClass::Private)];
+        module.types_global_values.push(v);
+    }
+    module.capabilities.retain(|c| c.operands.first() != Some(&Operand::Capability(Capability::StencilExportEXT)));
+    module.execution_modes.retain(|m| m.operands.get(1) != Some(&Operand::ExecutionMode(spirv::ExecutionMode::StencilRefReplacingEXT)));
+    module.extensions.retain(|x| !matches!(x.operands.first(), Some(Operand::LiteralString(s)) if s == "SPV_EXT_shader_stencil_export"));
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // A fragment module that exports stencil and also has a push-constant block, which `lower_stencil_export` refuses (one
+    // push-constant block per entry point). Written as a module built by hand so the test needs no assembler.
+    fn module_with_push_constants_and_stencil() -> Module {
+        let mut m = Module::new();
+        let (void, fnty, f, u32t, out_ptr, stencil, blk, blk_ptr, pc, label) = (1, 2, 3, 4, 5, 6, 7, 8, 9, 10);
+        m.reserve_ids(12);
+        m.capabilities.push(Instruction::new(Op::Capability, None, None, vec![Operand::Capability(Capability::Shader)]));
+        m.capabilities.push(Instruction::new(Op::Capability, None, None, vec![Operand::Capability(Capability::StencilExportEXT)]));
+        m.extensions.push(Instruction::new(Op::Extension, None, None, vec![Operand::LiteralString("SPV_EXT_shader_stencil_export".into())]));
+        m.entry_points.push(Instruction::new(
+            Op::EntryPoint,
+            None,
+            None,
+            vec![Operand::ExecutionModel(spirv::ExecutionModel::Fragment), Operand::IdRef(f), Operand::LiteralString("main".into()), Operand::IdRef(stencil), Operand::IdRef(pc)],
+        ));
+        m.execution_modes.push(Instruction::new(Op::ExecutionMode, None, None, vec![Operand::IdRef(f), Operand::ExecutionMode(spirv::ExecutionMode::StencilRefReplacingEXT)]));
+        m.annotations.push(Instruction::new(Op::Decorate, None, None, vec![Operand::IdRef(stencil), Operand::Decoration(Decoration::BuiltIn), Operand::BuiltIn(BuiltIn::FragStencilRefEXT)]));
+        m.annotations.push(Instruction::new(Op::Decorate, None, None, vec![Operand::IdRef(blk), Operand::Decoration(Decoration::Block)]));
+        m.types_global_values.push(Instruction::new(Op::TypeVoid, None, Some(void), vec![]));
+        m.types_global_values.push(Instruction::new(Op::TypeFunction, None, Some(fnty), vec![Operand::IdRef(void)]));
+        m.types_global_values.push(Instruction::new(Op::TypeInt, None, Some(u32t), vec![Operand::LiteralBit32(32), Operand::LiteralBit32(0)]));
+        m.types_global_values.push(Instruction::new(Op::TypePointer, None, Some(out_ptr), vec![Operand::StorageClass(StorageClass::Output), Operand::IdRef(u32t)]));
+        m.types_global_values.push(Instruction::new(Op::TypeStruct, None, Some(blk), vec![Operand::IdRef(u32t)]));
+        m.types_global_values.push(Instruction::new(Op::TypePointer, None, Some(blk_ptr), vec![Operand::StorageClass(StorageClass::PushConstant), Operand::IdRef(blk)]));
+        m.types_global_values.push(Instruction::new(Op::Variable, Some(out_ptr), Some(stencil), vec![Operand::StorageClass(StorageClass::Output)]));
+        m.types_global_values.push(Instruction::new(Op::Variable, Some(blk_ptr), Some(pc), vec![Operand::StorageClass(StorageClass::PushConstant)]));
+        let _ = (fnty, label);   // the function body is not needed: the fallback never walks it
+        m
+    }
+
+    #[test]
+    fn a_module_with_push_constants_is_refused_by_the_per_bit_lowering() {
+        let mut m = module_with_push_constants_and_stencil();
+        assert!(!lower_stencil_export(&mut m), "the control: the lowering must still refuse this module");
+    }
+
+    #[test]
+    fn a_module_the_lowering_refuses_loses_its_stencil_export_instead_of_reaching_nak_with_it() {
+        let mut m = module_with_push_constants_and_stencil();
+        assert!(crate::native::lower_stencil_export_module(&mut m));
+        let has_cap = m.capabilities.iter().any(|c| c.operands.first() == Some(&Operand::Capability(Capability::StencilExportEXT)));
+        let has_builtin = m.annotations.iter().any(|a| a.operands.get(2) == Some(&Operand::BuiltIn(BuiltIn::FragStencilRefEXT)));
+        let has_mode = m.execution_modes.iter().any(|e| e.operands.get(1) == Some(&Operand::ExecutionMode(spirv::ExecutionMode::StencilRefReplacingEXT)));
+        let has_ext = !m.extensions.is_empty();
+        assert!(!has_cap && !has_builtin && !has_mode && !has_ext, "cap {has_cap} builtin {has_builtin} mode {has_mode} ext {has_ext}");
+        let var = m.types_global_values.iter().find(|i| i.result_id == Some(6)).expect("the variable stays");
+        assert_eq!(var.operands.first(), Some(&Operand::StorageClass(StorageClass::Private)), "the output becomes a Private variable");
+    }
+
+    #[test]
+    fn a_module_without_stencil_is_left_alone() {
+        let mut m = Module::new();
+        assert!(!crate::native::lower_stencil_export_module(&mut m));
+    }
+}

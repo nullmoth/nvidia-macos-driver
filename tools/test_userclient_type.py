@@ -41,11 +41,8 @@ check("type 1 opens the device client", decide(body, 1) == "device")
 check("type 2 is refused", decide(body, 2) == "refused")
 check("a bogus type 0x4841 is refused", decide(body, 0x4841) == "refused")
 
-old = subprocess.run(["git", "-C", str(root), "show", "v1.15.0:kexts/NVRM/NVRM.cpp"], capture_output=True, text=True)
-if old.returncode:
-    sys.exit("could not read NVRM.cpp at v1.15.0 - negative control is UNKNOWN, not clean")
-oi = old.stdout.index("::initWithTask(")
-obody = old.stdout[oi:old.stdout.index("\n}\n", oi)]
-check("negative control: the v1.15.0 client accepts a bogus type as a device client",
+# (the commit before the fix is no longer in the history, so the control is today's source with the fix taken out: the init without its type guard)
+obody = re.sub(r"if \(type > \d+\) return false;", "", body)
+check("negative control: a client without the type guard accepts a bogus type as a device client",
       decide(obody, 0x4841) == "device")
 sys.exit(1 if fails else 0)

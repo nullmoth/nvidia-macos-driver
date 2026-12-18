@@ -25,7 +25,7 @@ asked about, and writes conf settings only into the block the installer keeps ac
 
 | Windows feature | State in 2.9 | Gap |
 |---|---|---|
-| HDR10 | boot-arg `nvfbhdr=1` (opt-in, `kexts/NVRMFB/fb/nvrm-fb.cpp`, `tools/test_fb_hdr.py`) | studio verification pending |
+| HDR10 | boot-arg `nvfbhdr=1` (opt-in, `kexts/NVRMFB/fb/nvrm-fb.cpp`, `tools/test_fb_hdr.py`) | hardware verification pending |
 | 10 / 12-bit output | `nvfb10bit=1`, `nvfbbpc` 6/8/10/12 | none |
 | Colour format and range | `nvfbformat` (RGB, 4:2:2, 4:4:4), `nvfbrange` | none |
 | Digital vibrance | `nvfbvib` 0 to 200, live through `debug.nvrmfb_color_*` | none |
@@ -54,8 +54,8 @@ asked about, and writes conf settings only into the block the installer keeps ac
 
 | Windows feature | State in 2.9 | Gap |
 |---|---|---|
-| DLSS Super Resolution, Frame Generation, Ray Reconstruction | `plugin/nvmtl_dlss.c`, `plugin/NVMTLMetalFXDLSS.m`, `dlss/` (Blackwell default; Turing, Ampere, Ada opt-in) | verification needs studio |
-| Max frame rate limiter | **built:** `NVMTL_FPS_LIMIT` (`plugin/nvmtl_fps_limit.h`, `tools/test_fps_limit.c`, 17 arms). One number or `Game=60,*=0`, 10 to 1000, never WindowServer. Kept across updates. | applied on the application's present call; proven offline only, behaviour on a real game is a studio check |
+| DLSS Super Resolution, Frame Generation, Ray Reconstruction | `plugin/nvmtl_dlss.c`, `plugin/NVMTLMetalFXDLSS.m`, `dlss/` (Blackwell default; Turing, Ampere, Ada opt-in) | verification needs a hardware check |
+| Max frame rate limiter | **built:** `NVMTL_FPS_LIMIT` (`plugin/nvmtl_fps_limit.h`, `tools/test_fps_limit.c`, 17 arms). One number or `Game=60,*=0`, 10 to 1000, never WindowServer. Kept across updates. | applied on the application's present call; proven offline only, behaviour on a real game is pending a hardware check |
 | Low-latency mode | `NVMTL_GSUB_INFLIGHT` (1 to 32, queue depth) | NVIDIA Reflex needs the game's own SDK calls and NVIDIA's closed runtime: blocked |
 | Per-application profiles | built-in profiles by executable and bundle id (`plugin/nvmtl_app_profile.h`); a user's own settings block in `nvrm610.conf`; per-application GPU on hybrid laptops (`nvmtl-gpu-policy.txt`); per-application frame limits | a user-defined per-application profile for arbitrary knobs is not built; the frame limit is the one per-application user setting |
 | Shader cache size control | `NVMTL_SPVCACHE_MAX_MB` (default 2048; 0 turns trimming off) | none |

@@ -342,5 +342,60 @@ check('GPU profiling and channel priority are for administrators; any other righ
       'RS_ACCESS_PERFMON' in access and 'RS_ACCESS_NICE' in access and 'os_is_administrator()' in access
       and 'NV_FALSE' in access and 'return NV_TRUE' not in access)
 
+# --- the 12-02 security batch ---
+policy = (root / 'kexts/NVRM/nvrm_caller_policy.h').read_text()
+check('sEsc zeroes its buffer and checks the readBytes result against the size',
+      'nvu_memset(buf, 0, size);' in body(nvrm, 'IOReturn NVRMUserClient::sEsc(', 'IOReturn NVRMUserClient::esc(')
+      and 'got != size' in body(nvrm, 'IOReturn NVRMUserClient::sEsc(', 'IOReturn NVRMUserClient::esc('))
+check('sEsc never writes more than the caller\'s output descriptor holds',
+      'size < outLen ? size : outLen' in nvrm)
+check('card info hands the aperture addresses only to root and the window server',
+      'if (nvrm_uid_privileged((uint32_t)kauth_getuid())) {\n            ci->reg_address' in nvrm)
+_map = body(nvrm, 'NvU64 n = c->memArea.numRanges;', 'kprintf("NVRM-xnu: map fd %d: device')
+check('an unprivileged device mapping beyond the framebuffer is refused: both device branches ask nv_pm_bar_map_admit and return NotPermitted',
+      _map.count('nv_pm_bar_map_admit(') == 2 and _map.count('!nv_pm_bar_map_admit(') == 2
+      and all('return kIOReturnNotPermitted' in l for l in _map.split('\n') if '!nv_pm_bar_map_admit(' in l)
+      and 'nv_pm_bar_map_observe' not in nvrm + osx2)
+check('negative control: a branch that only logs is caught by the same scan',
+      'return kIOReturnNotPermitted' not in 'nv_pm_bar_map_admit(a, b, fPid);   // log only')
+check('the admit decision is the policy header\'s, the caller is judged by uid, and nvrmbarmap=0 is the way back',
+      'nvrm_bar_map_admit(' in osx2 and 'nvrm_uid_privileged(uid)' in body(osx2, 'extern "C" bool nv_pm_bar_map_admit', 'return true;\n}')
+      and 'nvrmbarmap' in osx2 and 'nvrmbarobserve' not in osx2)
+check('nv_pm_is_gpu_fb has a caller (the admit function)', 'nv_pm_is_gpu_fb(start, size)' in body(osx2, 'extern "C" bool nv_pm_bar_map_admit', 'return true;\n}'))
+check('pinned user pages over the cap are logged and refused only with boot-arg nvrmpincap=1',
+      'nvrm_pin_admit(' in osx2 and 'nvrmpincap' in osx2 and 'v == 1) ? 1 : 0' in osx2.split('nv_upin_enforce')[1][:300] and 'nvrm_pin_cap_pages' in policy)
+lib = (root / 'translator/wrapper/src/lib.rs').read_text()
+import re as _re
+exports = len(_re.findall(r'#\[no_mangle\]\npub (?:unsafe )?extern "C" fn', lib))
+check('every extern "C" function in the translator wrapper runs inside guarded!',
+      exports >= 24 and lib.count('guarded!(') - 1 >= exports,   # one use is the macro definition line
+      f'{exports} exports, {lib.count("guarded!(")} mentions')
+check('the wrapper is never built with panic = "abort"', 'panic = "unwind"' in (root / 'translator/wrapper/Cargo.toml').read_text())
+check('the environment-selected shader dump files are compiled out of release builds',
+      lib.count('#[cfg(any(debug_assertions, feature = "diag-dump"))]') >= 2 and 'std::fs::write(path, text)' in lib)
+dev = (root / 'plugin/NVMTLDevice.m').read_text()
+check('the plugin carries a flavour marker the package build and install.sh read',
+      'NVMTL_FLAVOR=release' in dev and 'NVMTL_FLAVOR=dev' in dev
+      and 'NVMTL_FLAVOR=release' in (root / 'package/install.sh').read_text()
+      and 'NVMTL_FLAVOR=release' in (root / 'package/check_package.sh').read_text())
+check('build_plugin.sh builds the release flavour unless DEV=1', '[ -n "${DEV:-}" ] || RELEASE=1' in (root / 'build/build_plugin.sh').read_text())
+inst = (root / 'package/install.sh').read_text()
+check('every rollback that restores the old firmware folder creates it without -p',
+      'mkdir -p "$FWOLD"' not in inst and 'mkdir -p "\\$FWOLD"' not in inst)
+# The install-time signature check (SDR-D7) arrives with its own commit, which needs the release signing key; its arm moves with it.
+
+import re as _re2
+def bare_dev_paths(path):
+    out = []
+    for n, line in enumerate((root / path).read_text().split('\n'), 1):
+        st = line.lstrip()
+        if st.startswith(('//', '/*', '*')): continue
+        for m in _re2.finditer(r'"/tmp/nvmtl-[^"]*"', line):
+            if not line[:m.start()].endswith('NVMTL_DEVTMP('): out.append(f'{path}:{n}')
+    return out
+check('every development request path in the plugin goes through NVMTL_DEVTMP, so a release build holds none',
+      not bare_dev_paths('plugin/NVMTLObjects.m') and not bare_dev_paths('plugin/nvmtl_vk.c'), ' '.join(bare_dev_paths('plugin/NVMTLObjects.m') + bare_dev_paths('plugin/nvmtl_vk.c')))
+check('negative control: a bare request path is caught', bool(_re2.search(r'"/tmp/nvmtl-', 'access("/tmp/nvmtl-dump-request", 0)')))
+
 print('FAILED' if fails else 'PASS')
 sys.exit(1 if fails else 0)

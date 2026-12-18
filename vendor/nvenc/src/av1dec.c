@@ -2,6 +2,7 @@
 #include "av1dec.h"
 #include "nv_floor.h"
 #include "blocklinear.h"
+#include "nvdec_class.h"
 #include "av1tables.h"
 #include "av1probs.h"
 #include <stdio.h>
@@ -28,8 +29,10 @@ int av1dec_open(Av1Dec *d, Rm *rm, unsigned maxW, unsigned maxH, int bit_depth)
     d->rm = rm; d->maxW = (maxW + 127) & ~127u; d->maxH = (maxH + 127) & ~127u;
     // AV1 decoding came with Ampere's NVDEC (GA10x 0xc7b0, Ada 0xc9b0); Turing (0xc4b0) and GA100 (0xc6b0) have none
     const NvU32 cls = rm_class(rm, RM_CLS_NVDEC);
-    if (cls != 0xc7b0 && cls != 0xc9b0) { fprintf(stderr, "av1dec: this GPU's NVDEC (class 0x%x) has no AV1\n", cls); return -1; }
+    if (!nvdec_class_av1(cls, nvdec_blackwell_optin(getenv("NVENCVT_BLACKWELL_AV1DEC")))) { fprintf(stderr, "av1dec: this GPU's NVDEC (class 0x%x) has no AV1\n", cls); return -1; }
     d->bit_depth = bit_depth; d->bps = bit_depth > 8 ? 2 : 1;
+    d->blackwell = nvdec_class_blackwell(cls);
+    d->gobY = gob_layout_for(cls, (unsigned)d->bps); d->gobC = gob_layout_for(cls, 2u * (unsigned)d->bps);
     d->pitch = (size_t)d->maxW * (size_t)d->bps;
     for (int i = 0; i < 8; i++) d->ref[i] = -1;
     for (int i = 0; i < AV1_SURFACES; i++) d->twin[i] = -1;
@@ -52,15 +55,29 @@ int av1dec_open(Av1Dec *d, Rm *rm, unsigned maxW, unsigned maxH, int bit_depth)
         { &d->tileinfo, AV1_TILEINFO_BUF_SIZE }, { &d->tilestream, AV1_TILESTREAMINFO_BUF_SIZE }, { &d->filter, flt },
         { &d->intra, AV1_INTRA_TOP_BUF_SIZE * (size_t)d->bps }, { &d->gm, AV1_GLOBAL_MOTION_BUF_SIZE }, { &d->fg, AV1_FGS_BUF_SIZE },
         { &d->status, 0x1000 }, { &d->sem, 0x1000 } };
-    for (size_t i = 0; i < sizeof b / sizeof b[0]; i++) if (alloc(rm, b[i].m, b[i].size)) { fprintf(stderr, "av1dec: alloc failed\n"); return -1; }
-    for (int i = 0; i < 8; i++) if (alloc(rm, &d->cdf[i], d->cdf_size + 4096)) return -1;
-    if (alloc(rm, &d->zseg, AV1_SEGMENT_ID_BUF_SIZE(W, H))) return -1;
     const size_t luma = nvenc_in_plane_size(d->pitch, d->maxH) + 65536, chroma = nvenc_in_plane_size(d->pitch, d->maxH / 2) + 65536;
-    for (int i = 0; i < AV1_SURFACES; i++)
-        if (alloc(rm, &d->luma[i], luma) || alloc(rm, &d->chroma[i], chroma) ||
-            alloc(rm, &d->tmv[i], AV1_TEMPORAL_MV_BUF_SIZE(W, H)) || alloc(rm, &d->seg[i], AV1_SEGMENT_ID_BUF_SIZE(W, H))) {
-            fprintf(stderr, "av1dec: surface alloc failed\n"); return -1;
-        }
+    const size_t tmv = AV1_TEMPORAL_MV_BUF_SIZE(W, H), seg = AV1_SEGMENT_ID_BUF_SIZE(W, H);
+    // One sysmem block carries every buffer and surface. Each rm_mem_alloc holds an fd and an IOKit user client; a
+    // sandboxed client such as Chrome's GPU process runs with a low descriptor limit (about 100), and 85 separate
+    // allocations did not fit there: the session failed at the surface loop (av1dec: surface alloc failed).
+    #define AV1_ALIGN(sz) (((sz) + 0xfff) & ~(size_t)0xfff)
+    size_t total = 0;
+    for (size_t i = 0; i < sizeof b / sizeof b[0]; i++) total += AV1_ALIGN(b[i].size);
+    for (int i = 0; i < 8; i++) total += AV1_ALIGN(d->cdf_size + 4096);
+    total += AV1_ALIGN(seg);                                                             // zseg
+    total += (size_t)AV1_SURFACES * (AV1_ALIGN(luma) + AV1_ALIGN(chroma) + AV1_ALIGN(tmv) + AV1_ALIGN(seg));
+    if (alloc(rm, &d->pool, total)) { fprintf(stderr, "av1dec: alloc failed\n"); return -1; }
+    const uint8_t *pc = (const uint8_t *)d->pool.cpu; const NvU64 pg = d->pool.gpu; size_t off = 0;
+    #define AV1_CARVE(ptr, sz) do { size_t n_ = AV1_ALIGN(sz); memset((ptr), 0, sizeof *(ptr)); (ptr)->size = n_; (ptr)->sysmem = true; \
+        (ptr)->cpu = (void *)(pc + off); (ptr)->gpu = pg + off; (ptr)->map.fd = -1; off += n_; } while (0)
+    for (size_t i = 0; i < sizeof b / sizeof b[0]; i++) AV1_CARVE(b[i].m, b[i].size);
+    for (int i = 0; i < 8; i++) AV1_CARVE(&d->cdf[i], d->cdf_size + 4096);
+    AV1_CARVE(&d->zseg, seg);
+    for (int i = 0; i < AV1_SURFACES; i++) {
+        AV1_CARVE(&d->luma[i], luma); AV1_CARVE(&d->chroma[i], chroma); AV1_CARVE(&d->tmv[i], tmv); AV1_CARVE(&d->seg[i], seg);
+    }
+    #undef AV1_CARVE
+    #undef AV1_ALIGN
     chan_mthd(&d->chan, 0, NVC56F_SET_OBJECT, 1, rm_class(rm, RM_CLS_NVDEC));
     return 0;
 }
@@ -73,6 +90,7 @@ void av1dec_close(Av1Dec *d)
     for (int i = 0; i < 8; i++) rm_mem_free(d->rm, &d->cdf[i]);
     rm_mem_free(d->rm, &d->zseg);
     for (int i = 0; i < AV1_SURFACES; i++) { rm_mem_free(d->rm, &d->luma[i]); rm_mem_free(d->rm, &d->chroma[i]); rm_mem_free(d->rm, &d->tmv[i]); rm_mem_free(d->rm, &d->seg[i]); }
+    rm_mem_free(d->rm, &d->pool);
     for (int q = 0; q < 4; q++) free(d->cdf_tab[q]);
 }
 
@@ -81,14 +99,19 @@ void av1dec_release(Av1Dec *d, int surf) { if (surf >= 0 && surf < AV1_SURFACES)
 void av1dec_read_nv12(Av1Dec *d, int surf, uint8_t *y, size_t ystride, uint8_t *uv, size_t uvstride, unsigned w, unsigned h)
 {
     const size_t b = (size_t)d->bps;
+    if (d->blackwell) {   // Blackwell lays a plane out differently inside a GOB (blocklinear.h); the older classes use the NVENC input layout
+        gob_untile_plane(d->gobY, y, ystride, d->luma[surf].cpu, w * b, h, d->pitch);
+        gob_untile_plane(d->gobC, uv, uvstride, d->chroma[surf].cpu, ((w + 1) & ~1u) * b, (h + 1) / 2, d->pitch);
+        return;
+    }
     nvenc_in_untile_plane(y, ystride, d->luma[surf].cpu, w * b, h, d->pitch);
     nvenc_in_untile_plane(uv, uvstride, d->chroma[surf].cpu, ((w + 1) & ~1u) * b, (h + 1) / 2, d->pitch);
 }
 
-static unsigned sample(const uint8_t *p, size_t x, size_t y, size_t pitch, int bps, int shift)
+static unsigned sample(const uint8_t *p, int layout, size_t x, size_t y, size_t pitch, int bps, int shift)
 {
-    if (bps == 1) return p[nvenc_in_offset(x, y, pitch)];
-    const size_t o = nvenc_in_offset(2 * x, y, pitch);
+    if (bps == 1) return p[gob_offset(layout, x, y, pitch)];
+    const size_t o = gob_offset(layout, 2 * x, y, pitch);
     return (unsigned)(p[o] | p[o + 1] << 8) >> shift;
 }
 
@@ -99,10 +122,10 @@ void av1dec_read_i420(Av1Dec *d, int surf, uint8_t *dst, unsigned w, unsigned h)
     const int b = d->bps, sh = b == 2 ? 16 - d->bit_depth : 0;
     #define PUT(i, v) do { if (b == 1) dst[i] = (uint8_t)(v); else { dst[2 * (i)] = (uint8_t)(v); dst[2 * (i) + 1] = (uint8_t)((v) >> 8); } } while (0)
     const size_t U = (size_t)w * h, V = U + (size_t)cw * ch;
-    for (unsigned y = 0; y < h; y++) for (unsigned x = 0; x < w; x++) PUT((size_t)y * w + x, sample(L, x, y, d->pitch, b, sh));
+    for (unsigned y = 0; y < h; y++) for (unsigned x = 0; x < w; x++) PUT((size_t)y * w + x, sample(L, d->gobY, x, y, d->pitch, b, sh));
     for (unsigned y = 0; y < ch; y++) for (unsigned x = 0; x < cw; x++) {
-        PUT(U + (size_t)y * cw + x, sample(C, 2 * x, y, d->pitch, b, sh));
-        PUT(V + (size_t)y * cw + x, sample(C, 2 * x + 1, y, d->pitch, b, sh));
+        PUT(U + (size_t)y * cw + x, sample(C, d->gobC, 2 * x, y, d->pitch, b, sh));
+        PUT(V + (size_t)y * cw + x, sample(C, d->gobC, 2 * x + 1, y, d->pitch, b, sh));
     }
     #undef PUT
 }

@@ -92,7 +92,8 @@ install)
   ROOTDIR=${2:?pkgroot}
   SRC="$ROOTDIR/Library/NullMoth/boost/nvmtl-boost"
   [ -f "$SRC" ] || { echo "gpu boost: this package carries no boost daemon; nothing installed"; exit 0; }
-  if [ -z "$P" ]; then lipo -archs "$SRC" 2>/dev/null | grep -qx x86_64 || { echo "gpu boost: the daemon is not an x86_64 binary; nothing installed"; exit 1; }; fi
+  # file, not lipo: lipo is a stub on a Mac without the Command Line Tools, where it failed and every install stopped here
+  if [ -z "$P" ]; then case "$(/usr/bin/file -b "$SRC" 2>/dev/null)" in *Mach-O*x86_64*) ;; *) echo "gpu boost: the daemon is not an x86_64 binary; nothing installed"; exit 1;; esac; fi
   make_dir "$P/Library/NullMoth" && make_dir "$DIR" || exit 1
   safe_chain "$DIR" || exit 1
   safe_chain "$(dirname "$PLIST")" || exit 1

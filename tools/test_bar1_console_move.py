@@ -27,13 +27,14 @@ start = src.index(head)
 body = src[start:src.index('\n}\n', start) + 3]
 
 placed = src.index('LOG("bar1: PLACED')
-call = src.find('nvrmConsoleLostByMove(con, fwBar1, fwBar1Size, bar1Base, bar1Size, verbose)', placed)
-check('placeLargeBar1 asks the predicate right after PLACED', 0 < call - placed < 600, call - placed)
-check('the console is silenced with kPEDisableScreen there',
-      src.find('setConsoleInfo(0, kPEDisableScreen)', call) - call < 200 if call > 0 else False)
+call = src.find('nvrmConsoleLostByMove(con, fwBar1, fwBar1Size, bar1Base, bar1Size, true)', placed)
+check('placeLargeBar1 asks the predicate right after PLACED (keeps the console off only when the move left it dead)',
+      0 < call - placed < 900, call - placed)
+check('the console is silenced with kPEDisableScreen BEFORE the move (see test_bar1_move_quiesce.py for the order)',
+      0 < src.index('setConsoleInfo(0, kPEDisableScreen)') < placed)
 check('the firmware size is kept before any resize',
       src.index('const UInt64 fwBar1Size = bar1Size;') < src.index('    UInt64 newSize = 0;\n    if (smallBar) {'))
-check('verbose is read from the -v boot argument', 'PE_parse_boot_argn("-v", vb, sizeof vb)' in src[placed:placed + 900])
+check('verbose is read from the -v boot argument', 'PE_parse_boot_argn("-v", vb, sizeof vb)' in src and 'nvrmVerboseBoot()' in src[placed - 12000:placed])
 
 prog = '#include <stdio.h>\n#include <stdlib.h>\n' + body + r'''
 int main(int c, char **v) {

@@ -300,29 +300,8 @@ fn passthrough_vertex_spvasm(
     Ok(p.join("\n") + "\n")
 }
 
-fn assemble_spvasm(asm: &str, tmp: &Path, stem: &str) -> Result<Vec<u8>, String> {
-    let asmf = tmp.join(format!("{stem}.spvasm"));
-    let spvf = tmp.join(format!("{stem}.spv"));
-    std::fs::write(&asmf, asm).map_err(|e| format!("write {}: {e}", asmf.display()))?;
-    let asmf_s = asmf.to_str().ok_or("passthrough: bad asm path")?;
-    let spvf_s = spvf.to_str().ok_or("passthrough: bad spv path")?;
-    let assembled = tools::run(
-        "spirv-as",
-        &[
-            "--target-env",
-            tools::VULKAN_TARGET_ENV,
-            asmf_s,
-            "-o",
-            spvf_s,
-        ],
-    );
-    let bytes = match assembled {
-        Ok(_) => std::fs::read(&spvf).map_err(|e| format!("read {}: {e}", spvf.display())),
-        Err(e) => Err(e),
-    };
-    let _ = std::fs::remove_file(&asmf);
-    let _ = std::fs::remove_file(&spvf);
-    bytes
+fn assemble_spvasm(asm: &str, _tmp: &Path, _stem: &str) -> Result<Vec<u8>, String> {
+    tools::spirv_as_bytes(asm)
 }
 
 fn passthrough_sanitized_ll(src: &str, tmp: &Path) -> Result<String, String> {

@@ -133,13 +133,12 @@ p, log, calls = run(job, pids=loop, crashes=0)
 arm("a WindowServer seen as four processes counts as a loop even with no reports", "nv-starts=%02" in calls, log + calls)
 
 # negative control: the job as 2.8.1 shipped it (tag v2.8.1) calls the looping WindowServer good
-base = subprocess.run(["git", "-C", str(ROOT), "show", "v2.8.1:package/install.sh"], capture_output=True, text=True)
-if base.returncode == 0:
-    p, log, calls = run(job_from(base.stdout), pids=loop, crashes=99)
-    arm("negative control: the 2.8.1 job calls a WindowServer that keeps dying good (the bug)",
-        "counts as good" in log and "nv-starts=%02" not in calls, log + calls)
-else:
-    arm("negative control: 2.8.1's install.sh is readable", False, base.stderr)
+# (the commit before the fix is no longer in the history, so the control is today's source with the fix taken out: the job no longer waits to see the same WindowServer stay up)
+STEADY = 'if [ "$p2" = "$p" ] && [ "$r1" = "$r0" ]; then'
+inst = (ROOT / "package/install.sh").read_text()
+p, log, calls = run(job_from(inst.replace(STEADY, "if true; then")), pids=loop, crashes=99)
+arm("negative control: a job that does not wait for a steady WindowServer calls one that keeps dying good (the bug)",
+    STEADY in inst and "counts as good" in log and "nv-starts=%02" not in calls, log + calls)
 
 print(f"{fails} failed")
 sys.exit(1 if fails else 0)

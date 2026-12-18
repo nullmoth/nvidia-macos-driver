@@ -70,13 +70,15 @@ static inline bool nvrmFbLocation(unsigned index, char *out, unsigned size)
 }
 // Highest frame rate published in IOFBTimingRange. macOS drops EDID timings above it, and 500 hid 540 Hz panels' own rate.
 enum { kNvrmMaxFrameRate = 1000 };
-// The flip latch mode in effect. `setting` is the debug.nvrmfb_flip_latch value (1 = wait for every flip). At 357 Hz and
-// above the wait costs more than a third of the frame (a 540 Hz frame is 1.85 ms, the wait was measured at 1.15 ms
-// average), so with `autoDefer` set a setting of 1 becomes 2: the flip is verified at the head of the next submit
-// instead, still before its predecessor's surface can be reused. An explicit 0 or 2 is never changed.
+// The flip latch mode in effect. `setting` is the debug.nvrmfb_flip_latch value (1 = wait for every flip). From 143 Hz
+// (a period of 7 ms or less) the wait costs about half the frame in every field report: 2.08 ms of a 4.17 ms 240 Hz
+// frame (#300), 3.57 ms of a 6.06 ms 165 Hz frame (#424), 2.6 ms average at 240 Hz (#603), 1.15 ms of a 1.85 ms 540 Hz
+// frame. So with `autoDefer` set a setting of 1 becomes 2: the flip is verified at the head of the next submit instead,
+// still before its predecessor's surface can be reused. 120 Hz and slower keep the synchronous wait. An explicit 0 or 2
+// is never changed; debug.nvrmfb_flip_latch_auto=0 restores the wait at every rate.
 static inline int nvrmFlipLatchMode(int setting, int autoDefer, unsigned long long periodNs)
 {
-    if (setting == 1 && autoDefer && periodNs && periodNs <= 2800000ull) return 2;
+    if (setting == 1 && autoDefer && periodNs && periodNs <= 7000000ull) return 2;
     return setting;
 }
 // Native refresh rate from which half and quarter rates are derived, and the lowest derived rate offered.
@@ -378,6 +380,10 @@ static inline bool nvrmSurroundIsMember(unsigned mask, unsigned index, unsigned 
     unsigned idx[kNvrmSurMaxMembers];
     return nvrmSurroundMembers(mask, connected, idx) >= 2 && index != nvrmSurroundMaster(mask, connected) && index < 8 && (mask & (1u << index));
 }
+// Whether the timing range offers 10 bits per colour component next to 8: when the mode set will scan a 30-bit surface
+// (nvfb10bit=1) or HDR10 is offered for a PQ display (nvfbhdr=1 on a display whose EDID lists PQ). The range said 8 only, so
+// System Settings never offered a 30-bit or HDR mode even though the mode-set path builds the 10-bit surface (#30, #355, #609).
+static inline bool nvrmOffer10Bpc(bool tenBit, bool hdrOn, bool hdrCapable) { return tenBit || (hdrOn && hdrCapable); }
 // What a hot-plug scan does to a group. `total` = members in the mask, `up` = how many of them are connected now.
 //   Formed and a member went away      -> Degrade: every display is its own again (members un-hidden).
 //   Degraded and all members are back  -> Reform: members hidden, the master offers the combined mode again.

@@ -1,0 +1,15 @@
+--- a/src/nouveau/vulkan/nvkmd/nvrm/nvkmd_nvrm_pdev.c
++++ b/src/nouveau/vulkan/nvkmd/nvrm/nvkmd_nvrm_pdev.c
+@@ -9,4 +9,12 @@
+       int bv = nvrm610_value("BOOST");
+       pdev->boostMode = bv == '0' ? NVKMD_NVRM_BOOST_OFF : (bv == 'h' || bv == 'H') ? NVKMD_NVRM_BOOST_HOLD : NVKMD_NVRM_BOOST_BURST;
++      /* NVRM_610_BOOST=apps: per burst for applications, never for the compositor. WindowServer submits every frame, so its lease
++       * never lapses and the GPU stays in P3 with the panel on (#685: ~12 W at idle); an application that really works holds
++       * its own lease in its own process. */
++      if (bv == 'a' || bv == 'A') {
++         extern const char *getprogname(void);   /* libc (BSD); declared here so no header has to change */
++         const char *pn = getprogname();
++         pdev->boostMode = (pn && !__builtin_strcmp(pn, "WindowServer")) ? NVKMD_NVRM_BOOST_OFF : NVKMD_NVRM_BOOST_BURST;
++      }
+    }
+    if (pdev->boostMode == NVKMD_NVRM_BOOST_HOLD) {

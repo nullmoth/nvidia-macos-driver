@@ -1,0 +1,26 @@
+--- a/examples/speculative-simple/speculative-simple.cpp
++++ b/examples/speculative-simple/speculative-simple.cpp
+@@ -21,9 +21,23 @@
+ 
+     common_init();
+ 
++    // n-gram lookup caches (registered only for the lookup example upstream):
++    // -lcs FILE static cache built from a corpus, -lcd FILE cache that grows with use.
++    std::string lookup_static, lookup_dynamic;
++    std::vector<char *> args;
++    for (int i = 0; i < argc; ++i) {
++        const std::string a = argv[i];
++        if ((a == "-lcs" || a == "--lookup-cache-static") && i + 1 < argc) { lookup_static = argv[++i]; continue; }
++        if ((a == "-lcd" || a == "--lookup-cache-dynamic") && i + 1 < argc) { lookup_dynamic = argv[++i]; continue; }
++        args.push_back(argv[i]);
++    }
++    argc = (int) args.size();
++    argv = args.data();
+     if (!common_params_parse(argc, argv, params, LLAMA_EXAMPLE_SPECULATIVE)) {
+         return 1;
+     }
++    if (!lookup_static.empty())  params.speculative.ngram_cache.lookup_cache_static  = lookup_static;
++    if (!lookup_dynamic.empty()) params.speculative.ngram_cache.lookup_cache_dynamic = lookup_dynamic;
+ 
+     if (params.n_predict < -1) {
+         LOG_ERR("%s: --n-predict must be >= -1\n", __func__);

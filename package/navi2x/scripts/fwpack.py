@@ -1,0 +1,126 @@
+#!/usr/bin/env python3
+"""fwpack.py - split verified linux-firmware blobs into the per-component payloads Apple's X6000 HWLibs
+expects, and emit a C index + an assembler file that embeds them in the kext.
+
+usage: python3 -I fwpack.py <verified-fw-dir> <out-dir>
+
+Why split: Apple's HWLibs keeps raw payloads (no linux header) behind its own descriptors. Measured on the
+Tahoe KC (DESIGN.md section 1.6): Apple descriptor size/jt_offset/jt_size fields equal the linux
+gfx_firmware_header_v1_0 fields (Navi23 CE 0x40380/0x10000/0x60, ME 0x40400/0x10000/0x80); Apple SMC blob size
+242176 equals linux smc ucode_size 242176; Apple PSP keydb 4208, spl 928, sos 82768 equal the linux SOS v1.3
+component sizes. So payload = file[ucode_array_offset : +ucode_size] (or the PSP/RLC sub-ranges below).
+
+Header layouts: linux drivers/gpu/drm/amd/amdgpu/amdgpu_ucode.h (common_firmware_header, gfx v1_0,
+rlc v2_0..v2_4, psp v1_3, smc v2_0, sdma v1_0). Every parse asserts its sizes against the file length -
+a header that does not add up STOPS the pack (no silent zero-length component).
+"""
+import os, struct, sys, hashlib
+
+CHIPS = {'navy_flounder': 'NAVI22', 'beige_goby': 'NAVI24'}
+
+def common(d):
+    f = struct.unpack_from('<IIHHHHIIII', d, 0)
+    keys = ('size', 'hdr', 'hmaj', 'hmin', 'ipmaj', 'ipmin', 'ver', 'usz', 'uoff', 'crc')
+    h = dict(zip(keys, f))
+    assert h['size'] == len(d), 'header size %d != file %d' % (h['size'], len(d))
+    assert h['uoff'] + h['usz'] <= len(d), 'ucode range past end of file'
+    return h
+
+def sl(d, off, n, what):
+    assert n > 0 and off + n <= len(d), '%s: range %d+%d outside file of %d' % (what, off, n, len(d))
+    return d[off:off + n]
+
+def gfx(d):              # ce/pfp/me/mec: gfx_firmware_header_v1_0
+    h = common(d); feat, jt_off, jt_size = struct.unpack_from('<3I', d, 32)
+    pay = sl(d, h['uoff'], h['usz'], 'gfx ucode')
+    out = {'': (pay, h['ver'], feat, jt_off, jt_size)}
+    if jt_size:          # jt_offset/jt_size are in dwords (linux gfx_v10_0_cp_compute_load_microcode)
+        out['_jt'] = (sl(pay, jt_off * 4, jt_size * 4, 'jt'), h['ver'], feat, 0, 0)
+    return out
+
+def rlc(d):              # rlc_firmware_header_v2_4 (navy_flounder/beige_goby ship hv 2.4, measured)
+    h = common(d); assert (h['hmaj'], h['hmin']) >= (2, 4), 'rlc header %d.%d < 2.4' % (h['hmaj'], h['hmin'])
+    out = {'': (sl(d, h['uoff'], h['usz'], 'rlc'), h['ver'], 0, 0, 0)}
+    o = 32 + 4 * 18      # end of v2_0
+    v21 = struct.unpack_from('<13I', d, o); o += 13 * 4
+    for i, n in enumerate(('srlist_cntl', 'srlist_gpm', 'srlist_srm')):
+        uver, fver, size, off = v21[1 + 4 * i: 5 + 4 * i]
+        out['_' + n] = (sl(d, off, size, n), uver, fver, 0, 0)
+    iram_sz, iram_off, dram_sz, dram_off = struct.unpack_from('<4I', d, o); o += 16
+    # A zero size here means the linux file does not carry that section (measured: navy_flounder rlc has
+    # rlcp size 0). Apple's Navi21/23 tables DO carry rlcp/lx6 - a missing one is reported, never invented.
+    if iram_sz:
+        out['_lx6_iram'] = (sl(d, iram_off, iram_sz, 'iram'), 0, 0, 0, 0)
+    if dram_sz:
+        out['_lx6_dram'] = (sl(d, dram_off, dram_sz, 'dram'), 0, 0, 0, 0)
+    rlcp = struct.unpack_from('<8I', d, o); o += 32
+    if rlcp[2]:
+        out['_rlcp'] = (sl(d, rlcp[3], rlcp[2], 'rlcp'), rlcp[0], rlcp[1], 0, 0)
+    missing = [n for n, z in (('lx6_iram', iram_sz), ('lx6_dram', dram_sz), ('rlcp', rlcp[2])) if not z]
+    if missing:
+        print('fwpack: NOTE rlc file has no %s section' % ', '.join(missing), file=sys.stderr)
+    if rlcp[6]:
+        out['_rlcv'] = (sl(d, rlcp[7], rlcp[6], 'rlcv'), rlcp[4], rlcp[5], 0, 0)
+    taps = struct.unpack_from('<10I', d, o)
+    for i, n in enumerate(('global_tap', 'se0_tap', 'se1_tap', 'se2_tap', 'se3_tap')):
+        size, off = taps[2 * i], taps[2 * i + 1]
+        if size:
+            out['_' + n] = (sl(d, off, size, n), 0, 0, 0, 0)
+    return out
+
+def psp(d):              # psp_firmware_header_v1_3: sys_drv = [0, sos.offset); rest relative to uoff
+    h = common(d); assert (h['hmaj'], h['hmin']) == (1, 3), 'sos header %d.%d != 1.3' % (h['hmaj'], h['hmin'])
+    names = ('sos', 'toc', 'kdb', 'spl')
+    desc = {n: struct.unpack_from('<III', d, 32 + 12 * i) for i, n in enumerate(names)}
+    out = {'_sysdrv': (sl(d, h['uoff'], desc['sos'][1], 'sys_drv'), 0, 0, 0, 0)}
+    for n in names:
+        ver, off, size = desc[n]
+        out['_' + n] = (sl(d, h['uoff'] + off, size, n), ver, 0, 0, 0)
+    return out
+
+def plain(d):            # smc (v2.0), sdma (v1.0), dmcub, vcn: one payload
+    h = common(d)
+    return {'': (sl(d, h['uoff'], h['usz'], 'ucode'), h['ver'], 0, 0, 0)}
+
+PARSERS = {'ce': gfx, 'pfp': gfx, 'me': gfx, 'mec': gfx, 'mec2': gfx, 'rlc': rlc, 'sos': psp,
+           'smc': plain, 'sdma': plain, 'dmcub': plain, 'vcn': plain}
+
+def main(src, out):
+    os.makedirs(out, exist_ok=True)
+    rows, asm = [], ['/* generated by fwpack.py - do not edit */', '.section __DATA,__nvfw', '.p2align 8']
+    for chip, tag in CHIPS.items():
+        for comp, fn in PARSERS.items():
+            p = os.path.join(src, '%s_%s.bin' % (chip, comp))
+            if not os.path.exists(p):
+                sys.exit('fwpack: missing %s (run fetch_fw.sh first)' % p)
+            for sub, (pay, ver, feat, jto, jts) in fn(open(p, 'rb').read()).items():
+                name = '%s_%s%s' % (tag.lower(), comp, sub)
+                fpath = os.path.join(out, name + '.bin')
+                with open(fpath + '.tmp', 'wb') as f:
+                    f.write(pay)
+                os.replace(fpath + '.tmp', fpath)
+                sym = 'nvfw_' + name
+                asm += ['.globl _%s' % sym, '.p2align 8', '_%s:' % sym, '.incbin "%s.bin"' % name,
+                        '.globl _%s_end' % sym, '_%s_end:' % sym]
+                rows.append((tag, comp + sub, sym, len(pay), ver, feat, jto, jts,
+                             hashlib.sha256(pay).hexdigest()[:16]))
+    with open(os.path.join(out, 'fw_data.s'), 'w') as f:
+        f.write('\n'.join(asm) + '\n')
+    h = ['/* generated by fwpack.py - do not edit */', '#pragma once', '#include <stdint.h>',
+         'struct NvFw { const char *chip, *comp; const uint8_t *data; uint32_t size, ver, feat, jt_off, jt_size; };']
+    for r in rows:
+        h.append('extern "C" const uint8_t %s[];' % r[2])
+    h.append('static const NvFw kNvFw[] = {')
+    for tag, comp, sym, n, ver, feat, jto, jts, sha in rows:
+        h.append('  {"%s", "%s", %s, %d, 0x%x, 0x%x, 0x%x, 0x%x}, /* sha256 %s */' % (tag, comp, sym, n, ver, feat, jto, jts, sha))
+    h.append('};')
+    with open(os.path.join(out, 'fw_index.h'), 'w') as f:
+        f.write('\n'.join(h) + '\n')
+    for r in rows:
+        print('%-7s %-18s %7d bytes ver=0x%08x sha256=%s' % (r[0], r[1], r[3], r[4], r[8]))
+    print('fwpack: %d components written to %s' % (len(rows), out))
+
+if __name__ == '__main__':
+    if len(sys.argv) != 3:
+        sys.exit(__doc__)
+    main(sys.argv[1], sys.argv[2])

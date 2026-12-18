@@ -49,6 +49,13 @@ static bool evalMethod(IOACPIPlatformDevice *acpi, const char *method)
 extern "C" int nv_rtd3_may_off(int rm_suspended, int heads_lit, int clients, unsigned idle_s)
 {
     nv_rtd3_init();
+    // Say why the resource stays on, once per change of reason (field reports: nvrtd3=1 that never fires, #672).
+    static const char *last = nullptr;
+    const char *why = nv_rtd3_refusal(&g_rtd3, rm_suspended, heads_lit, clients, idle_s);
+    if (why != last && (last == nullptr || strcmp(why, last))) {
+        last = why;
+        kprintf("NVRM-xnu: RTD3 %s (heads %d, clients %d, idle %u s)\n", why[0] ? why : "power off allowed", heads_lit, clients, idle_s);
+    }
     return nv_rtd3_may_power_off(&g_rtd3, rm_suspended, heads_lit, clients, idle_s);
 }
 

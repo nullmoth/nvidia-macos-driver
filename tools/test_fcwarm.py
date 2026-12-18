@@ -13,10 +13,11 @@ and the warm-up) out of NVMTLLibraryLoad.m against the real libnvmtl_translate.d
   boot 2  the caller asks for ONE set; the other four must appear in the background, while one never recorded must not
   ref     a fresh cache, each set translated live on its own: names and bytes must equal boot 2's warmed files
   join    with the files gone again, a second set asked for right after the first is read or joined, never translated
-  timing  five sets asked for at once: one live miss and the rest joined, against five misses without the warm-up
+  timing  five sets asked for at once: one live miss, the rest joined, read or taken back, against five misses without
+  deep    a set at the back of a six-deep queue is taken back and translated at once, not waited for behind the queue
   off     NVMTL_FCWARM_OFF=1: boot 2 warms nothing (the control that must fire)
 
-usage: test_fcwarm.py <libnvmtl_translate.dylib> <fixed_frag .ll> <sets file: idx:hex,... per line> [repo root]"""
+usage: test_fcwarm.py <libnvmtl_translate.dylib> <fixed_frag .ll> <sets file: idx:hex,... per line, 12 lines> [repo root]"""
 import hashlib
 import os
 import pathlib
@@ -43,9 +44,13 @@ def cut(start, end):
     return src[i:src.index(end, i)]
 
 
+# The pieces in source order. The spec-constant pointers stay NULL here (the one-module path is off unless NVMTL_FC_SPEC=1),
+# and the cache file reader/writer moved out of the fc block when the framed format came in, so both are cut too.
 parts = [
+    cut("typedef int (*nvmtl_spec_fn)", "static nvmtl_spec_apply_fn xlate_spec_apply;") + "static nvmtl_spec_apply_fn xlate_spec_apply;\n",
     cut("static _Atomic unsigned long gSpvHit, gSpvMiss, gSpvStored;", "static _Atomic unsigned long long gSpvAdded;"),
     cut("@interface NVMTLAirDigest : NSObject", "static BOOL nvmtl_air_unroll_wanted(NSData *air);"),
+    cut("static _Atomic unsigned long gCacheRefused, gCacheSkippedLost;", "// ---- one translation per module (nvmtl_pretranslate.h) ----"),
     cut("static __thread int g_fc_expect_link;", "static int nvmtl_reflect_air("),
 ]
 HARNESS = r'''
@@ -78,6 +83,8 @@ static NSString *nvmtl_spvcache_path_digest(const unsigned char h[CC_SHA256_DIGE
     return [nvmtl_spvcache_dir() stringByAppendingPathComponent:[NSString stringWithFormat:@"%s.%@.%s.c3.spv", hex, stage, gXlateTag]];
 }
 BOOL nvmtl_needs_visible_link(NSString *air, NSString *why) { (void)air; (void)why; return NO; }
+int nvmtl_vk_lost(void) { return 0; }   // no GPU here: the cache writer's lost-device skip never fires
+''' + f'#include "{root}/plugin/nvmtl_cache_file.h"\n' + r'''
 // declared in NVMTLObjects.m in the plugin's single translation unit
 enum { NVMTL_AIRF_KNOWN = 1, NVMTL_AIRF_DYLD_TABLE = 2, NVMTL_AIRF_ISECT_TABLE = 4 };
 ''' + "\n".join(parts) + r'''
@@ -210,10 +217,26 @@ E = work / "E"; E.mkdir()
 p_c, _ = boot(E, ["0", "1", "2", "3", "4"], {"NVMTL_FCWARM_OFF": "1"})
 asked = lambda out: sum(float(l.split()[-2]) for l in out.splitlines() if l.startswith("ASKED"))
 w, c = asked(p_w.stdout), asked(p_c.stdout)
-arm("asking for all five at once: one live miss, the rest joined or read", p_w.stderr.count("fc cache: miss") == 1
-    and "JOINED the background translation" in p_w.stderr, p_w.stderr[-800:])
+arm("asking for all five at once: one live miss plus any set taken back, the rest joined or read",
+    p_w.stderr.count("fc cache: miss") == 1 + p_w.stderr.count("TOOK BACK")
+    and ("JOINED the background translation" in p_w.stderr or "fc cache: HIT" in p_w.stderr), p_w.stderr[-800:])
 arm("control: without the warm-up all five are live misses", p_c.stderr.count("fc cache: miss") == 5, p_c.stderr[-400:])
 print(f"     asking thread, five cold sets: {c:.0f} ms without warm-up, {w:.0f} ms with records ({p_w.stdout.count('ASKED')} asked)")
 arm("the asking thread waits less with the warm-up", w < c, (w, c))
+# deep: WindowServer records ~120 variants of fixed_frag; after a translator update its main thread asked for one far back
+# in the warm-up queue and waited for everything queued before it, past the 40 s watchdog. Six recorded siblings,
+# then ask for the first and at once for the last: the last must cost about one translation, not the queue.
+F = work / "F"; F.mkdir()
+p, _ = boot(F, ["0", "6", "7", "8", "9", "10", "11"])
+live = sorted(float(l.split()[-2]) for l in p.stdout.splitlines() if l.startswith("ASKED"))
+for f in F.glob("*.c3.spv"):
+    f.unlink()
+p, _ = boot(F, ["0", "11"])
+ms = {l.split()[1]: float(l.split()[-2]) for l in p.stdout.splitlines() if l.startswith("ASKED")}
+one = live[len(live) // 2] if live else 0
+print(f"     deep queue: one live translation {one:.0f} ms (median of {len(live)}), the last queued set cost {ms.get('11', -1):.0f} ms")
+arm("deep: the last of six queued sets costs under two translations, not the queue before it",
+    len(live) == 7 and 0 < ms.get("11", 1e9) < 2 * one, (ms, live, p.stderr[-600:]))
+arm("  and it was taken back, not joined", "TOOK BACK" in p.stderr, p.stderr[-600:])
 print(f"{fails} failed")
 sys.exit(1 if fails else 0)

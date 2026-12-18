@@ -1,0 +1,40 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleDevelopmentRegion</key><string>English</string>
+	<key>CFBundleExecutable</key><string>NVRMLegacy</string>
+	<key>CFBundleIdentifier</key><string>com.nullmoth.NVRMLegacy</string>
+	<key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
+	<key>CFBundleName</key><string>NVRMLegacy</string>
+	<key>CFBundlePackageType</key><string>KEXT</string>
+	<key>CFBundleShortVersionString</key><string>1.0.0</string>
+	<key>CFBundleVersion</key><string>1.0.0</string>
+	<key>IOKitPersonalities</key>
+	<dict>
+		<key>NVRMLegacy</key>
+		<dict>
+			<key>CFBundleIdentifier</key><string>com.nullmoth.NVRMLegacy</string>
+			<key>IOClass</key><string>NVRMLegacy</string>
+			<key>IOProviderClass</key><string>IOPCIDevice</string>
+			<key>IOPCIClassMatch</key><string>0x03000000&amp;0xff000000</string>
+			<key>IOPCIMatch</key><string>0x000010de&amp;0x0000ffff</string>
+			<!-- its own match category: it sits beside NVIDIA's driver on the same card instead of replacing it -->
+			<key>IOMatchCategory</key><string>NVRMLegacy</string>
+			<key>IOUserClientClass</key><string>NVRMLegacyClient</string>
+			<key>IOProbeScore</key><integer>100</integer>
+		</dict>
+	</dict>
+	<key>OSBundleLibraries</key>
+	<dict>
+		<key>com.apple.kpi.iokit</key><string>19.0</string>
+		<key>com.apple.kpi.libkern</key><string>19.0</string>
+		<key>com.apple.kpi.bsd</key><string>19.0</string>
+		<key>com.apple.kpi.mach</key><string>19.0</string>
+		<key>com.apple.kpi.unsupported</key><string>19.0</string>
+		<key>com.apple.iokit.IOPCIFamily</key><string>2.9</string>
+		<key>com.nvidia.web.NVDAResmanWeb</key><string>1.2.0</string>
+	</dict>
+	<key>OSBundleRequired</key><string>Safe Boot</string>
+</dict>
+</plist>

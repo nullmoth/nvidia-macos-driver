@@ -3,10 +3,17 @@ set -u
 # runs as root: tools resolve through a fixed PATH, never one the caller exported
 PATH=/usr/bin:/bin:/usr/sbin:/sbin; export PATH
 HERE=$(cd "$(dirname "$0")" && pwd)
-if [ "${1:-}" = --payload ]; then
-  [ "$#" = 2 ] && [ -d "$2" ] || { echo "STOP: --payload requires an existing package directory" >&2; exit 2; }
-  HERE=$(cd "$2" && pwd) || exit 2
-elif [ "$#" != 0 ]; then echo "STOP: expected --payload directory or no arguments" >&2; exit 2; fi
+# --audio-only installs the audio driver (NMXAudio) alone, for a PC with no NVIDIA card or one whose NVIDIA driver is not
+# wanted: no card check, no GPU kexts, bundles or firmware, and nothing of an NVIDIA install already there is changed.
+AUDIO_ONLY=0
+while [ "$#" != 0 ]; do
+  case "$1" in
+    --payload) [ "$#" -ge 2 ] && [ -d "$2" ] || { echo "STOP: --payload requires an existing package directory" >&2; exit 2; }
+               HERE=$(cd "$2" && pwd) || exit 2; shift 2;;
+    --audio-only) AUDIO_ONLY=1; shift;;
+    *) echo "STOP: expected --payload directory and/or --audio-only, or no arguments" >&2; exit 2;;
+  esac
+done
 KEXTS="NVRM NVAccel NVRMFB NVRMAGDC"
 EXT=/Library/Extensions; GB=/Library/GPUBundles; FW=/Library/NullMoth/nvfw; FWOLD=/Users/Shared/nvfw
 KC=/Library/KernelCollections/AuxiliaryKernelExtensions.kc
@@ -33,12 +40,40 @@ release_install_lock() {
   fi
 }
 
+# kexts_lost OLD-COLLECTION NEW-INSPECT-TEXT: the path of every kext in $EXT whose bundle id the old collection held and
+# the new one lacks. From a repository alone kmutil leaves out kexts with Apple identifiers (measured on macOS 26.7.1),
+# which is what the older-card kits install: without this, an install or removal here took that card's driver away.
+kexts_lost() {
+  local old x id
+  [ -f "$1" ] || return 0
+  old=$(kmutil inspect -a x86_64 -A "$1" 2>/dev/null) || return 0
+  for x in "$EXT"/*.kext; do
+    [ -f "$x/Contents/Info.plist" ] || continue
+    id=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$x/Contents/Info.plist" 2>/dev/null) || continue
+    [ -n "$id" ] || continue
+    printf '%s\n' "$old" | grep -Fwq -- "$id" || continue
+    printf '%s\n' "$2" | grep -Fwq -- "$id" || printf '%s\n' "$x"
+  done
+}
 rollback_install() {
   local failed=0 k b restore_kexts="$KEXTS"
+  # An audio-only install changed the audio kext and the collection and nothing else, so only those go back. The marker
+  # in the backup says so to a later process that recovers a stale guard: the full restore below deletes the GPU bundles,
+  # the firmware and the cached accelerators, which an audio-only backup never held.
+  if [ "$AUDIO_ONLY" = 1 ] || [ -f "$BK/audio-only" ]; then
+    [ -z "$NEWKC" ] || rm -f "$NEWKC" || failed=1
+    rm -rf "$EXT/NMXAudio.kext" || failed=1
+    [ ! -e "$BK/NMXAudio.kext" ] || ditto "$BK/NMXAudio.kext" "$EXT/NMXAudio.kext" || failed=1
+    if [ -f "$BK/AuxiliaryKernelExtensions.kc" ]; then cp -p "$BK/AuxiliaryKernelExtensions.kc" "$KC" || failed=1
+    else rm -f "$KC" || failed=1; fi
+    return "$failed"
+  fi
   # A later process recovering a stale guard has not detected PRIMARY yet.
   if [ -f "$BK/primary-selector-used" ]; then
     case " $restore_kexts " in *' NVPrimarySelector '*) ;; *) restore_kexts="$restore_kexts NVPrimarySelector";; esac
   fi
+  # the code-signing allow-list goes back with the driver it lists (or goes away when there was none before)
+  case " $restore_kexts " in *' NMTrustList '*) ;; *) restore_kexts="$restore_kexts NMTrustList";; esac
   [ -z "$NEWKC" ] || rm -f "$NEWKC" || failed=1
   for k in $restore_kexts; do
     rm -rf "$EXT/$k.kext" || failed=1
@@ -135,7 +170,7 @@ printf '%s\n' "$BUILD" | grep -Eq '^[0-9]+[A-Za-z][A-Za-z0-9]+$' || die "cannot 
 case $MAJ in 15|26) ;; *) die "This driver is built for macOS 15 and 26 (this is $v); no changes made";; esac
 # NVAccel is the one kext built per macOS: Tahoe made the IOAcceleratorFamily2 methods it inherits private (see
 # kexts/NVRM/accel/gen_tahoe_fwd.py). The other three kexts are the same binaries on 15 and 26.
-VAR="$HERE/Library/NullMoth/kexts/$MAJ"; [ -d "$VAR/NVAccel.kext" ] || die "this package has no NVAccel for macOS $MAJ"
+VAR="$HERE/Library/NullMoth/kexts/$MAJ"; [ "$AUDIO_ONLY" = 1 ] || [ -d "$VAR/NVAccel.kext" ] || die "this package has no NVAccel for macOS $MAJ"
 kpath() {
   case "$1" in
     NVAccel) echo "$VAR/NVAccel.kext";;
@@ -143,6 +178,9 @@ kpath() {
     *) echo "$HERE/Library/Extensions/$1.kext";;
   esac
 }
+if [ "$AUDIO_ONLY" = 1 ]; then
+ok "macOS $v, x86_64 (audio driver only: no NVIDIA card is needed)"
+else
 ioreg -r -c IOPCIDevice -d 1 | grep -q '"vendor-id" = <de100000>' || die "no NVIDIA GPU found on PCI"
 # The driver runs the cards NVIDIA's GSP firmware supports (Turing and later). The same list the Windows builder uses
 # (open-gpu-kernel-modules 620.70.06: 615's list + 2BBD RTX PRO 5500 Blackwell, 2E13 RTX Spark N1X, and the two data-centre cards that carry
@@ -168,8 +206,13 @@ CARD=""; for i in $NV_IDS; do case " $(echo $SUPPORTED_IDS) " in *" $i "*) CARD=
 # Every device id from 1E00 up is Turing or newer (TU102 is 1E02; Volta and older sit below it), which RM drives through GSP.
 # The list above names the GeForce/RTX ids measured so far; a Quadro T1200 laptop (1FBC) was refused as "older".
 [ -n "$CARD" ] || for i in $NV_IDS; do case $i in *[!0-9A-F]*|"") ;; *) [ $((16#$i)) -ge $((16#1E00)) ] && CARD=$i;; esac; done
-[ -n "$CARD" ] || die "this NVIDIA card (device $(echo $NV_IDS)) is older than the driver supports (Turing and newer: GTX 16, RTX 20 and later); GTX 900/10, TITAN X/Xp/V and Kepler cards are not supported, see docs/CARD-SUPPORT.md. macOS keeps running on it in basic display, with no changes made"
+# A refused card is told which 1401 kit fits it (the same device ranges 1401 uses to offer the kit).
+kit_for_old() { local i n; for i in $NV_IDS; do case $i in *[!0-9A-F]*|"") continue;; esac; n=$((16#$i))
+  if [ $n -ge $((16#0FC0)) ] && [ $n -le $((16#103F)) ] || [ $n -ge $((16#1180)) ] && [ $n -le $((16#12FF)) ]; then echo "NVIDIA Kepler"; return; fi
+  if [ $n -ge $((16#1340)) ] && [ $n -le $((16#1D7F)) ]; then echo "NVIDIA Maxwell / Pascal"; return; fi; done; }
+[ -n "$CARD" ] || { k=$(kit_for_old); die "this NVIDIA card (device $(echo $NV_IDS)) is older than the driver supports: it needs a Turing card or newer (GTX 16, RTX 20 and later).${k:+ In 1401, use Older graphics card drivers > $k (test) instead.} macOS still runs on the firmware framebuffer without graphics acceleration; no changes were made"; }
 ok "macOS $v, x86_64, NVIDIA GPU present"
+fi
 
 step "2. package integrity"
 # The extracted package is usually writable by the logged-in user, so a process running as that user could swap a kext
@@ -194,13 +237,14 @@ VAR="$HERE/Library/NullMoth/kexts/$MAJ"
   || die "this package does not carry a verified sums_complete.sh: re-download the package"
 bash "$HERE/sums_complete.sh" "$HERE" || die "the package holds files SHA256SUMS does not list: re-download the package"
 for target in 15 26; do
+  [ "$AUDIO_ONLY" = 1 ] && continue   # the accelerators are the GPU driver's
   [ -f "$HERE/Library/NullMoth/kexts/$target/NVAccel.kext/Contents/MacOS/NVAccel" ] && \
     [ -f "$HERE/Library/NullMoth/kexts/$target/NVAccel.kext/Contents/Info.plist" ] || die "this package lacks the complete macOS $target accelerator"
 done
 ok "every file matches SHA256SUMS and both OS accelerators are present"
 RUNTIME_PREFLIGHT="$SELF/nullmoth-runtime-check.sh"
-[ -x "$RUNTIME_PREFLIGHT" ] || die "runtime compatibility checker is missing"
-/bin/bash "$RUNTIME_PREFLIGHT" "$HERE" "$v" || die "userland runtime cannot load on this macOS version"
+[ "$AUDIO_ONLY" = 1 ] || [ -x "$RUNTIME_PREFLIGHT" ] || die "runtime compatibility checker is missing"
+[ "$AUDIO_ONLY" = 1 ] || /bin/bash "$RUNTIME_PREFLIGHT" "$HERE" "$v" || die "userland runtime cannot load on this macOS version"   # the GPU userland's check
 
 require_install_directory() {
   local metadata permissions entry listing grants
@@ -242,6 +286,52 @@ if [ "${CHECK:-0}" != 1 ]; then
   LOCK_ID=$(stat -f '%d:%i' "$LOCKDIR" 2>/dev/null) || die "cannot record installer guard identity"
   printf '%s\n' "$LOCK_ID" | grep -Eq '^[0-9]+:[0-9]+$' || die "installer guard identity is unavailable"
 fi
+
+# --audio-only: the audio driver alone. It takes the same backup, test collection, collection build and check as a full
+# install, but only for NMXAudio and the collection, and it ends here: no card, GPU kexts, bundles, firmware, boot-args
+# or fallback job are touched, so an NVIDIA driver already installed is left exactly as it is.
+# >>> audio-only
+if [ "$AUDIO_ONLY" = 1 ]; then
+  step "3. audio driver only"
+  [ "$MAJ" -ge 26 ] || die "the audio driver is installed on macOS 26 and later; macOS $MAJ has Apple's own HD Audio driver. No changes made"
+  ioreg -r -c IOPCIDevice -l -w0 2>/dev/null | grep -q '"class-code" = <00030400>' \
+    || die "no HD Audio controller (PCI class 0403) on this PC, so there is nothing for the audio driver to attach to. No changes made"
+  [ -f "$HERE/Library/Extensions/NMXAudio.kext/Contents/MacOS/NMXAudio" ] || die "this package carries no audio driver. No changes made"
+  KEXTS="NMXAudio"
+  T=$(mktemp -d /var/tmp/nullmoth.XXXX) && [ -n "$T" ] && mkdir -p "$T/repo" || die "create private preflight directory"
+  for x in "$EXT"/*.kext; do [ -d "$x" ] || continue; n=$(basename "$x" .kext); [ "$n" = NMXAudio ] || cp -R "$x" "$T/repo/" || die "stage installed $n"; done
+  cp -R "$HERE/Library/Extensions/NMXAudio.kext" "$T/repo/" || die "copy NMXAudio"
+  chown -R root:wheel "$T/repo" && chmod -R go-w "$T/repo" || die "preflight kext permissions"
+  kmutil create -n aux --volume-root / ${KARG[@]+"${KARG[@]}"} -B $KB -S $KS --repository "$T/repo" -A "$T/aux.kc" -z >"$T/kmutil.log" 2>&1 \
+    || { tail -n 15 "$T/kmutil.log" >&2; die "the audio driver does not link into the kernel collection on this macOS. No changes made"; }
+  [ -s "$T/aux.kc" ] || die "test kernel collection build produced no output. No changes made"
+  kmutil inspect -a x86_64 -A "$T/aux.kc" 2>/dev/null | grep -oE 'com\.nullmoth\.NMXAudio' | grep -Fxq com.nullmoth.NMXAudio \
+    || die "the audio driver is not in the test kernel collection. No changes made"
+  ok "the audio driver links into a test collection"
+  if [ "${CHECK:-0}" = 1 ]; then echo "Audio: check only; nothing was installed."; rm -rf "$T"; exit 0; fi
+  BK=$(mktemp -d "/Library/NullMoth/backup-$(date +%Y%m%d-%H%M%S).XXXXXX") && [ -n "$BK" ] && [ -d "$BK" ] || die "create unique backup directory"
+  printf 'bk=%s\n' "$BK" >> "$LOCKDIR/owner" || die "cannot record the backup in the installer guard"
+  : > "$BK/audio-only" || die "mark the backup as audio-only"
+  printf '%s\n' "$BUILD" > "$BK/macos-build" || die "record backup macOS build"
+  [ ! -e "$EXT/NMXAudio.kext" ] || backup_copy NMXAudio ditto "$EXT/NMXAudio.kext" "$BK/NMXAudio.kext"
+  [ ! -f "$KC" ] || backup_copy "kernel collection" cp -p "$KC" "$BK/AuxiliaryKernelExtensions.kc"
+  INSTALLING=1; : > "$LOCKDIR/installing"
+  rm -rf "$EXT/NMXAudio.kext" && ditto "$HERE/Library/Extensions/NMXAudio.kext" "$EXT/NMXAudio.kext" || die "copy NMXAudio (restore from $BK)"
+  chown -R root:wheel "$EXT/NMXAudio.kext" && chmod -R 755 "$EXT/NMXAudio.kext" || die "permissions for NMXAudio"
+  NEWKC="$KC.nullmoth-install-new"; rm -f "$NEWKC"
+  kmutil create -n aux --volume-root / ${KARG[@]+"${KARG[@]}"} -B $KB -S $KS --repository "$EXT" -A "$NEWKC" -z >"$T/kmutil2.log" 2>&1 \
+    || die "live kernel collection build failed (restore from $BK)"
+  [ -s "$NEWKC" ] || die "live kernel collection build produced no output (restore from $BK)"
+  kmutil inspect -a x86_64 -A "$NEWKC" 2>/dev/null | grep -oE 'com\.nullmoth\.NMXAudio' | grep -Fxq com.nullmoth.NMXAudio \
+    || die "the audio driver is not in the new kernel collection (restore from $BK)"
+  mv -f "$NEWKC" "$KC" || die "cannot publish the new kernel collection (restore from $BK)"
+  INSTALLING=0
+  rm -rf "$T"
+  ok "installed"
+  echo "Audio: the audio driver is installed. Restart to load it. To undo, run uninstall.sh (it removes NMXAudio with the rest)."
+  exit 0
+fi
+# <<< audio-only
 
 primary_bundle_id() {
  if [ "$1" = NVPrimarySelector ]; then echo org.hackintosh.experimental.NVPrimarySelector
@@ -311,6 +401,10 @@ fi
 # silently leave Ada without a hardware encoder and Safari on the wrong decoder, so the install stops before it changes anything.
 [ -f "$HERE/Library/GPUBundles/NVMTLDriver.bundle/Contents/MacOS/libnvencvt.dylib" ] || \
   die "this package has no libnvencvt.dylib in NVMTLDriver.bundle (the video codecs); rebuild it with package/stage_nvencvt.sh"
+# A plugin built without NVMTL_RELEASE reads request files in /tmp and writes frame dumps there. Refuse it before anything changes.
+PLUGBIN="$HERE/Library/GPUBundles/NVMTLDriver.bundle/Contents/MacOS/NVMTLDriver"
+{ [ -f "$PLUGBIN" ] && LC_ALL=C grep -aq 'NVMTL_FLAVOR=release' "$PLUGBIN" && ! LC_ALL=C grep -aq 'NVMTL_FLAVOR=dev' "$PLUGBIN"; } || \
+  die "the graphics plugin in this package is not a release build (no NVMTL_FLAVOR=release marker); rebuild the package with build/build_plugin_release.sh"
 # kmutil builds the auxiliary collection from every kext in /Library/Extensions, so one that names a dependency this
 # macOS lacks stops the build for all of them. 2.5.3 report: a Realtek USB Wi-Fi kext (RtWlanU1827) needed
 # com.apple.iokit.IOUSBFamily, which macOS 15 no longer has, and the stop said only "test kernel collection build
@@ -346,6 +440,15 @@ for k in $KEXTS; do printf '%s\n' "$INS" | grep -oE '(com\.nullmoth\.[A-Za-z0-9]
 ok "test collection holds all four kexts"
 [ "${CHECK:-0}" = 1 ] && { rm -rf "$T"; echo; echo "CHECK PASS (nothing changed)"; exit 0; }
 
+# /Library/GPUBundles and /Library/KernelCollections belong to macOS's kext management (rootless.conf), so with SIP's
+# filesystem protection on every copy below fails with "Operation not permitted", half-way through. The driver cannot
+# load in that state either. Stop here, before anything is touched (uninstall.sh makes the same check).
+SIPS=$(csrutil status 2>/dev/null)
+if printf '%s\n' "$SIPS" | grep -q 'status: enabled\.' || printf '%s\n' "$SIPS" | grep -q 'Filesystem Protections: enabled'; then
+  rm -rf "$T"
+  die "System Integrity Protection is protecting the driver's folders on this start, so nothing can be installed. The driver needs csr-active-config 0x0A43 in OpenCore's config.plist (the 1401 app sets it); restart once so OpenCore applies it, then install again. Nothing was changed."
+fi
+
 # The GPU firmware is NVIDIA's and is not part of this download: it is read from NVIDIA's own driver package, or reused
 # from an earlier install when it still matches its pinned SHA-256 (package/fw_fetch.sh). A package that does carry it
 # (Users/Shared/nvfw, e.g. a stick prepared by the 1401 app) is used as it is. This happens before anything is changed,
@@ -366,7 +469,7 @@ printf '%s\n' "$BUILD" > "$BK/macos-build" || die "record backup macOS build"
 [ "$PRIMARY" != 1 ] || touch "$BK/primary-selector-used" || die "record primary selector backup"
 # ditto, not cp -Rp: cp re-applies file flags through symlinks and stopped on nvmtl/libvulkan.dylib with "chflags: Too
 # many levels of symbolic links" (Mac 1.10 logs 10-10, 2 uploads); ditto keeps links, flags and xattrs, as the restore does.
-for k in $KEXTS; do [ ! -e "$EXT/$k.kext" ] || backup_copy "$k" ditto "$EXT/$k.kext" "$BK/$k.kext"; done
+for k in $KEXTS NMTrustList; do [ ! -e "$EXT/$k.kext" ] || backup_copy "$k" ditto "$EXT/$k.kext" "$BK/$k.kext"; done
 for b in NVMTLDriver.bundle NVIDIAShared.bundle nvmtl nvmtl-allow.txt; do [ ! -e "$GB/$b" ] || backup_copy "$b" ditto "$GB/$b" "$BK/$b"; done
 [ ! -f "$KC" ] || backup_copy "kernel collection" cp -p "$KC" "$BK/AuxiliaryKernelExtensions.kc"
 [ ! -d /Library/NullMoth/kexts ] || backup_copy "cached accelerators" ditto /Library/NullMoth/kexts "$BK/kexts"
@@ -442,6 +545,15 @@ fi
 if [ -d "$EXT/NMXGPU.kext" ] && [ -d /Library/NullMoth/gpu-userland ]; then
   ditto /Library/NullMoth/gpu-userland "$GB/nvmtl" || die "copy the AMD/Intel Vulkan drivers (restore from $BK)"
 fi
+# An NVK built with the nouveau backend (build/build_nvk.sh, NVK_NOUVEAU=1) loads the macOS libdrm weakly from its own folder. A package
+# that carries that libdrm (package/stage_nouveau_libdrm.sh) gets it placed beside NVK, but only when the NVK just installed asks for it:
+# the default NVK never mentions libdrm, and then nothing is copied.
+NVD="$HERE/Library/NullMoth/nouveau/libdrm.2.dylib"
+if [ -f "$NVD" ] && [ ! -L "$NVD" ] && [ -f "$GB/nvmtl/libvulkan_nouveau.dylib" ] \
+   && /usr/bin/otool -l "$GB/nvmtl/libvulkan_nouveau.dylib" | /usr/bin/grep -A2 LC_LOAD_WEAK_DYLIB | /usr/bin/grep -q '@rpath/libdrm.2.dylib'; then
+  rm -f "$GB/nvmtl/libdrm.2.dylib" && cp "$NVD" "$GB/nvmtl/libdrm.2.dylib" || die "copy libdrm.2.dylib beside NVK (restore from $BK)"
+  ok "placed libdrm.2.dylib beside NVK (nouveau backend)"
+fi
 cp "$HERE/Library/GPUBundles/nvmtl-allow.txt" "$GB/" || die "copy bundle allow list"
 ditto "$FWSRC" "$FW" || die "copy firmware"
 chown -R root:wheel "$FW" && chmod -R go-w,a+rX "$FW" || die "firmware permissions"
@@ -494,11 +606,70 @@ for c in $CACHEKEPT; do
 done
 chown -R _windowserver:wheel "$GB/nvmtl/aircache" "$GB/nvmtl/spvcache" || die "shader cache owner"
 chmod 0755 "$GB/nvmtl/aircache" "$GB/nvmtl/spvcache" || die "shared shader cache permissions"
+# The code-signing allow-list for NMTrust (the OpenCore kext that lets macOS keep code signing switched on): the code
+# directory hash of every program file just placed in the plugin's folders, published by a codeless kext built into
+# this same collection. A file not on it is checked by macOS as usual, so the list is rebuilt on every install and update.
+if [ -f "$HERE/Library/NullMoth/NMTrustList.plist" ]; then
+  TL="$T/NMTrustList.kext"; rm -rf "$TL"; mkdir -p "$TL/Contents" && cp "$HERE/Library/NullMoth/NMTrustList.plist" "$TL/Contents/Info.plist" \
+    || die "stage the code-signing allow-list (restore from $BK)"
+  # One entry per library or bundle in the plugin's folders: what WindowServer and Metal apps load. Programs that are
+  # started, not loaded (nvmtl-air-dis), need no entry, and nothing outside these folders is listed: NMTrust trusts a
+  # listed file only inside them. A file that cannot be listed (no x86_64 signature) is left out with a note and macOS
+  # checks it as usual; only the plugin itself is required, since without it the driver cannot load with code signing
+  # on. At most 256 entries (what NMTrust holds).
+  nh=0; plug=0; skipped=0
+  while IFS= read -r f; do
+    case "$(/usr/bin/file -b "$f" 2>/dev/null)" in *Mach-O*"shared library"*|*Mach-O*bundle*) ;; *) continue;; esac
+    h=$(/usr/bin/codesign -dvvv --arch x86_64 "$f" 2>&1 | /usr/bin/awk -F= '/^CDHash=/ && !h {h=$2} END {print h}')
+    case "$h" in *[!0-9a-f]*|'') h="";; esac
+    if [ ${#h} -ne 40 ]; then skipped=$((skipped + 1)); echo "   note: not on the code-signing list (no x86_64 code signature): $f"; continue; fi
+    if [ "$nh" -ge 256 ]; then skipped=$((skipped + 1)); echo "   note: not on the code-signing list (the list is full): $f"; continue; fi
+    /usr/bin/plutil -insert "IOKitPersonalities.NMTrustList.NMTrustCDHashes.$nh" -data "$(printf '%s' "$h" | /usr/bin/xxd -r -p | /usr/bin/base64)" "$TL/Contents/Info.plist" \
+      || die "write the code-signing allow-list (restore from $BK)"
+    nh=$((nh + 1))
+    [ "$f" != "$GB/NVMTLDriver.bundle/Contents/MacOS/NVMTLDriver" ] || plug=1
+  # as installed: these folders also hold the AMD/Intel Vulkan drivers copied in beside NVK (the Safari copy made later
+  # is this same bundle, byte for byte)
+  done < <(/usr/bin/find "$GB/NVMTLDriver.bundle" "$GB/nvmtl" -type f ! -path '*/aircache/*' ! -path '*/spvcache/*' 2>/dev/null | /usr/bin/sort)
+  [ "$plug" = 1 ] || die "the plugin's code signature could not be read for the code-signing allow-list (restore from $BK)"
+  rm -rf "$EXT/NMTrustList.kext" && ditto "$TL" "$EXT/NMTrustList.kext" && chown -R root:wheel "$EXT/NMTrustList.kext" \
+    && chmod -R 755 "$EXT/NMTrustList.kext" || die "place the code-signing allow-list (restore from $BK)"
+  KEXTS="$KEXTS NMTrustList"
+  ok "code-signing allow-list: $nh driver file(s)"
+else
+  # this package carries no list: one left by another version names files that are no longer installed
+  rm -rf "$EXT/NMTrustList.kext" || die "remove the earlier code-signing allow-list (restore from $BK)"
+fi
 NEWKC="$KC.nullmoth-install-new"; rm -f "$NEWKC"
 kmutil create -n aux --volume-root / ${KARG[@]+"${KARG[@]}"} -B $KB -S $KS --repository "$EXT" -A "$NEWKC" -z >"$T/kmutil2.log" 2>&1 || die "live kernel collection build failed (restore from $BK)"
 [ -s "$NEWKC" ] || die "live kernel collection build produced no output (restore from $BK)"
 INS=$(kmutil inspect -a x86_64 -A "$NEWKC" 2>/dev/null) || die "cannot inspect the new kernel collection (restore from $BK)"
 for k in $KEXTS; do printf '%s\n' "$INS" | grep -oE '(com\.nullmoth\.[A-Za-z0-9]+|org\.hackintosh\.experimental\.NVPrimarySelector)' | grep -Fxq "$(primary_bundle_id "$k")" || die "com.nullmoth.$k missing from the new collection (restore from $BK)"; done
+# Another driver's kexts that the collection in place loads must still be in the new one.
+LOST=$(kexts_lost "$KC" "$INS")
+if [ -n "$LOST" ]; then
+  # second build with every kext of the folder named explicitly; used only when it holds everything the first one did
+  PARGS=(); for x in "$EXT"/*.kext; do [ -d "$x" ] && PARGS+=(-p "$x"); done
+  rm -f "$NEWKC.all"
+  if kmutil create -n aux --volume-root / ${KARG[@]+"${KARG[@]}"} -B $KB -S $KS --repository "$EXT" ${PARGS[@]+"${PARGS[@]}"} -A "$NEWKC.all" -z >"$T/kmutil3.log" 2>&1 \
+     && [ -s "$NEWKC.all" ] && INS2=$(kmutil inspect -a x86_64 -A "$NEWKC.all" 2>/dev/null); then
+    all=1; for k in $KEXTS; do printf '%s\n' "$INS2" | grep -Fwq -- "$(primary_bundle_id "$k")" || all=0; done
+    if [ "$all" = 1 ] && [ "$(kexts_lost "$KC" "$INS2" | wc -l | tr -d ' ')" -lt "$(printf '%s\n' "$LOST" | wc -l | tr -d ' ')" ]; then
+      mv -f "$NEWKC.all" "$NEWKC" || die "cannot keep the complete kernel collection (restore from $BK)"; INS=$INS2
+    fi
+  fi
+  rm -f "$NEWKC.all"
+  while IFS= read -r x; do
+    [ -n "$x" ] || continue
+    id=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$x/Contents/Info.plist" 2>/dev/null)
+    case "$id" in
+      com.apple.*) die "the new kernel collection would leave out $(basename "$x") ($id), another graphics driver this Mac loads now; nothing was published (restore from $BK)";;
+      *) echo "   note: macOS left $(basename "$x") ($id) out of the kernel collection; it was in the previous one";;
+    esac
+  done <<LOSTEOF
+$(kexts_lost "$KC" "$INS")
+LOSTEOF
+fi
 mv -f "$NEWKC" "$KC" || die "cannot publish the new kernel collection (restore from $BK)"
 INSTALLING=0
 rm -rf "$T"
@@ -727,6 +898,8 @@ for a in nvfb=1 nvaccel=1; do case " $ba " in *" $a "*) ;; *) echo "   NOTE: boo
 # binary, but mapped file is not"), reaches the desktop with no Metal device and asserts "Failed to create MetalDevice".
 # Two reports had boot-args with nvfb/nvaccel but neither AMFI argument.
 amfi_note() {
+  # with NMTrust in place in the running kernel the arguments are not needed (code signing is on by the user's choice)
+  [ "$(sysctl -n debug.nmtrust_routed 2>/dev/null)" != 2 ] || return 0
   case " $1 " in *" amfi_get_out_of_my_way="*|*" amfi="*) ;;
     *) echo "   NOTE: boot-args lack 'amfi_get_out_of_my_way=0x1 amfi=0x80' — without them WindowServer refuses the NVIDIA Metal plugin and the desktop has no Metal device; add them in your OpenCore config.plist, or let the 1401 Mac app set OpenCore up";;
   esac
@@ -767,6 +940,26 @@ elif [ -f "$HERE/dlss_fetch.sh" ]; then
   fi
 fi
 
+# Local AI: Hackintosh-cuda by GeekAudio (llama.cpp through CUDA over NVK), bundled with his permission.
+# The package is covered by SHA256SUMS like every other file; ai_install.sh checks its pinned SHA-256 again and
+# stages it under /Library/NullMoth/ai. Only staged here (--stage-only), on an update too: the per-user step unpacks
+# the package and runs its own installer and a GPU test, and during this install the kernel still runs the previous
+# kexts under the new NVK and plugin. A hang or fault there would block the root install with no time limit, and an app
+# capturing this run would never reach its own post-install steps. The user runs it after the restart, on the new
+# driver. A failure here never undoes the driver install. NULLMOTH_AI=0 skips it.
+if [ -f "$HERE/ai_install.sh" ] && [ -f "$HERE/ai/Hackintosh-cuda-v3.3.0.zip" ]; then
+  if [ "${NULLMOTH_AI:-1}" = 0 ]; then
+    echo "   Local AI skipped (NULLMOTH_AI=0)."
+  else
+    step "Local AI (Hackintosh-cuda by GeekAudio)"
+    if /bin/bash "$HERE/ai_install.sh" --stage-only; then
+      echo "   Local AI is staged. After the restart, run: /Library/NullMoth/ai/ai_install.sh"
+    else
+      echo "   NOTE: Local AI is not staged; the driver itself is installed."
+    fi
+  fi
+fi
+
 # Optional, off by default: a copy of the driver bundle where Safari's sandboxed graphics process looks for GPU bundles
 # (WebGL in Safari). Run only from the checked root-owned copy; a failure never undoes the driver install.
 if [ "${NULLMOTH_SAFARI_GPU_COPY:-0}" = 1 ]; then
@@ -794,7 +987,8 @@ fi
 
 echo; echo "Done. Reboot now: sudo shutdown -r now"
 [ -z "$AUDIO_NOTE" ] || echo "Audio: $AUDIO_NOTE."
-if [ "$ALLOWED" = "$(echo $KEXTS | wc -w | tr -d ' ')" ]; then
+# NMTrustList is a codeless list, added after the approval count was taken: it is not counted on either side
+if [ "$ALLOWED" = "$(for k in $KEXTS; do [ "$k" = NMTrustList ] || echo "$k"; done | wc -l | tr -d ' ')" ]; then
   echo "This is an update of extensions you already allowed: one restart is enough. macOS may show a notice that they were"
   echo "updated; the new driver loads on this restart without allowing them again."
 else

@@ -21,7 +21,7 @@ def arm(name, ok, detail=""):
     fails += not ok
 
 
-HARNESS = '#include <fcntl.h>\n#include <stdio.h>\n#include <string.h>\n#include <unistd.h>\n' + lifted + r'''
+HARNESS = '#include <fcntl.h>\n#include <stdio.h>\n#include <string.h>\n#include <unistd.h>\n#include <sys/stat.h>\n' + lifted + r'''
 int main(int argc, char **argv) {
     FILE *f = !strcmp(argv[1], "plain") ? fopen(argv[2], argv[3]) : nvmtl_rel_fopen(argv[2], argv[3]);
     if (!f) { puts("refused"); return 0; }
@@ -45,6 +45,13 @@ with tempfile.TemporaryDirectory() as d:
     arm("an ordinary log file is created and appended to", run("rel", log, "a") == "opened" and run("rel", log, "a") == "opened" and log.read_text() == "line\nline\n")
     arm("reading is unchanged (a link may be read)", run("rel", link, "r") == "opened")
     arm("a developer request path stays refused in a release build", run("rel", "/tmp/nvmtl-dump-request", "a") == "refused")
+    # O_NOFOLLOW does not see a hard link: a second name for a file is refused before a byte is written or truncated
+    other = d / "other"; other.write_text("keep\n"); hard = d / "hard.log"; hard.hardlink_to(other)
+    arm("an append through a planted hard link is refused and the file is untouched", run("rel", hard, "a") == "refused" and other.read_text() == "keep\n")
+    arm("a truncating write through a planted hard link is refused and nothing is truncated", run("rel", hard, "w") == "refused" and other.read_text() == "keep\n")
+    arm("control: plain fopen writes through the hard link", run("plain", hard, "a") == "opened" and other.read_text() == "keep\nline\n")
+    w = d / "fault.txt"; w.write_text("old old old\n")
+    arm("a truncating write to this user's own file still replaces it", run("rel", w, "w") == "opened" and w.read_text() == "line\n")
 dl = (R / "plugin/nvmtl_dlss.c").read_text()
 arm("the DLSS trace file is opened without following a link", "O_NOFOLLOW" in dl and 'g_trf = fopen(path, "a")' not in dl)
 nd = (R / "nvk/nvk-diag-nofollow.patch").read_text()

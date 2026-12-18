@@ -1,0 +1,42 @@
+#!/bin/bash
+# Part of the Local AI package: Hackintosh-cuda by GeekAudio (https://github.com/GeekAudio/Hackintosh-cuda),
+# bundled in the NullMoth driver with his permission. This script was added by NullMoth on top of his launcher.
+# Same environment as llama-infer; runs the speculative-decoding tool.
+set -euo pipefail
+
+root=$(cd "$(dirname "$0")" && pwd -P)
+renderer_override=${CUDA_VK_ICD_LIBRARY:-}
+if [[ -n $renderer_override && ( $renderer_override != /* || ! -f $renderer_override ) ]]; then
+    printf 'CUDA_VK_ICD_LIBRARY must name an existing NVK dylib by absolute path.\n' >&2
+    exit 1
+fi
+unset DYLD_FALLBACK_LIBRARY_PATH DYLD_INSERT_LIBRARIES GGML_BACKEND_PATH
+export DYLD_LIBRARY_PATH="$root/bin"
+export GGML_CUDA_PDL=0
+export NVK_CUDA_VA_GUARD_RANGE="${NVK_CUDA_VA_GUARD_RANGE:-0x200000000:0x1000000000}"
+if [[ -d $root/targets ]]; then
+    source "$root/select-target.sh"
+    select_inference_target "$root" "$renderer_override"
+    export CUDA_VK_ICD_LIBRARY="$INFERENCE_RENDERER"
+    export DYLD_LIBRARY_PATH="$INFERENCE_PROFILE/bin:$root/bin"
+    export GGML_BACKEND_PATH="$INFERENCE_PROFILE/bin/libggml-cuda.so"
+    # sm_120: let llama.cpp size MMQ tiles for the 99 KiB opt-in the NVK compute path configures
+    # (validated on RTX 5060: full test-backend-ops sweep passes with it). Set it to 0 to keep the Vulkan limit.
+    if [[ ${INFERENCE_PROFILE##*/} == sm_120 ]]; then
+        export NVK_CUDA_SHARED_OPTIN="${NVK_CUDA_SHARED_OPTIN:-101376}"
+    fi
+fi
+# Speculative decoding: a small drafter proposes a block of tokens and the
+# model checks them in one pass. Output is the model's own greedy output.
+# Usage: llama-infer-fast -m Qwen3-8B-Q4_K_M.gguf -md Qwen3-8B-DSpark-Q4_0.gguf -f prompt.txt [-n N]
+# Defaults below can be overridden by passing the same option again.
+# Without -md (any model that has no matching drafter) only n-gram lookup runs.
+spec=(-ngl 99 --spec-type ngram-mod)
+for arg in "$@"; do
+    case $arg in
+        -md|--model-draft|--spec-draft-model)
+            spec=(-devd CUDA0 -ngl 99 -ngld 99 --spec-type draft-dspark,ngram-mod --spec-draft-n-max 7) ;;
+    esac
+done
+exec "$root/bin/llama-speculative" -dev CUDA0 -fa on "${spec[@]}" \
+    -c 4096 -b 2048 -ub 512 --temp 0 "$@"

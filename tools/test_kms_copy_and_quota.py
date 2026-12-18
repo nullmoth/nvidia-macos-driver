@@ -81,15 +81,10 @@ if q:
     check("the reserve leaves most of the table to ordinary apps", q[1] <= 32768 // 4, f"{q[1]}")
 
 
-def old(path):
-    r = subprocess.run(["git", "-C", str(root), "show", f"v1.15.0:{path}"], capture_output=True, text=True)
-    if r.returncode:
-        sys.exit(f"could not read {path} at v1.15.0 - negative control is UNKNOWN, not clean")
-    return r.stdout
-
-
-okms, onvrm = old("kexts/NVRM/os-nvkms-xnu.cpp"), old("kexts/NVRM/NVRM.cpp")
-check("negative control: 1.15.0 memcpys a top-bit address in nvkms_copyin", not copies_safe(okms))
-check("negative control: 1.15.0 dispatches selector 4 to sKms", not kms_unreachable(onvrm) and selectors(onvrm)[4] == "sKms")
-check("negative control: 1.15.0 has no client quota", quota(onvrm) is None)
+# (the commit before the fix is no longer in the history, so the control is today's source with the fix taken out: copies without the top-bit refusal, selector 4 dispatched again, no quota)
+okms = kms.replace("if (uaddr >> 63) return -14;", "")
+onvrm = nvrm.replace("{ sRetired,", "{ sKms,", 1).replace("kNvClientsPerPid = ", "kNvClientsPerPidOld = ")
+check("negative control: copies without the top-bit refusal are caught", not copies_safe(okms))
+check("negative control: selector 4 dispatched to sKms is caught", not kms_unreachable(onvrm) and selectors(onvrm)[4] == "sKms")
+check("negative control: a client table with no quota is caught", quota(onvrm) is None)
 sys.exit(1 if fails else 0)

@@ -14,6 +14,7 @@
 #import <objc/runtime.h>
 #import <objc/message.h>
 #import <mach/mach.h>
+#include <dirent.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -54,6 +55,13 @@ static char g_app_edit_ps_key;
 #ifndef NVMTL_RELEASE
 #define NVMTL_RELEASE 0
 #endif
+// A string the package build and install.sh look for, so a plugin built without NVMTL_RELEASE (it reads request files in
+// /tmp and writes frame dumps there) is refused before it can ship or be installed.
+#if NVMTL_RELEASE
+__attribute__((used)) const char nvmtl_build_flavor[] = "NVMTL_FLAVOR=release";
+#else
+__attribute__((used)) const char nvmtl_build_flavor[] = "NVMTL_FLAVOR=dev";
+#endif
 #if NVMTL_RELEASE
 #include <fcntl.h>
 static inline int nvmtl_rel_devpath(const char *p) {
@@ -62,12 +70,18 @@ static inline int nvmtl_rel_devpath(const char *p) {
 static inline int nvmtl_rel_access(const char *p, int m) { return nvmtl_rel_devpath(p) ? -1 : access(p, m); }
 // Files a release plugin writes (a log a process opted into, a report) are created without following a link: the default
 // log is a fixed name in a folder every user can write, where a link planted by someone else would send this process's
-// writes into any file its user can write. Reads are unchanged.
+// writes into any file its user can write. O_NOFOLLOW does not see a hard link, and a file another account made there
+// first is appended to as it is (that account then reads this process's log), so what was opened must be a plain file
+// with one name that this process's user owns; anything else is closed before a byte is written. Reads are unchanged.
 static inline FILE *nvmtl_rel_fopen(const char *p, const char *m) {
     if (nvmtl_rel_devpath(p)) return NULL;
     if (m[0] != 'a' && m[0] != 'w') return fopen(p, m);
-    const int fd = open(p, O_WRONLY | O_CREAT | O_NOFOLLOW | O_CLOEXEC | (m[0] == 'a' ? O_APPEND : O_TRUNC), 0644);
+    // no O_TRUNC here: a file that fails the check below must keep its bytes; it is truncated only once it passed
+    const int fd = open(p, O_WRONLY | O_CREAT | O_NOFOLLOW | O_CLOEXEC | (m[0] == 'a' ? O_APPEND : 0), 0644);
     if (fd < 0) return NULL;
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_nlink != 1 || st.st_uid != geteuid()
+        || (m[0] == 'w' && ftruncate(fd, 0) != 0)) { close(fd); return NULL; }
     FILE *f = fdopen(fd, m[0] == 'a' ? "a" : "w");
     if (!f) close(fd);
     return f;
@@ -140,6 +154,30 @@ const char *nvmtl_log_path(void) {
     }
     return path;
 }
+// NVMTL_LOGF_BEGIN: the one writer of the plugin log. A multi-line writer holds the lock between begin and end so its lines
+// stay together; a failed open leaves the lock free and returns NULL (callers stay silent, as they always did).
+static pthread_mutex_t g_logf_lock = PTHREAD_MUTEX_INITIALIZER;   // not recursive: nothing may log through nvlog between begin and end
+FILE *nvmtl_log_begin(void) {
+    pthread_mutex_lock(&g_logf_lock);
+    FILE *f = fopen(nvmtl_log_path(), "a");
+    if (!f) pthread_mutex_unlock(&g_logf_lock);
+    return f;
+}
+void nvmtl_log_end(FILE *f) {
+    if (!f) return;
+    fclose(f);
+    pthread_mutex_unlock(&g_logf_lock);
+}
+// The format check rides on the first declaration: nvmtl_vk.h is imported after this definition, and clang ignores an
+// attribute added after a definition (-Wignored-attributes, a warning the plugin build refuses).
+void nvmtl_logf(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+void nvmtl_logf(const char *fmt, ...) {
+    FILE *f = nvmtl_log_begin();
+    if (!f) return;
+    va_list a; va_start(a, fmt); vfprintf(f, fmt, a); va_end(a);
+    nvmtl_log_end(f);
+}
+// NVMTL_LOGF_END
 static void nvlog_line(const char *t);
 void nvlog(const char *fmt, ...) {
     uint64_t rep; if (nvlog_dropped(fmt, &rep)) return;
@@ -162,7 +200,7 @@ static void nvlog_line(const char *t) {
 #else
     syslog(LOG_NOTICE, "NVMTL: %s", t);
 #endif
-    FILE *f = fopen(nvmtl_log_path(), "a"); if (f) { fprintf(f, "pid %d NVMTL: %s\n", getpid(), t); fclose(f); }
+    nvmtl_logf("pid %d NVMTL: %s\n", getpid(), t);
 }
 
 #define NVMTL_OOM_STREAK      32
@@ -612,58 +650,86 @@ static void nvmtl_nvenc_hevc_register(void)
     });
 }
 // ANGLE refuses Metal on NVIDIA (disableMetalOnNvidia), and Chromium on macOS has no other GL backend, so without this
-// the GPU process exits at start-up and the app draws everything on the CPU. Chrome, Chromium, Brave, Edge and Discord
-// get it by default, and so do Electron apps (matched by name or by the Electron framework in the bundle): without it their GPU
-// process draws through ANGLE's OpenGL path and Apple's OpenGL layer, which keeps the GPU process main thread busy.
-// NVMTL_ANGLE_METAL=0 turns the rule off in every process. An existing
-// ANGLE override is kept; no sandbox setting is changed.
-// Matched three ways: by process name, by the frameworks in the app bundle, and by ANGLE's own libraries
-// (libGLESv2.dylib, libEGL.dylib) already loaded in the process. The loaded-library check covers Chromium-based apps
-// whose names and bundles the first two miss (Vivaldi, Opera, Arc and other CEF hosts). It is an addition, not a
-// replacement: a process that creates its Metal device before ANGLE is loaded is still matched by the first two.
-static bool nvmtl_angle_chrome_family(void)
+// the GPU process exits at start-up and the app draws everything on the CPU. The rule is on in any app built on
+// Chromium (browsers, Electron apps, CEF hosts) and any app that ships ANGLE itself, found by what the bundle holds,
+// with no list of names to keep up to date.
+// NVMTL_ANGLE_METAL=1 turns it on in a process this does not find, =0 turns it off everywhere. An existing ANGLE
+// override is kept; no sandbox setting is changed.
+static bool nvmtl_dir_has_name_ending(const char *dir, const char *ending)
 {
-    const char *me = getprogname();
-    if (!me) return false;
-
-    // 1. By process name. "Helper" and "Edge" alone also match unrelated apps (every app's own helper tools,
-    // "EdgeView"), so Edge is matched by its full name and helpers through the framework check below.
-    if (strstr(me, "Chrome") != NULL ||
-        strstr(me, "Chromium") != NULL ||
-        strstr(me, "Electron") != NULL ||
-        strstr(me, "Brave") != NULL ||
-        strncmp(me, "Microsoft Edge", 14) == 0 ||
-        strstr(me, "Discord") != NULL) {
-        return true;
+    DIR *d = opendir(dir);
+    if (!d) return false;
+    const size_t m = strlen(ending);
+    bool found = false;
+    struct dirent *e;
+    while (!found && (e = readdir(d)) != NULL) {
+        const size_t n = strlen(e->d_name);
+        found = n > m && strcmp(e->d_name + n - m, ending) == 0;
     }
-
-    // 2. By the frameworks the app bundle ships.
-    char path[PATH_MAX];
-    if (proc_pidpath(getpid(), path, sizeof(path)) > 0) {
-        char app_path[PATH_MAX];
-        strlcpy(app_path, path, sizeof(app_path));
-
-        char *p = strstr(app_path, ".app");
-        if (p != NULL) {
-            *(p + 4) = '\0'; // Truncate to the root directory of .app
-
-            char check_buf[PATH_MAX];
-
-            snprintf(check_buf, sizeof(check_buf), "%s/Contents/Frameworks/libEGL.dylib", app_path);
-            if (access(check_buf, F_OK) == 0) return true;
-
-            snprintf(check_buf, sizeof(check_buf), "%s/Contents/Frameworks/Chromium Embedded Framework.framework", app_path);
-            if (access(check_buf, F_OK) == 0) return true;
-
-            snprintf(check_buf, sizeof(check_buf), "%s/Contents/Frameworks/Electron Framework.framework", app_path);
-            if (access(check_buf, F_OK) == 0) return true;
-
-            snprintf(check_buf, sizeof(check_buf), "%s/Contents/Frameworks/libffmpeg.dylib", app_path);
-            if (access(check_buf, F_OK) == 0) return true;
+    closedir(d);
+    return found;
+}
+// Two things mark an app that draws through ANGLE. Chromium runs its GPU work in a helper app named "<name> Helper
+// (GPU).app", which every Chromium-based app ships whether or not ANGLE is a separate file (Chrome, Edge and Opera link
+// it into their framework). An app that uses ANGLE on its own ships libGLESv2.dylib.
+static bool nvmtl_dir_marks_angle(const char *dir, const char *helpers, const char *libraries)
+{
+    char p[PATH_MAX];
+    snprintf(p, sizeof p, "%s/%s", dir, helpers);
+    if (nvmtl_dir_has_name_ending(p, " (GPU).app")) return true;
+    snprintf(p, sizeof p, "%s/%s/libGLESv2.dylib", dir, libraries);
+    return access(p, F_OK) == 0;
+}
+// A framework keeps them in Helpers and Libraries, either at its top or under Versions/<any>: Electron and CEF use
+// Versions/A, Chrome and the browsers built from it name the folder after the browser's version.
+static bool nvmtl_framework_marks_angle(const char *framework)
+{
+    if (nvmtl_dir_marks_angle(framework, "Helpers", "Libraries")) return true;
+    char p[PATH_MAX];
+    snprintf(p, sizeof p, "%s/Versions", framework);
+    DIR *d = opendir(p);
+    if (!d) return false;
+    bool found = false;
+    struct dirent *e;
+    while (!found && (e = readdir(d)) != NULL) {
+        if (e->d_name[0] == '.') continue;
+        snprintf(p, sizeof p, "%s/Versions/%s", framework, e->d_name);
+        found = nvmtl_dir_marks_angle(p, "Helpers", "Libraries");
+    }
+    closedir(d);
+    return found;
+}
+static bool nvmtl_app_uses_angle(void)
+{
+    // 1. In the app bundle. A helper process lives in a bundle nested inside the app, so the outermost .app is the one
+    // to look in. This is what matters at start-up: the Metal device is often made before ANGLE is loaded.
+    char app[PATH_MAX];
+    if (proc_pidpath(getpid(), app, sizeof app) > 0) {
+        char *end = strstr(app, ".app/");
+        if (end != NULL) {
+            end[4] = '\0';
+            char p[PATH_MAX];
+            // Electron and CEF apps keep the helper apps, and sometimes ANGLE, directly in Contents/Frameworks.
+            snprintf(p, sizeof p, "%s/Contents", app);
+            if (nvmtl_dir_marks_angle(p, "Frameworks", "Frameworks")) return true;
+            snprintf(p, sizeof p, "%s/Contents/Frameworks", app);
+            DIR *d = opendir(p);
+            if (d) {
+                bool found = false;
+                struct dirent *e;
+                while (!found && (e = readdir(d)) != NULL) {
+                    size_t n = strlen(e->d_name);
+                    if (n <= 10 || strcmp(e->d_name + n - 10, ".framework") != 0) continue;
+                    snprintf(p, sizeof p, "%s/Contents/Frameworks/%s", app, e->d_name);
+                    found = nvmtl_framework_marks_angle(p);
+                }
+                closedir(d);
+                if (found) return true;
+            }
         }
     }
 
-    // 3. By ANGLE's libraries in the process.
+    // 2. Already loaded in the process, wherever it came from.
     const uint32_t n = _dyld_image_count();
     for (uint32_t i = 0; i < n; i++) {
         const char *img = _dyld_get_image_name(i);
@@ -679,14 +745,14 @@ __attribute__((constructor)) static void nvmtl_angle_allow_nvidia(void)
     const char *opt = getenv("NVMTL_ANGLE_METAL");
     if (opt && !strcmp(opt, "0")) return;
     const char *me = getprogname();
-    if (!(opt && !strcmp(opt, "1")) && !nvmtl_angle_chrome_family()) return;
+    if (!(opt && !strcmp(opt, "1")) && !nvmtl_app_uses_angle()) return;
     const char *key = "ANGLE_FEATURE_OVERRIDES_DISABLED", *rule = "disableMetalOnNvidia";
     const char *cur = getenv(key);
     if (cur && strstr(cur, rule)) return;
     // One line per process, outside nvlog's release failure filter: a field report must show whether the rule was
     // active in this process.
     syslog(LOG_NOTICE, "NullMoth: angle: Metal allowed in %s (%s; NVMTL_ANGLE_METAL=0 disables)", me ? me : "?",
-           (opt && !strcmp(opt, "1")) ? "NVMTL_ANGLE_METAL=1" : "Chrome family");
+           (opt && !strcmp(opt, "1")) ? "NVMTL_ANGLE_METAL=1" : "Chromium or ANGLE in the app");
     char v[1024];
     if (cur && *cur) snprintf(v, sizeof v, "%s:%s", cur, rule); else snprintf(v, sizeof v, "%s", rule);
     setenv(key, v, 1);
@@ -1583,8 +1649,10 @@ static int nvmtl_ic_get(IOSurfaceRef surf, size_t need, nvk_buffer *out)
     os_unfair_lock_unlock(&g_ic_lock);
     if (hit) return 0;
     if (nvmtl_vk_surface_vram(sid, 0, need, out)) return -1;
-    static _Atomic uint64_t next = 1;
-    const uint64_t cookie = ((uint64_t)getpid() << 32) | (atomic_fetch_add(&next, 1) & 0xffffffffu);
+    // Random, not a counter: every process holding the surface can set this value, so a guessable cookie (it was pid<<32 |
+    // a counter) let one put it on a new surface that reused a freed surface's id and be handed the old surface's import.
+    uint64_t cookie = 0;
+    while (!cookie) arc4random_buf(&cookie, sizeof cookie);
     CFNumberRef cn = CFNumberCreate(NULL, kCFNumberSInt64Type, &cookie); IOSurfaceSetValue(surf, nvmtl_ic_key(), cn); CFRelease(cn);
     unsigned char evicted[NVMTL_IC_PAYLOAD]; uintptr_t evicted_id = 0;
     os_unfair_lock_lock(&g_ic_lock);
@@ -2719,11 +2787,11 @@ static void nvmtl_log_compute_descriptor(MTLComputePipelineDescriptor *d) {
     //    function - the latter reaches the relink below with nil linked functions, so its handles can
     //    never resolve. rgs_reference_wavefront_trace asks for 8 handles and gets nil on exactly that path.
     {
-        FILE *lg = fopen(nvmtl_log_path(), "a");
+        FILE *lg = nvmtl_log_begin();
         if (lg) {
             fprintf(lg, "pid %d NVMTL: computePipelineFromFunction: \"%s\" needsLink=%s\n", getpid(),
                     f ? f->_fname.UTF8String : "(nil)", (f && f->_needsLink) ? "YES" : "no");
-            fclose(lg);
+            nvmtl_log_end(lg);
         }
     }
     if (f && f->_needsLink) { NSError *le = nil; id<MTLFunction> lk = nvmtl_link_stage(fn, nil, nil, &le); if (!lk) { if (err) *err = le; return nil; } f = (NVMTLFunction *)lk; fn = lk; }

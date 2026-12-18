@@ -56,12 +56,8 @@ check('a seal that goes on recording keeps holding what the binding tables still
 fin = method(eventsync, '- (void)nvmtlFinishExecution:')
 check('a finished command buffer clears the setBytes cache', fin is not None and 'memset(_g79BRing, 0, sizeof _g79BRing)' in fin)
 
-old = subprocess.run(['git', '-C', str(root), 'show', 'v1.15.0:plugin/NVMTLEventSync.m'], capture_output=True, text=True)
-if old.returncode:
-    sys.exit('could not read NVMTLEventSync.m at v1.15.0 - negative control is UNKNOWN, not clean')
-if old.stdout == eventsync:
-    print('note: v1.15.0 already holds this change - the negative control compares it with itself')
-ro = seal_clears(old.stdout)
-check('negative control: the v1.15.0 seal leaves the cache pointing at chunks it handed away',
+# (the commit before the fix is no longer in the history, so the control is today's source with the fix taken out: the seal without its memset)
+ro = seal_clears(eventsync.replace(seal, seal.replace('memset(_g79BRing, 0, sizeof _g79BRing)', '(void)0')))
+check('negative control: a seal without the memset leaves the cache pointing at chunks it handed away',
       ro is not None and ro[0] and not ro[1])
 sys.exit(1 if fails else 0)

@@ -4,6 +4,8 @@
  * SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
  */
 
+#include <mach/mach.h>
+#include <mach/vm_map.h>
 #import <QuartzCore/QuartzCore.h>
 #include "nvmtl_format_twin.h"
 #import <Foundation/Foundation.h>
@@ -80,18 +82,20 @@ static void nvmtl_buffer_sync_in(NVMTLBuffer *b);
 static void nvmtl_buffer_sync_out(NVMTLBuffer *b);
 static void nvbt(const char *tag, int *count, int max) {
     if (*count >= max) return; (*count)++;
-    extern const char *nvmtl_log_path(void);
-    FILE *f = fopen(nvmtl_log_path(), "a"); if (!f) return;
-    NSArray *syms = [NSThread callStackSymbols];
+    NSArray *syms = [NSThread callStackSymbols];   // taken before the log lock so a slow symbolication never holds it
+    FILE *f = nvmtl_log_begin(); if (!f) return;
     fprintf(f, "pid %d NVMTL: BT %s #%d (%lu frames)\n", getpid(), tag, *count, (unsigned long)syms.count);
     for (NSUInteger i = 1; i < syms.count && i < 14; i++) fprintf(f, "pid %d NVMTL:    %s\n", getpid(), [syms[i] UTF8String]);
-    fclose(f);
+    nvmtl_log_end(f);
 }
 static int g_bt_status, g_bt_enqueue, g_bt_handler, g_bt_release, g_bt_commit;
 
 #pragma mark - buffer
 static NSArray *nvmtl_vertex_attributes_for(NVMTLFunction *fn);
 #include <os/lock.h>
+#include <malloc/malloc.h>
+#include <dlfcn.h>
+#include <stdatomic.h>
 static os_unfair_lock gManagedLock = OS_UNFAIR_LOCK_INIT;
 static NSHashTable *gManagedDirty;
 static _Atomic int gManagedAny;
@@ -107,6 +111,7 @@ static void nvmtl_res2_note_use(NVMTLTexture *t);
 static uint64_t nvmtl_res2_evict(uint64_t want);
 extern uint64_t (*nvmtl_res2_evict_hook)(uint64_t want);
 #include "nvmtl_env_knobs.h"
+#include "nvmtl_devtmp.h"
 #include "nvmtl_repeat_bind.h"
 #include "nvmtl_late_frames.h"
 #include <IOKit/IOKitLib.h>
@@ -307,6 +312,61 @@ static inline void nvmtl_resref(id o, int d) {
                  nvmtl_res2_note_use(t); }
     else if (v == 0 && __atomic_load_n(&t->_wantOn, __ATOMIC_ACQUIRE)) nvmtl_res2_kick(1);
 }
+// RESSET-GUARD-BEGIN
+// Field diagnostic for the -[NVMTLResSet addObject:] crash (objc_msgSend under -[__NSSetM member:], 31 batches): the set
+// hashes the argument, so a freed or junk argument faults there. Before the first hash of an object this set has not seen
+// lately, the argument must look like a live object: aligned, a heap block (or an image's static object), and its class
+// pointer must point at readable class memory. A failing argument is logged once per call site and NOT added (the
+// draw goes on without the extra retain). A live argument has its class name logged the first time that class is seen, so
+// uploads name the object. The checks cannot see a freed block whose memory is intact (malloc still reports it); they
+// catch the scribbled or unmapped ones. The caller is the return address, reported as the nearest symbol.
+// Takes the raw pointer: an id parameter would be retained by ARC before the checks run, which faults on the very
+// objects being tested for.
+// The class test never enumerates the runtime's class list: objc_getClassList realizes every class in the process, and in
+// Messages that runs a Swift class initializer (StickerKit) on the render-encoder queue, which crashed the app at launch.
+// The class pointer is instead checked to be aligned and to point at readable memory whose own class word (the
+// metaclass) is readable too. That is read with vm_read_overwrite, so a scribbled or unmapped pointer fails the test
+// instead of faulting, and nothing is dereferenced directly.
+static BOOL nvmtl_cls_known(uintptr_t cp) {
+    if (!cp || (cp & 7)) return NO;
+    uintptr_t isa = 0; vm_size_t got = 0;
+    if (vm_read_overwrite(mach_task_self(), (vm_address_t)cp, sizeof isa, (vm_address_t)&isa, &got) != KERN_SUCCESS || got != sizeof isa) return NO;
+    // a class's own isa may carry the runtime's flag bits (non-pointer isa): the metaclass is the masked address
+    // (x86_64 ISA_MASK). Refusing a flagged isa would refuse live objects, and a refused argument loses its retain.
+    isa &= 0x00007ffffffffff8ULL;
+    if (!isa) return NO;
+    uintptr_t meta = 0;
+    if (vm_read_overwrite(mach_task_self(), (vm_address_t)isa, sizeof meta, (vm_address_t)&meta, &got) != KERN_SUCCESS || got != sizeof meta) return NO;
+    return YES;
+}
+static BOOL nvmtl_resset_arg_ok(const void *op, void *ret) {
+    const uintptr_t p = (uintptr_t)op;
+    const char *why = NULL; uintptr_t cp = 0;
+    if ((p & 1) || (p >> 63)) return YES;                       // tagged pointer: no heap block, always a live value
+    // objects and class objects are only guaranteed 8-byte aligned (a class at an address that is 8 mod 16 is real)
+    if (p & 7) why = "misaligned";
+    else if (!malloc_zone_from_ptr((void *)p) && !malloc_size((const void *)p)) {
+        Dl_info di; if (!dladdr((const void *)p, &di)) why = "not a heap block";
+    }
+    if (!why) {
+        static _Atomic(uintptr_t) seen[256]; static _Atomic int named;
+        cp = (uintptr_t)(__bridge void *)object_getClass((__bridge id)op);
+        if (atomic_load_explicit(&seen[(cp >> 4) & 255], memory_order_relaxed) == cp && cp) return YES;
+        if ((cp & 7) || !cp || !nvmtl_cls_known(cp)) why = "class pointer is not a class";
+        else {
+            atomic_store_explicit(&seen[(cp >> 4) & 255], cp, memory_order_relaxed);
+            if (atomic_fetch_add(&named, 1) < 64) nvlog("resset: first %s added (%p)", class_getName((__bridge Class)(void *)cp), (void *)p);
+            return YES;
+        }
+    }
+    static _Atomic int said;
+    if (atomic_fetch_add(&said, 1) < 32) {
+        Dl_info ri = {0}; dladdr(ret, &ri);
+        nvlog("resset: freed arg %p (%s) from %s+%lu proc %s pid %d - not added", (void *)p, why, ri.dli_sname ?: "?",
+              ri.dli_saddr ? (unsigned long)((char *)ret - (char *)ri.dli_saddr) : 0UL, getprogname(), (int)getpid());
+    }
+    return NO;
+}
 // A Metal object is equal only to itself, so the set hashes and compares pointers: NSMutableSet sends -hash and
 // -isEqual: to every object it probes, two message sends per lookup on every bind of every draw (addObject: was the
 // top plugin leaf on a game's render-encoding threads). CFRetain/CFRelease keep the set's ownership unchanged.
@@ -330,8 +390,12 @@ static NSMutableSet *nvmtl_identity_set(NSUInteger cap) {
 // _mru: objects added lately, each in the set until it is removed (the set retains it, so its address cannot be reused
 // while it is listed). Encoders add the same few buffers, pipelines and samplers draw after draw (Apple's GL rebinds its
 // vertex, index and uniform buffers for every draw), and a hit skips the set's hash lookup.
-- (void)addObject:(id)o { if (!o) return; const void *p = (__bridge const void *)o; os_unfair_lock_lock(&_lk);
+- (void)addObject:(__unsafe_unretained id)o { if (!o) return; const void *p = (__bridge const void *)o; os_unfair_lock_lock(&_lk);
     for (unsigned k = 0; k < 8; k++) if (_mru[k] == p) { os_unfair_lock_unlock(&_lk); return; }
+    // Not one of the recent members: check the argument before it is hashed, outside the lock (see the guard above).
+    os_unfair_lock_unlock(&_lk);
+    if (!nvmtl_resset_arg_ok(p, __builtin_return_address(0))) return;
+    os_unfair_lock_lock(&_lk);
     // A malloc_size() test used to sit here, meant to catch a freed resource before -member: calls
     // -hash on it. It cannot: a freed object's block normally stays a valid block in the default zone,
     // so malloc_size returns its old size and the test passes - while a tagged pointer, or any object
@@ -371,6 +435,7 @@ static NSMutableSet *nvmtl_identity_set(NSUInteger cap) {
     return taken; }
 - (void)dealloc { for (id o in _s) nvmtl_resref(o, -1); }
 @end
+// RESSET-GUARD-END
 
 static BOOL nvmtl_purge_eligible(NVMTLTexture *t) {
     return !t->_parent && !t->_viewParent && !t->_backBuf && !t->_heap && !t->_subHeap && !t->_surf && !t->_vramOn && !t->_ownView
@@ -979,6 +1044,13 @@ static NVMTLTexture *nvmtl_texbuf_make(NVMTLBuffer *b, MTLTextureDescriptor *d, 
           st ? "read/write" : "read", (unsigned long)offset, (__bridge void *)t);
     return t;
 }
+// Formats a linear blit can filter that nvmtl_mip_autofill, which averages 8-bit channels on the CPU, leaves out.
+static BOOL nvmtl_mips_after_copy(MTLPixelFormat f) {
+    switch (f) {
+        case MTLPixelFormatR16Float: case MTLPixelFormatRG16Float: case MTLPixelFormatRGBA16Float:
+        case MTLPixelFormatRGB10A2Unorm: case MTLPixelFormatBGR10A2Unorm: case MTLPixelFormatRG11B10Float: return YES;
+        default: return NO; }
+}
 @implementation NVMTLBuffer
 @dynamic sparseBufferTier;
 - (IOSurfaceRef)iosurface { return NULL; }
@@ -993,6 +1065,12 @@ static NVMTLTexture *nvmtl_texbuf_make(NVMTLBuffer *b, MTLTextureDescriptor *d, 
     MTLTextureDescriptor *cd = [d copy]; cd.storageMode = MTLStorageModeShared;
     id<MTLTexture> c = [[self device] newTextureWithDescriptor:cd];
     if (c) [c replaceRegion:MTLRegionMake2D(0, 0, d.width, d.height) mipmapLevel:0 withBytes:(char *)base + offset bytesPerRow:bpr];
+    // The buffer holds level 0 only. replaceRegion fills the smaller levels for 8-bit formats (nvmtl_mip_autofill); the wider
+    // ones are made here, or a minified draw samples empty levels: WindowServer wraps app icons as mipmapped RGBA16Float.
+    if (c && d.mipmapLevelCount > 1 && nvmtl_mips_after_copy(d.pixelFormat)) {
+        NVMTLTexture *t = (NVMTLTexture *)c;
+        if (nvmtl_vk_image_gen_mipmaps(t->_q, [t nvi])) nvlog("newTiledTextureWithDescriptor: mip levels of the %lux%lu copy FAILED", (unsigned long)d.width, (unsigned long)d.height);
+    }
     { static int said; if (!said++) nvlog("newTiledTextureWithDescriptor: linear view refused -> copied texture (%lux%lu bpr %lu; said once)",
                                           (unsigned long)d.width, (unsigned long)d.height, (unsigned long)bpr); }
     return c;
@@ -1231,22 +1309,26 @@ static int nvmtl_trace_on(void) {
     static uint64_t next; static int on;
     uint64_t now = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
     static int cap = 2500;
-    if (now >= next) { next = now + 250000000ull; int was = on; on = access("/tmp/nvmtl-trace-request", F_OK) == 0;
-        g_trace_bigonly = on && access("/tmp/nvmtl-trace-big", F_OK) == 0; if (!g_trace_bigonly) g_trace_mute = 0;
-        if (on && !was) { g_trace_lines = 0; cap = access("/tmp/nvmtl-trace-huge", F_OK) == 0 ? 600000 : access("/tmp/nvmtl-trace-long", F_OK) == 0 ? 20000 : 2500; } }
+    if (now >= next) { next = now + 250000000ull; int was = on; on = access(NVMTL_DEVTMP("/tmp/nvmtl-trace-request"), F_OK) == 0;
+        g_trace_bigonly = on && access(NVMTL_DEVTMP("/tmp/nvmtl-trace-big"), F_OK) == 0; if (!g_trace_bigonly) g_trace_mute = 0;
+        if (on && !was) { g_trace_lines = 0; cap = access(NVMTL_DEVTMP("/tmp/nvmtl-trace-huge"), F_OK) == 0 ? 600000 : access(NVMTL_DEVTMP("/tmp/nvmtl-trace-long"), F_OK) == 0 ? 20000 : 2500; } }
     return on && !g_trace_mute && g_trace_lines < cap;
 }
 static int nvtrace_scope(uint32_t w, uint32_t h) { int was = g_trace_mute; g_trace_mute = 0; (void)nvmtl_trace_on();
     g_trace_mute = g_trace_bigonly && (w < 1000 || h < 100); return was; }
 static void nvtrace_emit(const char *fmt, ...) {
+#if NVMTL_RELEASE
+    (void)fmt; return;   // no trace file exists in a release build: its name is not compiled in
+#else
     if (!nvmtl_trace_on()) return;
-    char p[96]; snprintf(p, sizeof p, "/tmp/nvmtl-trace-%d.txt", (int)getpid());
+    char p[96]; snprintf(p, sizeof p, NVMTL_DEVTMP("/tmp/nvmtl-trace-%d.txt"), (int)getpid());
     int fd = open(p, O_WRONLY | O_CREAT | O_APPEND, 0600);
     if (fd < 0) { static int said; if (!said++) nvlog("G15 trace: cannot open %s (errno %d)", p, errno); return; }
     char b[700]; va_list a; va_start(a, fmt); int n = vsnprintf(b, sizeof b - 1, fmt, a); va_end(a);
     if (n < 0) n = 0; if (n > (int)sizeof b - 2) n = (int)sizeof b - 2;
     b[n++] = '\n'; if (write(fd, b, (size_t)n) != n) { static int said2; if (!said2++) nvlog("G15 trace: short write (errno %d)", errno); }
     close(fd); g_trace_lines++;
+#endif
 }
 static void nvtrace_floats(const char *what, unsigned long idx, unsigned long off, const void *map, int nf) {
     if (!nvmtl_trace_on()) return;
@@ -1297,7 +1379,7 @@ static void nvmtl_surface_in_for_cb(NVMTLCommandBuffer *cb, NVMTLTexture *t) {
 }
 static unsigned nvmtl_surf_id(NVMTLTexture *t) { NVMTLTexture *r = (t && t->_parent) ? t->_parent : t; return (r && r->_surf) ? (unsigned)IOSurfaceGetID(r->_surf) : 0u; }
 static int nvmtl_noseed(void) { static uint64_t next; static int on; uint64_t now = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
-    if (now >= next) { next = now + 250000000ull; int was = on; on = access("/tmp/nvmtl-noseed", F_OK) == 0;
+    if (now >= next) { next = now + 250000000ull; int was = on; on = access(NVMTL_DEVTMP("/tmp/nvmtl-noseed"), F_OK) == 0;
         if (on && !was) nvlog("G17 EXPERIMENT ON: surface-out writes under a read-only lock, the IOSurface seed does not move");
         if (!on && was) nvlog("G17 experiment off: surface-out bumps the seed again"); }
     return on; }
@@ -1315,7 +1397,7 @@ static void nvmtl_frame_dump(const char *tag, const void *base, size_t row, uint
 static void nvmtl_surface_cpu_dump(NVMTLTexture *rt) {
     static uint64_t next; static int on;
     uint64_t now = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
-    if (now >= next) { next = now + 250000000ull; on = access("/tmp/nvmtl-dump-request", F_OK) == 0; }
+    if (now >= next) { next = now + 250000000ull; on = access(NVMTL_DEVTMP("/tmp/nvmtl-dump-request"), F_OK) == 0; }
     if (!on || !rt || !rt->_surf || IOSurfaceGetBytesPerElement(rt->_surf) != 4 || IOSurfaceGetPlaneCount(rt->_surf) > 1) return;
     if (IOSurfaceLock(rt->_surf, kIOSurfaceLockReadOnly, NULL) != kIOReturnSuccess) { static int said; if (!said++) nvlog("G16 cpu dump: IOSurfaceLock failed"); return; }
     char tag[24]; snprintf(tag, sizeof tag, "cpu%u-", (unsigned)IOSurfaceGetID(rt->_surf));
@@ -1331,7 +1413,7 @@ static void nvmtl_surface_cpu_dump(NVMTLTexture *rt) {
       private paths are an OVERRIDE and the documented default stands. */
 static const char *nvmtl_dump_request_path(void) {
     const char *p = getenv("NVMTL_PRIVATE_CAPTURE_REQUEST");
-    return (p && *p) ? p : "/tmp/nvmtl-dump-request";
+    return (p && *p) ? p : NVMTL_DEVTMP("/tmp/nvmtl-dump-request");
 }
 static void nvmtl_frame_dump(const char *tag, const void *base, size_t row, uint32_t w, uint32_t h) {
     const char *request = nvmtl_dump_request_path();
@@ -1362,7 +1444,7 @@ static void nvmtl_frame_dump(const char *tag, const void *base, size_t row, uint
 static void nvmtl_blit_dump(NVMTLTexture *d) {
     nvk_image *i = [d nvi]; if (!i || i->w < 1000 || i->h < 100 || i->bpp != 4) return;
     static uint64_t last; uint64_t now = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
-    if ((last && now - last < 2000000000ull) || access("/tmp/nvmtl-dump-request", F_OK)) return;
+    if ((last && now - last < 2000000000ull) || access(NVMTL_DEVTMP("/tmp/nvmtl-dump-request"), F_OK)) return;
     last = now; size_t row = (size_t)i->w * 4; void *px = malloc(row * i->h);
     if (!px) { nvlog("G17 blit dump: malloc FAILED"); return; }
     if (nvmtl_vk_image_read(d->_q, i, px, row)) nvlog("G17 blit dump: readback FAILED");
@@ -1563,12 +1645,13 @@ static BOOL nvmtl_plane_seed_on(void)
 // A value kept in the surface itself, so a surface id that is reused after the surface is freed never matches a record.
 static uint64_t nvmtl_plane_cookie(IOSurfaceRef s, BOOL create)
 {
-    static CFStringRef key; static dispatch_once_t once; static _Atomic uint64_t next = 1;
+    static CFStringRef key; static dispatch_once_t once;
     dispatch_once(&once, ^{ key = CFStringCreateWithFormat(NULL, NULL, CFSTR("NVMTLPlaneSeed.%d"), (int)getpid()); });
     uint64_t v = 0; CFTypeRef c = IOSurfaceCopyValue(s, key);
     if (c && CFGetTypeID(c) == CFNumberGetTypeID()) CFNumberGetValue((CFNumberRef)c, kCFNumberSInt64Type, &v);
     if (c) CFRelease(c);
-    if (!v && create) { v = ((uint64_t)getpid() << 32) | (atomic_fetch_add(&next, 1) & 0xffffffffu);
+    // random, not pid<<32 | a counter: any process holding the surface can set this value (see nvmtl_ic_get)
+    if (!v && create) { while (!v) arc4random_buf(&v, sizeof v);
         CFNumberRef n = CFNumberCreate(NULL, kCFNumberSInt64Type, &v); IOSurfaceSetValue(s, key, n); CFRelease(n); }
     return v;
 }
@@ -5040,7 +5123,14 @@ static NVMTLBuffer *nvmtl_icb_scratch(uint32_t slots) {
 - (void)useHeap:(id<MTLHeap>)h { nvmtl_use_heap(_cb, h); }
 - (void)useHeap:(id<MTLHeap>)h stages:(MTLRenderStages)st { (void)st; nvmtl_use_heap(_cb, h); }
 - (void)sampleCountersInBuffer:(id)sb atSampleIndex:(NSUInteger)i withBarrier:(BOOL)b { nvmtl_sample_counter(_cb, sb, i, self, b); }
-- (void)textureBarrier { nvmtl_vk_barrier_site(NVMTL_BARS_FENCE_API); nvmtl_vk_cmd_barrier(&_cb->_c); }
+// A barrier on the pass's own render targets: later draws sample what the clear and the earlier draws wrote. Vulkan allows
+// only the barriers a render pass declares for itself, and ours declares none for a sampled read of an attachment: the
+// read could return what the target held before the pass. So the pass ends and resumes with every attachment loaded.
+- (void)nvmtlBarrierOnTargets:(BOOL)targets {
+    if (targets && _begun) { [self nvmtlHzRestart:NO]; return; }
+    nvmtl_vk_barrier_site(NVMTL_BARS_FENCE_API); nvmtl_vk_cmd_barrier(&_cb->_c);
+}
+- (void)textureBarrier { [self nvmtlBarrierOnTargets:YES]; }
 - (void)updateFence:(id<MTLFence>)f afterStages:(MTLRenderStages)st {}
 - (void)waitForFence:(id<MTLFence>)f beforeStages:(MTLRenderStages)st {
     // in a pass begun without a barrier the wait must order what came before the pass: restart it behind one
@@ -5048,8 +5138,19 @@ static NVMTLBuffer *nvmtl_icb_scratch(uint32_t slots) {
     if (nvmtl_hz_mode() == 2) nvmtl_hz_force_full(&_cb->_c, 1);
     nvmtl_vk_barrier_site(NVMTL_BARS_FENCE_API); nvmtl_vk_cmd_barrier(&_cb->_c);
 }
-- (void)memoryBarrierWithScope:(MTLBarrierScope)scope afterStages:(MTLRenderStages)a beforeStages:(MTLRenderStages)b { nvmtl_vk_barrier_site(NVMTL_BARS_FENCE_API); nvmtl_vk_cmd_barrier(&_cb->_c); }
-- (void)memoryBarrierWithResources:(const id<MTLResource> __unsafe_unretained [])r count:(NSUInteger)n afterStages:(MTLRenderStages)a beforeStages:(MTLRenderStages)b { nvmtl_vk_barrier_site(NVMTL_BARS_FENCE_API); nvmtl_vk_cmd_barrier(&_cb->_c); }
+- (void)memoryBarrierWithScope:(MTLBarrierScope)scope afterStages:(MTLRenderStages)a beforeStages:(MTLRenderStages)b {
+    [self nvmtlBarrierOnTargets:(scope & MTLBarrierScopeRenderTargets) != 0];
+}
+- (void)memoryBarrierWithResources:(const id<MTLResource> __unsafe_unretained [])r count:(NSUInteger)n afterStages:(MTLRenderStages)a beforeStages:(MTLRenderStages)b {
+    BOOL targets = NO;
+    for (NSUInteger i = 0; i < n && !targets; i++) {
+        if (![(id)r[i] isKindOfClass:[NVMTLTexture class]]) continue;
+        nvk_image *img = [(NVMTLTexture *)r[i] nvi];
+        targets = img == _pass.ds;
+        for (uint32_t k = 0; k < NVMTL_NCOL && !targets; k++) targets = img == _pass.col[k];
+    }
+    [self nvmtlBarrierOnTargets:targets];
+}
 - (void)drawPrimitives:(MTLPrimitiveType)type indirectBuffer:(id<MTLBuffer>)buf indirectBufferOffset:(NSUInteger)off {
     NVMTLBuffer *nb = (NVMTLBuffer *)buf;
     if (!nb) { nvlog("drawPrimitives:indirectBuffer: nil"); return; }
@@ -7095,7 +7196,7 @@ static void nvmtl_tg_reshape(NVMTLComputePipelineState *ps, const uint32_t l[3],
 // function pointers and visible function tables (formerly the B39FunctionPointers category in NVMTLLibraryLoad.m)
 - (void)setVisibleFunctionTable:(id<MTLVisibleFunctionTable>)t atBufferIndex:(NSUInteger)i {
     if (t && ![(id)t isKindOfClass:[NVMTLVisibleFunctionTable class]]) { nvlog("setVisibleFunctionTable: foreign %s - REFUSED", NSStringFromClass([(id)t class]).UTF8String); return; }
-    { static _Atomic unsigned n; if (atomic_fetch_add(&n, 1) < 4) { FILE *lg = fopen(nvmtl_log_path(), "a"); if (lg) { fprintf(lg, "pid %d NVMTL: RTBIND setVisibleFunctionTable index %lu %s\n", getpid(), (unsigned long)i, t ? "table" : "nil"); fclose(lg); } } }
+    { static _Atomic unsigned n; if (atomic_fetch_add(&n, 1) < 4) { FILE *lg = nvmtl_log_begin(); if (lg) { fprintf(lg, "pid %d NVMTL: RTBIND setVisibleFunctionTable index %lu %s\n", getpid(), (unsigned long)i, t ? "table" : "nil"); nvmtl_log_end(lg); } } }
     [self setBuffer:t ? ((NVMTLVisibleFunctionTable *)t)->_buf : nil offset:0 atIndex:i];
 }
 - (void)setVisibleFunctionTables:(const id<MTLVisibleFunctionTable> [])ts withBufferRange:(NSRange)r {
@@ -8493,11 +8594,11 @@ uint32_t nvmtl_geoms_from_descriptor(id desc, nvmtl_geom *out, uint32_t max, int
         // so the reference written into the instance descriptor is null and the traversal walks a BVH
         // at address zero. Report it rather than handing the GPU work that is certain to fault.
         if (zero_as) {
-            FILE *lg = fopen(nvmtl_log_path(), "a");
+            FILE *lg = nvmtl_log_begin();
             if (lg) {
                 fprintf(lg, "pid %d NVMTL: build acceleration structure: %u of %u instanced structures have NO device address - their instances reference null\n",
                         getpid(), zero_as, nas);
-                fclose(lg);
+                nvmtl_log_end(lg);
             }
         }
         NVMTLBuffer *vk = [NVMTLBuffer new];
@@ -8555,7 +8656,7 @@ uint32_t nvmtl_geoms_from_descriptor(id desc, nvmtl_geom *out, uint32_t max, int
                 if (getenv("NVMTL_RT_ADDR_TRACE") && icount >= 4) {
                     struct { float m[12]; uint32_t cust_mask, sbt_flags; uint64_t ref; } w[8];
                     const uint32_t have = nvmtl_vk_convert_witness_read(w, 8);
-                    FILE *lg = have ? fopen(nvmtl_log_path(), "a") : NULL;
+                    FILE *lg = have ? nvmtl_log_begin() : NULL;
                     for (uint32_t k = 0; lg && k < have; k++) {
                         // Which layout the app actually wrote, decided from the sample itself rather
                         // than argued about. Apple's header declares MTLPackedFloat4x3 as
@@ -8596,7 +8697,7 @@ uint32_t nvmtl_geoms_from_descriptor(id desc, nvmtl_geom *out, uint32_t max, int
                                 getpid(), k, n0, n1, n2, drow, m[3], m[7], m[11],
                                 c0, c1, c2, dcol, m[9], m[10], m[11], verdict);
                     }
-                    if (lg) fclose(lg);
+                    if (lg) nvmtl_log_end(lg);
                     nvmtl_vk_cmd_convert_witness(&_cb->_c, &vk->_b, icount);
                 }
             }
@@ -8638,7 +8739,7 @@ uint32_t nvmtl_geoms_from_descriptor(id desc, nvmtl_geom *out, uint32_t max, int
     // NVK's traversal names an address and nothing else, so without this there is no way to tell which
     // of these allocations it was, or whether that allocation had been spilled out of VRAM.
     if (getenv("NVMTL_RT_ADDR_TRACE")) {
-        FILE *lg = fopen(nvmtl_log_path(), "a");
+        FILE *lg = nvmtl_log_begin();
         if (lg) {
             fprintf(lg, "pid %d NVMTL: RTADDR build %s: as=0x%llx size %zu backing=%s scratch=0x%llx(%s,%zu B) inst=0x%llx(%s) geoms=%u\n",
                     getpid(), instance ? "instances" : "primitives",
@@ -8647,7 +8748,7 @@ uint32_t nvmtl_geoms_from_descriptor(id desc, nvmtl_geom *out, uint32_t max, int
                     (unsigned long long)scratch_addr, sc->_b.map ? "SYSTEM" : (sc->_b.bar1 ? "BAR1" : "VRAM"), sc->_b.size,
                     (unsigned long long)inst_addr, instance ? "instbuf" : "none", instance ? icount : n);
             if (instance) fprintf(lg, "pid %d NVMTL: RTADDR tlas: %u instances over %u structures\n", getpid(), icount, nas_traced);
-            fclose(lg);
+            nvmtl_log_end(lg);
         }
     }
     // What this build actually needs, for the geometry and instance count being recorded now - not
@@ -8670,7 +8771,7 @@ uint32_t nvmtl_geoms_from_descriptor(id desc, nvmtl_geom *out, uint32_t max, int
                 nvmtl_rt_count_bump(NVMTL_RT_AS_SHORT);
                 uint64_t prims = 0;
                 for (uint32_t k = 0; k < n; k++) prims += geoms[k].count;
-                FILE *lg = fopen(nvmtl_log_path(), "a");
+                FILE *lg = nvmtl_log_begin();
                 if (lg) {
                     fprintf(lg, "pid %d NVMTL: RTSHORT %s build needs %zu bytes, the structure has %zu: %u geometr%s, %llu primitive(s), icount %u - REFUSED\n",
                             getpid(), instance ? "instances" : "primitives", need_as, dst->_b.size,
@@ -8678,7 +8779,7 @@ uint32_t nvmtl_geoms_from_descriptor(id desc, nvmtl_geom *out, uint32_t max, int
                     for (uint32_t k = 0; k < n && k < 4; k++)
                         fprintf(lg, "pid %d NVMTL:   geom[%u] count %u stride %u fmt %u boxes %u\n",
                                 getpid(), k, geoms[k].count, geoms[k].stride, geoms[k].vertex_format, geoms[k].is_boxes);
-                    fclose(lg);
+                    nvmtl_log_end(lg);
                 }
                 return;
             }

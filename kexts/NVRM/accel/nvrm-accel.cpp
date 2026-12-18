@@ -6,6 +6,8 @@
 
 #include "../nvrm_off.h"
 #include "../nvrm_startup_policy.h"
+#include "../nvrm_caller_policy.h"
+#include <sys/kauth.h>
 #ifdef NMX_ACCEL
 // NMXAccel: this accelerator built for the AMD and Intel GPUs that NMXGPU drives (see nmx_accel_names.h)
 #include "nmx_accel_names.h"
@@ -59,7 +61,12 @@ static void               nvAccelWriteStamp(int index, unsigned int value);
 #else
 #define NV_LOG_TAG "NVAccel: "
 #endif
-#define ALOG(fmt, ...) do { kprintf(NV_LOG_TAG fmt "\n", ##__VA_ARGS__); IOLog(NV_LOG_TAG fmt "\n", ##__VA_ARGS__); } while (0)
+// Every ALOG goes through the rate cap (nvrm_lograte.h): 200 lines a second, and the line after a flood says how many were
+// dropped. -nvaccelverbose lifts the cap. nvAccelLogGate is defined with the kernel declarations below (first use is later).
+static bool nvAccelLogGate(uint32_t *dropped);
+#define ALOG(fmt, ...) do { uint32_t _dr = 0; if (nvAccelLogGate(&_dr)) { \
+    if (_dr) { kprintf(NV_LOG_TAG "%u log lines dropped by the rate cap (-nvaccelverbose lifts it)\n", _dr); IOLog(NV_LOG_TAG "%u log lines dropped by the rate cap\n", _dr); } \
+    kprintf(NV_LOG_TAG fmt "\n", ##__VA_ARGS__); IOLog(NV_LOG_TAG fmt "\n", ##__VA_ARGS__); } } while (0)
 // Per-allocation lines: WindowServer and every Metal app create resources continuously, and logging each one filled the
 // system log (#242). They print only with the -nvaccelverbose boot-arg.
 static bool nvaccel_verbose() { static int v = -1; if (v < 0) { int x = 0; v = PE_parse_boot_argn("-nvaccelverbose", &x, sizeof x) ? 1 : 0; } return v == 1; }
@@ -113,6 +120,14 @@ uint64_t mach_absolute_time(void);
 uint64_t mach_continuous_time(void);
 void absolutetime_to_nanoseconds(uint64_t abstime, uint64_t *result);
 void proc_selfname(char *buf, int size);
+}
+#include "nvrm_lograte.h"
+static bool nvAccelLogGate(uint32_t *dropped)
+{
+    static struct NvLogRate gLogRate;
+    if (nvaccel_verbose()) { *dropped = 0; return true; }
+    uint64_t ns = 0; absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+    return nvLogRateAllow(&gLogRate, ns / 1000000ULL, 200, dropped) != 0;
 }
 static volatile SInt64 gCntVmAlloc, gCntVmAllocBytes, gCntVmDealloc, gCntVmDeallocBytes, gCntVmRefused,
                        gCntResNew, gCntResFree, gCntMapCommit, gCntMapRelease, gCntMapFree;
@@ -624,7 +639,7 @@ public:
             IOService *fb = fFBs[i];
             if (!fb) {
                 // The Intel panel (index 4, NMIntelFB) does not wait for NVIDIA heads that never publish: a machine with one
-                // monitor publishes only head 0, and the walk stopped there, so the Intel head got no pipe (measured 10-10,
+                // monitor publishes only head 0, and the walk stopped there, so the Intel head got no pipe (measured,
                 // published 0x11 registered 0x1). Pipes are found by their framebuffer pointer, not their number.
                 if (gNvIgpu && i < 4 && ((gNvHeadsPublished >> 4) & 1)) { i = 3; continue; }
                 if (gNvHeadsPublished >> i)
@@ -1967,6 +1982,12 @@ IOService *NVAccel::locateNVRM()
     }
     OSDictionary *m = IOService::serviceMatching("NVRM");
     if (m) fNVRM = IOService::waitForMatchingService(m, 100ULL * 1000 * 1000);
+    // Kepler/Maxwell/Pascal: no NVRM, but NVRMLegacy (NVIDIA's own resource manager behind NullMoth's bridge) serves the
+    // same connections. Looked for only when NVRM is absent, so an RTX card's path is unchanged.
+    if (!fNVRM) {
+        OSDictionary *l = IOService::serviceMatching("NVRMLegacy");
+        if (l) fNVRM = IOService::waitForMatchingService(l, 100ULL * 1000 * 1000);
+    }
     return fNVRM;
 }
 static IOService *nvAccelNVRM(NVAccel *owner)
@@ -2117,12 +2138,14 @@ static bool nvAccelRestoreParkedForDirty(NVResource *res, NVVidMemory *vm, unsig
 }
 // The marks arrive through NVK's surface escape (NVRM_ESC_SURF_DIRTY with plane NVRM_SS_PLANE_GPU_MARK | pending): the
 // WindowServer sandbox denies sysctl writes. Only WindowServer's own marks are taken, so no other process can hold a swap.
+// The process name alone is not an identity (any user can run a binary called WindowServer), so the caller must also be
+// the window server's account (or root).
 static unsigned nvSurfGpuEscape(const struct NVRMSurfShareEsc *p)
 {
     if (!gSurfGpuOn) return NVRM_SS_OFF;
     char nm[32] = { 0 };
     proc_selfname(nm, sizeof nm);
-    if (strcmp(nm, "WindowServer")) return NVRM_SS_OFF;
+    if (strcmp(nm, "WindowServer") || !nvrm_uid_privileged((uint32_t)kauth_getuid())) return NVRM_SS_OFF;
     if (p->surfaceID) nvSurfMark(p->surfaceID, (p->plane & 1u) != 0);
     return 0;
 }

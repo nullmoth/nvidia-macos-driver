@@ -192,7 +192,20 @@ void NVRMNVDAFramebuffer::audioFire(thread_call_param_t p0, thread_call_param_t)
             }
         }
         if (!valid && nvrm_audio_fallback_allowed(external, display.mst, error)) {
-            chosen[1] = 1; chosen[2] = 4; valid = true; source = "fallback-04";
+            // One external display: the pin that reports presence is its pin; pin 4 only when that is not decisive.
+            int present = -1;
+            if (topology) {
+                uint32_t sense[NMHDA_MAX_PINS] = {};
+                for (unsigned i = 0; i < topology->count && i < NMHDA_MAX_PINS; ++i) sense[i] = topology->pins[i].sense;
+                present = nvrm_audio_presence_pin(sense, topology->count);
+            }
+            if (present >= 0) {
+                chosen[0] = topology->pins[present].codec; chosen[1] = topology->pins[present].function;
+                chosen[2] = topology->pins[present].pin; source = "fallback-presence";
+            } else {
+                chosen[1] = 1; chosen[2] = 4; source = "fallback-04";
+            }
+            valid = true;
         }
         if (!valid && !error && display.mst) source = "mst-unsupported";
         bool changed = me->fAudioValid != valid || memcmp(me->fAudioCodec, chosen, 4);

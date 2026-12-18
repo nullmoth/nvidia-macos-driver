@@ -14,6 +14,16 @@ testing is done on an RTX 5060, so other cards may have problems that haven't be
 - How it works: [docs/HOW-IT-WORKS.md](docs/HOW-IT-WORKS.md)
 - Contributing: [CONTRIBUTING.md](CONTRIBUTING.md)
 
+## Which download
+
+The driver and the app are two things with one release page:
+
+- **1401** is the app (Mac and Windows). It installs the driver, updates it and sends logs. Most people want this:
+  `1401-Mac-<version>.dmg` here, or `1401-Windows-<version>.zip` from the [1401 releases](https://github.com/nullmoth/1401/releases).
+- **The driver** is `nullmoth-nvidia-<version>.tar.gz`: the kernel extensions, the Metal plugin and `install.sh`, for
+  installing by hand without the app.
+- `nullmoth-nvidia-legacy-<macOS>-<version>.tar.gz` are the kits for macOS 10.7 to 14.
+
 If your PC doesn't boot macOS with OpenCore yet, set that up first with the
 [OpenCore Install Guide](https://dortania.github.io/OpenCore-Install-Guide/), then install the driver.
 
@@ -143,6 +153,18 @@ The first shows 4 lines; the second shows your GeForce with Metal: supported.
 
 Nothing in the driver touches other disks. OpenCore's picker boots Windows (`ScanPolicy` 0 or including NTFS) and Linux
 (`OpenLinuxBoot.efi` in `UEFI → Drivers`, `LauncherOption = Full`) alongside macOS.
+
+## Local AI (llama.cpp on the GPU)
+
+The driver bundles **[Hackintosh-cuda](https://github.com/GeekAudio/Hackintosh-cuda) by [GeekAudio](https://github.com/GeekAudio)**, which runs
+llama.cpp's CUDA backend on NVIDIA GPUs under macOS through NVK. The installer stages it in `/Library/NullMoth/ai`
+(`NULLMOTH_AI=0` skips it). After the restart that loads the driver, run `/Library/NullMoth/ai/ai_install.sh` as
+yourself; it installs for your account and runs a short GPU test.
+
+On an RTX 5060 with Qwen3-8B (Q4_K_M), generation runs at about 75 tokens/s, about 140 tokens/s with a speculative
+drafter (`llama-infer-fast`), and over 400 tokens/s when editing code. `get-models.sh` downloads Qwen3-8B and its
+drafter with checksums, or any GGUF from Hugging Face with `--hf <repo> <file>`. Hackintosh-cuda is GeekAudio's work
+under the PolyForm Noncommercial License 1.0.0; NullMoth contributed the RTX 5060 speed work in this version.
 
 ## Uninstall
 

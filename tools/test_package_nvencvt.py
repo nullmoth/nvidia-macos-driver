@@ -10,6 +10,8 @@ def check(n, ok, d=''):
     global fails
     print(('ok   ' if ok else 'FAIL ') + n + (f' ({d})' if d else '')); fails += 0 if ok else 1
 inst = (root / 'package/install.sh').read_text()
+# the --audio-only branch is its own install path; the ordering below is the full install's
+inst = inst[:inst.index('# >>> audio-only')] + inst[inst.index('# <<< audio-only'):]
 i = inst.find('libnvencvt.dylib" ] ||')
 check('install.sh stops when the package has no libnvencvt.dylib', i > 0 and 'die "this package has no libnvencvt.dylib' in inst[i:i + 300])
 first_change = min(x for x in (inst.find('INSTALLING=1'), inst.find('ditto "$HERE/Library/GPUBundles/$b"')) if x > 0)
