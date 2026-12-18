@@ -15,6 +15,10 @@ assert 'PE_parse_boot_argn("nvrmfbddc"' in fb and 'PE_parse_boot_argn("nvrmfbddc
 assert fb.index('publishDdcBus();') < fb.index('if (!super::start(provider))'), 'the bus must be published before super::start'
 assert 'isEqualTo("NVRMDdcTransfer")' in hook and 'nvrm_ddc_transfer' in hook, 'NVRM does not answer NVRMDdcTransfer'
 assert 'ddcSetPowered(ordinal != 0)' in fb, 'isPowered() is never made true'
+direct = rm[rm.index('if (isDirectDisplayPort'):rm.index("// The display's DDC port")]
+assert 'displayPortI2cTransfer(nv, r)' in direct, 'chip DP DDC does not use the display AUX I2C control'
+assert 'if (r->status != NV_ERR_NOT_SUPPORTED)' in direct, 'only explicit AUX refusal may fall back'
+assert 'NV0073_CTRL_CMD_SPECIFIC_OR_GET_INFO' in rm and 'NV0073_CTRL_CMD_DP_AUXCH_I2C_TRANSFER_CTRL' in rm
 # #594: IOGraphics starts an IOFramebufferI2CInterface only for a bus dictionary that carries its interface id (the SDK's
 # kIOI2CInterfaceIDKey, "IOI2CInterfaceID"); without it IOFBGetI2CInterfaceCount() stays 0. Source text, with its control.
 def bus_has_id(src):

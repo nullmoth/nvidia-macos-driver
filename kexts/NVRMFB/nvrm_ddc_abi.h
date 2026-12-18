@@ -4,9 +4,9 @@
  */
 // DDC/CI transfers between NVRMFB (the I2C interface macOS sees) and NVRM (the resource manager). Identical copies live in
 // kexts/NVRMFB and kexts/NVRM; tools/test_fb_ddc.py checks they match. NVRMFB calls
-// NVRM::callPlatformFunction("NVRMDdcTransfer", &request); NVRM resolves the display's DDC port, finds the I2C adapter the
-// resource manager registered for it, and runs one write or one read through the resource manager's own I2C transfer, which
-// takes its locks and handles both DisplayPort AUX and plain DDC lines.
+// NVRM::callPlatformFunction("NVRMDdcTransfer", &request); NVRM sends chip-connected DisplayPort DDC through the display
+// common AUX I2C control, and uses the resource manager's registered I2C adapter for plain DDC lines or when that control
+// reports NV_ERR_NOT_SUPPORTED.
 #pragma once
 #define NVRM_DDC_FN "NVRMDdcTransfer"
 enum { kNvrmDdcMax = 128 };
