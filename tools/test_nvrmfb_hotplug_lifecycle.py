@@ -89,3 +89,99 @@ with tempfile.TemporaryDirectory() as td:
     subprocess.run(['clang++','-std=c++17','-Wall','-Wextra',str(cpp),'-o',str(temp/'check')],check=True)
     subprocess.run([str(temp/'check')],check=True)
 print('PASS: hotplug transition path; omitted handles require successful offline query; callback and relight run outside display gate; scanout stays allocated')
+
+# Run the production activation transaction against a KMS that can reject a
+# modeset before commit or lose completion after the head has been programmed.
+activation = extract(src, 'bool NVRMNVDAFramebuffer::activateStandby()')
+assert hotplug.index('if (sl) IORecursiveLockUnlock(sl);') < hotplug.index('standby->activateStandby()')
+assert 'if (standby->activateStandby()) standby->notifyConnectionChanged(100);' in hotplug
+standby_fixture = r'''
+#include <cassert>
+#include <cstdint>
+#include <cstdio>
+#include "nvrmfb_scanout_reserve.h"
+using NvU32 = uint32_t;
+using NvU64 = uint64_t;
+using IOReturn = int;
+constexpr unsigned kModeId = 1, kIOReturnSuccess = 0, kMillisecondScale = 1;
+#define FBLOG(...) ((void)0)
+struct NVRMDisplayGate { bool valid() const { return true; } };
+struct NvKmsKapiDisplayMode { struct { unsigned hVisible, vVisible; } timings; };
+struct Sink { bool connected = true, internal = false, vrr = true; unsigned headMask = 3,
+    handle = 21, connector = 3, edidSize = 128; unsigned char edid[128] = {}; };
+static Sink gDpy[2];
+static int gNDpy = 2;
+static unsigned gHeadsTaken = 1;
+struct NVRMNVDAFramebuffer;
+static NVRMNVDAFramebuffer *gFBs[2];
+static int OSAddAtomic(int, int *v) { return *v; }
+static void clock_interval_to_deadline(unsigned ms, unsigned, NvU64 *value) { *value = ms; }
+struct NVRMNVDAFramebuffer {
+    unsigned fIndex=1, fHead=0, fDisplay=0, fConnector=0, fPitchAlign=256;
+    bool fStandby=true, fSubmissionFaulted=false, fOwnsHead=false, fDpyLost=true;
+    bool fHaveKmsMode=false, fBootInDT=true, fInternal=false, fVrrSupported=false;
+    int fStopping=0, fNDT=3, result=0, submissions=0, publications=0;
+    bool loseCompletion=false, haveMode=true;
+    unsigned fW=640, fH=480, fPitch=2560, fBootW=0, fBootH=0, fBootPitch=0;
+    unsigned fScalerMaxW=0, fScalerMaxH=0, fRasterMaxW=0;
+    NvU64 fMemBytes=32ull<<20, fAllocSize=fMemBytes, fSize=0, fModesAllocSize=0, fBlackLutDeadline=0;
+    NvKmsKapiDisplayMode fMode{}, fBootMode{}, fKmsMode{};
+    bool rmGpuReady() const { return true; }
+    bool vrrAllowed() const { return true; }
+    bool selectInitialMode(unsigned, NvU64 bytes, unsigned, NvKmsKapiDisplayMode &mode) {
+        assert(bytes == fMemBytes); mode.timings = {1920,1080}; return haveMode;
+    }
+    int switchMode(unsigned, NvKmsKapiDisplayMode mode, unsigned w, unsigned h, unsigned) {
+        ++submissions;
+        assert(fDpyLost && fStandby && fOwnsHead && fHead == 1 && gHeadsTaken == 3);
+        if (loseCompletion) fSubmissionFaulted = true;
+        if (!result) { fMode = mode; fW = w; fH = h; fPitch = w*4; }
+        return result;
+    }
+    void computeScanoutCaps(unsigned) { fScalerMaxW=7680; fScalerMaxH=4320; fAllocSize=256ull<<20; }
+    void takeEdid(const unsigned char *, unsigned bytes) { assert(fDpyLost && bytes == 128); }
+    void publishTimingCaps() { assert(!fDpyLost && !fStandby); }
+    void publishStartupTiming() {}
+    void publishDisplayAudioProperties() { ++publications; }
+    bool activateStandby();
+};
+'''
+standby_checks = r'''
+int main() {
+    NVRMNVDAFramebuffer fb;
+    gFBs[1] = &fb;
+    gDpy[1].connected = false;
+    assert(!fb.activateStandby());
+    gDpy[1].connected = true;
+    gDpy[1].headMask = 1;
+    assert(!fb.activateStandby());
+    gDpy[1].headMask = 3;
+    fb.haveMode = false;
+    assert(!fb.activateStandby() && fb.submissions == 0 && gHeadsTaken == 1);
+    fb.haveMode = true;
+    fb.result = -1;
+    assert(!fb.activateStandby() && fb.fDpyLost && !fb.fOwnsHead && gHeadsTaken == 1);
+    assert(fb.fDisplay == 0 && fb.fConnector == 0 && fb.publications == 0);
+    fb.result = 0;
+    assert(fb.activateStandby() && fb.fOwnsHead && !fb.fDpyLost && fb.fDisplay == 21);
+    assert(fb.fBootW == 1920 && fb.fBootH == 1080 && fb.fBlackLutDeadline && fb.fVrrSupported);
+    assert(fb.fAllocSize == fb.fMemBytes && fb.fScalerMaxW == 1920);
+    assert(!fb.activateStandby() && fb.submissions == 2 && fb.publications == 1);
+
+    NVRMNVDAFramebuffer fault;
+    gFBs[1] = &fault;
+    gHeadsTaken = 1;
+    fault.result = -1; fault.loseCompletion = true;
+    assert(!fault.activateStandby() && fault.fOwnsHead && gHeadsTaken == 3);
+    assert(!fault.activateStandby() && fault.submissions == 1 && fault.publications == 0);
+}
+'''
+with tempfile.TemporaryDirectory() as td:
+    temp = pathlib.Path(td)
+    cpp = temp / 'activate.cpp'
+    cpp.write_text(standby_fixture + activation + standby_checks)
+    binary = temp / 'activate'
+    subprocess.run(['c++', '-std=c++17', '-I', str(here.parent.parent / 'kexts/NVRMFB/fb'),
+                    str(cpp), '-o', str(binary)], check=True)
+    subprocess.run([str(binary)], check=True)
+print('PASS: reserved head activation, rejected modeset retry, duplicate event and lost completion')
