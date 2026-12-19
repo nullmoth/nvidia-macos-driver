@@ -4,8 +4,8 @@
 Pixel conversions are tested in tools/test_iop_10bit.c; here: the display's HDR block is read from a real CTA-861 layout, the
 scanout reply flag is the same bit on both sides, and the call sites are present: HDR timings advertised only for PQ
 displays, an HDR10 timing is a different mode from the SDR timing of the same raster, a 30-bit surface for the mode set,
-the infoframe/colorimetry/passthrough on every config with the gamma ramp off, and the accelerator's converter keyed on the
-reply flag. The control is the old driver: SDR only, an 8-bit surface, one copy loop."""
+HDR metadata on every config with passthrough and the gamma ramp off, and the accelerator's converter keyed on
+the reply flag. The control is the old driver: SDR only, an 8-bit surface, one copy loop."""
 import filecmp, pathlib, subprocess, tempfile
 root = pathlib.Path(__file__).resolve().parents[1]
 fb = (root / 'kexts/NVRMFB/fb/nvrm-fb.cpp').read_text()
@@ -13,9 +13,14 @@ acc = (root / 'kexts/NVRM/accel/nvrm-accel.cpp').read_text()
 for need in ['r.supportedDynamicRangeModes |= kIORangeDynamicRangeHDR10', 'if (gHdrOn && fHdrCapable) {',
              '(d.dynamicRange == kIODynamicRangeHDR10) == fHdrActive', 'NvKmsSurfaceMemoryFormatX2B10G10R10',
              'r->flags = fScan30 ? NVRM_VRAM_SCANOUT_30BIT : 0;', 'mc.hdrInfoFrame.eotf = NVKMS_INFOFRAME_EOTF_ST2084',
-             'mc.colorimetry = NVKMS_OUTPUT_COLORIMETRY_BT2100', 'mc.postcompColorPassthrough = NV_TRUE', 'mc.olut.enabled = NV_FALSE',
+             'mc.colorimetry = NVKMS_OUTPUT_COLORIMETRY_BT2100', 'mc.olut.enabled = NV_FALSE',
              'attribute == kIOFBHDRMetaDataAttribute', 'PE_parse_boot_argn("nvfbhdr"', 'PE_parse_boot_argn("nvfb10bit"']:
     assert need in fb, 'missing in NVRMFB: ' + need
+# NVKMS rejects postcomp bypass without main-layer precomp bypass, even on a passthrough-capable head.
+submit = fb.split('NvBool NVRMNVDAFramebuffer::submitConfig(', 1)[1].split('\n}', 1)[0]
+hdr = submit.split('if (fHdrActive) {', 1)[1].split('if (full)', 1)[0]
+assert 'mc.postcompColorPassthrough = NV_FALSE;' in hdr, 'HDR10 must keep normal composition on the primary layer'
+assert 'vh->flags.postcompColorPassthroughChanged = NV_TRUE;' in submit, 'full mode sets must update passthrough'
 assert 'nvrmOffer10Bpc(gTenBit, gHdrOn, fHdrCapable) ? kIORangeBitsPerColorComponent10' in fb, 'the timing range must offer 10 bpc when the mode set can scan it (#30)'
 assert 'supportedBitsPerColorComponent = kIORangeBitsPerColorComponent8;' not in fb, 'the unconditional 8 bpc range is back'
 
