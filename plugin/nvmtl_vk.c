@@ -9215,6 +9215,48 @@ static int nvmtl_copy_into_multisample(const char *who, const nvk_image *img)
     if (atomic_fetch_add(&said, 1) < 8) nvlog("%s: %ux%u image has %u samples - a buffer is not copied into a multisample image, refused", who, img->w, img->h, img->samples);
     return 1;
 }
+// NVMTL_WS_DEFER: deferred imported-page uploads for WindowServer (release builds; NVMTL_WS_DEFER=0 off, =all tests).
+// nvmtl_vk_image_write_host copies a CPU-written surface into its image and then waits on the fence: 7.6 ms average /
+// up to 24 ms per upload measured in WindowServer. Defer that wait the safe way (#96): the in-flight submission is
+// recorded on the image itself (nvk_image.up_token, the slot the async staging upload already uses), so every consumer
+// that overwrites, reads back, migrates or frees the image finishes it first through nvmtl_vk_image_upload_barrier;
+// drawing only samples the image, and queue order plus the transfer->shader-read barrier put the copy before the draw.
+// One deferred upload per image; the next upload to the same image finishes it. Imported pages stay owned while the
+// copy may run: a texture-owned cache buffer needs no release (the texture keeps it; if the texture dies first, image
+// destroy finishes this upload before freeing the image), a temporary import is destroyed right after the successful
+// submit (NVMTL_BUFFER_GRACE holds it until the fence), and a shared lease (NVMTL_HOST_PAGES_SHARE) is kept at refs+1
+// until this finish, then released like nvmtl_host_pages_done does.
+typedef struct nvmtl_asyncup {
+    nvmtl_inflight infl;
+    nvk_buffer stage;      // async staging path: the staging buffer; deferred host path: unused
+    nvk_cmdbuf cb;
+    nvk_buffer lease;      // deferred host path: shared host-page lease held until the finish
+    int has_lease;
+} nvmtl_asyncup;
+static void nvmtl_asyncup_store(nvk_image *img, uint64_t token);
+static void nvmtl_asyncup_finish(uint64_t token);
+static int nvws_defer_on(void)
+{
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("NVMTL_WS_DEFER");
+        if (e && e[0] == '0') on = 0;
+        else if (e && !strcmp(e, "all")) on = 1;
+        else { const char *m = getprogname(); on = m && !strcmp(m, "WindowServer"); }
+        if (on) nvlog("vk: WindowServer imported-page surface uploads deferred (NVMTL_WS_DEFER=%s)", e ? e : "default");
+    }
+    return on;
+}
+static void nvws_release_lease(nvk_buffer *hb)
+{
+    unsigned char gone[NVMTL_IC_PAYLOAD];
+    pthread_mutex_lock(&g_hp_lock);
+    const int r = nvmtl_ic_release(&g_hp_ic, (uintptr_t)hb->buf, clock_gettime_nsec_np(CLOCK_UPTIME_RAW), gone);
+    pthread_mutex_unlock(&g_hp_lock);
+    if (r == 2) { nvk_buffer b; memcpy(&b, gone, sizeof b); nvmtl_vk_buffer_destroy(&b); }
+    else if (r == 0) nvmtl_vk_buffer_destroy(hb);   // the table no longer knew it: ours to free, like nvmtl_host_pages_done
+    memset(hb, 0, sizeof *hb);
+}
 int nvmtl_vk_image_write_host(nvk_queue *q, nvk_image *img, void *base, size_t row_bytes, size_t bytes, nvk_buffer *cache)
 {
     if (nvmtl_copy_into_multisample("image_write_host", img)) return -1;
@@ -9223,25 +9265,44 @@ int nvmtl_vk_image_write_host(nvk_queue *q, nvk_image *img, void *base, size_t r
     if (img->bw > 1 || img->bh > 1 || !row_bytes || row_bytes % bpp || row_bytes < (size_t)img->w * bpp) return -1;
     if (g_host_align) bytes = (bytes + g_host_align - 1) & ~(g_host_align - 1);
     if ((size_t)img->h * row_bytes > bytes) return -1;
+    // An earlier upload to this image (still in flight from this path or the async staging path) must finish first.
+    nvmtl_vk_image_upload_barrier(img);
+    nvmtl_asyncup *au = NULL;
+    if (bytes >= (2u << 20) && nvws_defer_on())
+        au = (nvmtl_asyncup *)calloc(1, sizeof *au);   // out of memory: sync path below
     nvk_buffer tmp, *hp = nvmtl_host_pages(cache, base, bytes, &tmp);
-    if (!hp) return -1;
+    if (!hp) { free(au); return -1; }
     nvk_buffer hb = *hp;
-    nvk_cmdbuf c;
-    if (nvmtl_vk_cmd_begin(q, &c)) { nvmtl_host_pages_done(cache, hp); return -1; }
+    const int hp_cache = (hp == cache);   // texture-owned cache: stays with the texture, nothing to release here
+    const int hp_lease = (!hp_cache && t_hp_leased && t_hp_leased == hb.buf);
+    nvk_cmdbuf c, *cp = au ? &au->cb : &c;
+    if (nvmtl_vk_cmd_begin(q, cp)) { free(au); nvmtl_host_pages_done(cache, hp); return -1; }
     VkImageSubresourceRange range = { nvmtl_barrier_aspect(img), 0, 1, 0, 1 };
     VkImageMemoryBarrier toDst = { VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, NULL, nvmtl_surfin_ordered_on() ? (VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_SHADER_READ_BIT) : 0, VK_ACCESS_TRANSFER_WRITE_BIT,
         VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
         VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, (VkImage)img->img, range };
-    pvkCmdPipelineBarrier(c.cb, nvmtl_surfin_ordered_on() ? VK_PIPELINE_STAGE_ALL_COMMANDS_BIT : VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 1, &toDst);
+    pvkCmdPipelineBarrier(cp->cb, nvmtl_surfin_ordered_on() ? VK_PIPELINE_STAGE_ALL_COMMANDS_BIT : VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 1, &toDst);
     VkBufferImageCopy bic = { 0, (uint32_t)(row_bytes / bpp), 0, { nvmtl_copy_aspect(img), 0, 0, 1 }, { 0, 0, 0 }, { img->w, img->h, 1 } };
-    pvkCmdCopyBufferToImage(c.cb, (VkBuffer)hb.buf, (VkImage)img->img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &bic);
+    pvkCmdCopyBufferToImage(cp->cb, (VkBuffer)hb.buf, (VkImage)img->img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &bic);
     VkImageMemoryBarrier toRead = { VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, NULL,
         VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT,
         VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
         VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, (VkImage)img->img, range };
-    pvkCmdPipelineBarrier(c.cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, NULL, 0, NULL, 1, &toRead);
+    pvkCmdPipelineBarrier(cp->cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, NULL, 0, NULL, 1, &toRead);
     img->layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-    const int rc = nvmtl_vk_submit_wait_at(&c, "surface upload (imported pages)");
+    if (au) {
+        const int r0 = nvmtl_vk_submit_begin_at(cp, &au->infl, "surface upload (imported pages, deferred)");
+        if (r0) {   // nothing in flight: the normal ownership rules release the pages and the command buffer
+            free(au);
+            nvmtl_host_pages_done(cache, hp);
+            return r0;
+        }
+        if (hp_lease) { t_hp_leased = NULL; au->lease = hb; au->has_lease = 1; }
+        else nvmtl_host_pages_done(cache, hp);   // cache: no-op; temporary: buffer grace holds it from this submit's sequence on
+        nvmtl_asyncup_store(img, (uint64_t)(uintptr_t)au);
+        return 0;
+    }
+    const int rc = nvmtl_vk_submit_wait_at(cp, "surface upload (imported pages)");
     nvmtl_host_pages_done(cache, hp);
     return rc;
 }
@@ -9266,6 +9327,7 @@ static int nvmtl_async_surface_upload(void)
 int nvmtl_vk_image_write(nvk_queue *q, nvk_image *img, const void *src, size_t row_bytes)
 {
     if (nvmtl_copy_into_multisample("image_write", img)) return -1;
+    nvmtl_vk_image_upload_barrier(img);   // a deferred or async upload to this image lands before the overwrite
     if (nvmtl_async_surface_upload() && img->bw <= 1 && img->bh <= 1 && (img->layers ? img->layers : 1) == 1) {
         g_up_force_async = 1;
         const int rc = nvmtl_vk_image_write_region_level_layer(q, img, src, row_bytes, 0, 0, img->w, img->h, 0, 0);
@@ -9457,7 +9519,6 @@ static int nvmtl_async_tex_upload(void)
     }
     return on;
 }
-typedef struct { nvmtl_inflight infl; nvk_buffer stage; nvk_cmdbuf cb; } nvmtl_asyncup;
 static pthread_mutex_t g_asyncup_mutex = PTHREAD_MUTEX_INITIALIZER;
 // Atomically read and clear an image's pending async-upload handle (the consume/finish-first decision).
 static uint64_t nvmtl_asyncup_take(nvk_image *img)
@@ -9485,7 +9546,8 @@ static void nvmtl_asyncup_finish(uint64_t token)
     if (!token) return;
     nvmtl_asyncup *au = (nvmtl_asyncup *)(uintptr_t)token;
     nvmtl_vk_submit_finish(&au->infl);
-    nvmtl_vk_buffer_destroy(&au->stage);
+    if (au->has_lease) nvws_release_lease(&au->lease);   // deferred imported-page upload: release the shared lease
+    else nvmtl_vk_buffer_destroy(&au->stage);
     free(au);
 }
 // Public guard for the consumers (readback, surface-out, migration, destroy): finish a pending upload first.
@@ -9508,6 +9570,8 @@ int nvmtl_vk_image_write_region_level_layer(nvk_queue *q, nvk_image *img, const 
     const size_t bytes = (size_t)cols * rows * bpp;
     // Decide sync vs async. Async gives the upload its own staging buffer + command buffer so the submission
     // can be left in flight; sync keeps the shared per-thread staging buffer and waits (the default path).
+    // Any pending upload of this image (async staging or a deferred imported-page copy) lands before the overwrite.
+    nvmtl_vk_image_upload_barrier(img);
     nvmtl_up_state upst = { img->up_token };
     uint64_t finish_first = 0;
     const nvmtl_up_submit mode = nvmtl_up_before_upload(&upst, nvmtl_async_tex_upload() || g_up_force_async, &finish_first);
