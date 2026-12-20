@@ -34,7 +34,10 @@ WRITABLE = {"nvrmfb_backlight_restore", "nvaccel_igpu", "nvaccel_iop", "nvaccelf
             "nvrmfb_vram_soft_reserve_bytes",
             # Reviewed for the Phase 3D-0 KAPI probe: write 1/2/3 runs a closed-alloc/map/unmap/free self-test on a
             # temporary 1 MiB dummy object under the display gate; root-only, touches no live surface or budget.
-            "nvrmfb_vram_probe3d0"}
+            "nvrmfb_vram_probe3d0",
+            # Reviewed for Phase 3D-lite lazy BAR1 mapping: count/idle threshold switch (default 0 = off, 1 = unmap idle
+            # surface mappings when a new grant is refused) and root-only manual unmap-idle trigger; keep handles/VRAM.
+            "nvaccel_vm_lazy_bar1", "nvaccel_vm_unmap_idle"}
 # Read-only diagnostics that print physical addresses or memory: registered only with boot-arg nvrmdiag=1, root only.
 PHYSICAL = {"nvrm_watchpage", "nvrm_physmap", "nvrm_pvsentinel", "nvrm_winwhy", "nvrm_pvchain", "nvrm_winraw"}
 DECL = re.compile(r"SYSCTL_(?:INT|UINT|QUAD|PROC|STRING|OPAQUE|LONG|ULONG)\s*\(\s*_debug\s*,\s*OID_AUTO\s*,\s*(\w+)\s*,(.*?)\)\s*;", re.S)

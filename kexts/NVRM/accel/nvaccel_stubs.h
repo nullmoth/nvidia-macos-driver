@@ -94,10 +94,14 @@ public:
     unsigned long long fPhys     = 0;
     unsigned long long fBytes    = 0;
     bool fScanout = false;
+    // Phase 3D-lite: fRmHandle is live and currently has a kernel BAR1 mapping (fKva/fPhys valid). Unmapping keeps the
+    // handle/cookie/VRAM object; CPU paths call nvVmEnsureMapped() and map it back on demand.
+    bool fBar1Mapped = false;
     // VRAM kept across deallocPhysical/allocPhysical (debug.nvaccel_vm_sticky): see NVVidMemory::deallocPhysical
     void              *fParkHandle = nullptr;
     void              *fParkKva    = nullptr;
     unsigned long long fParkPhys = 0, fParkBytes = 0, fParkCookie = 0;
+    bool fParkMapped = false;
     // Phase 3B grant attribution (read-only diagnostics, debug.nvaccel_vm_live): who holds each live BAR1 grant, how
     // large it is, and when it was last seen in use. Nothing reads these for allocation decisions yet.
     unsigned long long fGrantSerial = 0;              // 1-based serial of the current backing
