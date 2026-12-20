@@ -9,6 +9,7 @@
 #ifndef detailedTimingModeID
 #define detailedTimingModeID __reservedA[0]
 #endif
+#include "nvrmfb_hdr30.h"
 #include <IOKit/IOService.h>
 #include <IOKit/IOCommandGate.h>
 #include <IOKit/IOLib.h>
@@ -172,7 +173,9 @@ static inline bool fbVerbose(void)
 }
 #define FBLOGV(fmt, ...) do { if (fbVerbose()) { IOLog("NVRM-fb: " fmt "\n", ##__VA_ARGS__); kprintf("NVRM-fb: " fmt "\n", ##__VA_ARGS__); } \
     { char _tb[220]; snprintf(_tb, sizeof _tb, fmt, ##__VA_ARGS__); FBTRACE(_tb); } } while (0)
+#include "nvrmfb_hdr2_probe.h"
 static const char kPixelFormats[] = IO32BitDirectPixels "\0";
+static const char kExpPixelFormats[] = IO32BitDirectPixels "\0" kIO30BitDirectPixels "\0";
 static const UInt32 kNVRMFBSetTransform = 0x00000400;   // kIOFBSetTransform
 static const IODisplayModeID kModeId = 1;
 static const unsigned kTraceMax = 900;
@@ -578,6 +581,14 @@ class NVRMNVDAFramebuffer : public IOFramebuffer {
     // 10-bit and HDR10 (boot-args nvfb10bit=1, nvfbhdr=1). fHdrCapable: the display's EDID lists PQ. fHdrActive: the mode on the
     // head (or being set) is an HDR10 timing. fScan30: the scanout surface is X2B10G10R10 (told to the accelerator in the
     // nvScanoutInfo reply). fHdrMeta: the mastering metadata WindowServer last sent (kIOFBHDRMetaDataAttribute).
+    unsigned fHdr2Tested = 0;   // once per 4K candidate per connection
+    IOIndex fDesktopDepth = 0;   // IOFramebuffer depth index, separate from the converted scanout surface
+    unsigned addHdr30Modes(unsigned n);
+    bool experimental30() const;
+    uintptr_t hdr5Depth(IOIndex connectIndex, IOSelect attribute) const;
+    bool offers30(const IODetailedTimingInformationV2 &d) const;
+    IOIndex maxDesktopDepth(const IODetailedTimingInformationV2 &d) const;
+    bool primary10(const IODetailedTimingInformationV2 &d) const;
     bool fHdrWant = false;   // the mode being set is HDR10
     bool fPendingScaled = false; unsigned long long fPendingLoad = 0;   // set by setDisplayMode for the mode about to be switched to
     unsigned long long fScalerLimit = 0;   // learned head-scaler load limit (nvrmScalerLoad), 0 = none known
@@ -682,7 +693,7 @@ class NVRMNVDAFramebuffer : public IOFramebuffer {
     void computeScanoutCaps(NvU32 pitchAlign);
     unsigned fEdidHits = 0;
     static void dtToKapi(const IODetailedTimingInformationV2 *d, struct NvKmsKapiDisplayMode *m);
-    IOReturn switchMode(IODisplayModeID id, const struct NvKmsKapiDisplayMode &m, NvU32 w, NvU32 h, UInt32 transform);
+    IOReturn switchMode(IODisplayModeID id, const struct NvKmsKapiDisplayMode &m, NvU32 w, NvU32 h, UInt32 transform, IOIndex depth = 0);
     void publishTimingCaps();
     unsigned fLastOk = 0; int fFlipResult = -99;
     unsigned fParkedCount = 0;
@@ -757,13 +768,15 @@ class NVRMNVDAFramebuffer : public IOFramebuffer {
     uint64_t vblPeriodAbs();
     thread_call_t fBars = nullptr;
     struct NVFlipEntry { struct NvKmsKapiMemory *mem; struct NvKmsKapiSurface *surf;
-                         unsigned w, h, pitch; UInt64 epoch, cookie; struct NvKmsKapiMemory *pin; };
+                         unsigned w, h, pitch; unsigned fmt30; UInt64 epoch, cookie; struct NvKmsKapiMemory *pin; };
     NVFlipEntry fFlipCache[16] = {};
     IOSimpleLock *fFlipCacheLock = nullptr;
     unsigned    fFlipCacheN = 0, fFlipCount = 0, fFlipRejects = 0, fFlipEvict = 0;
     struct NvKmsKapiSurface *fFrontSurf = nullptr;
+    bool fFrontRaw10 = false;   // fFrontSurf is raw l10r scanned as X2B10G10R10, with the R/B swap CSC programmed
     static inline volatile SInt32 sFlipLatched[8] = {};
-    bool flipToMemory(struct NvKmsKapiMemory *mem, unsigned w, unsigned h, unsigned pitch, int *rcOut, bool pure = false, UInt64 cookie = 0);
+    bool flipToMemory(struct NvKmsKapiMemory *mem, unsigned w, unsigned h, unsigned pitch, int *rcOut, bool pure = false, UInt64 cookie = 0,
+                      bool rawL10r = false);
     bool fSubmissionSeen = false, fSubmissionFaulted = false;
     // When the tracked flip was committed, so a flip still pending can be told late (another period will do) from
     // stuck (kFlipStuckUs since its submit, the head is faulted).
@@ -859,7 +872,7 @@ public:
     }
     void free() override;
     IOReturn enableController() override;
-    const char *getPixelFormats() override { return kPixelFormats; }
+    const char *getPixelFormats() override { return experimental30() ? kExpPixelFormats : kPixelFormats; }
     // macOS builds its mode list from getDisplayModes BEFORE it calls setDetailedTimings, and never re-reads it: a
     // mode added only in setDetailedTimings never reached WindowServer (36 added, 0 shown). So the
     // display's native-raster modes at every refresh rate NVKMS validated are offered from the first query on.
@@ -867,8 +880,14 @@ public:
         if (fProxy) return 1;
         if (!fNDT) {
             unsigned n = 0;
-            if (fModeSet && fCurId != kModeId && fCurDT.pixelClock) { fDT[0] = fCurDT; fDT[0].detailedTimingModeID = (UInt32)fCurId; n = 1; }
-            fNDT = addKmsRefreshModes(n);
+            const bool save = fModeSet && fCurId != kModeId && fCurDT.pixelClock;
+            // A current HDR timing as the first entry would suppress the SDR mode at the same rate.
+            const bool defer = save && experimental30() && fCurDT.dynamicRange == kIODynamicRangeHDR10;
+            if (save && !defer) { fDT[0] = fCurDT; fDT[0].detailedTimingModeID = (UInt32)fCurId; n = 1; }
+            fNDT = addHdr30Modes(addKmsRefreshModes(n));
+            if (defer && dtIndex(fCurId) < 0 && fNDT < sizeof fDT / sizeof fDT[0]) {
+                fDT[fNDT] = fCurDT; fDT[fNDT++].detailedTimingModeID = (UInt32)fCurId;
+            }
         }
         return (listBootMode() ? 1 : 0) + fNDT; }
     IOReturn getDisplayModes(IODisplayModeID *allDisplayModes) override {
@@ -940,6 +959,50 @@ public:
     IOReturn setInterruptState(void *interruptRef, UInt32 state) override { return kIOReturnSuccess; }
 };
 OSDefineMetaClassAndStructors(NVRMNVDAFramebuffer, IOFramebuffer)
+
+// HDR6, local 24H32 experiment. CoreDisplay classifies the concrete IOClass
+// by substring. Select its AMD display policy while keeping the original
+// NVIDIA ancestry for NVAccel, NVRM and AGDC. No PCI or accelerator changes.
+// Probe precedes EDID acquisition: this is a board/head gate, not a panel
+// check. The user-space preflight separately checks the connected display.
+class NVRMAMDCompatFramebuffer : public NVRMNVDAFramebuffer {
+    OSDeclareDefaultStructors(NVRMAMDCompatFramebuffer)
+public:
+    IOService *probe(IOService *provider, SInt32 *score) override;
+};
+OSDefineMetaClassAndStructors(NVRMAMDCompatFramebuffer, NVRMNVDAFramebuffer)
+
+static bool hdr6PCIValue(IOService *pci, const char *key, UInt32 expected)
+{
+    OSData *data = OSDynamicCast(OSData, pci->getProperty(key));
+    if (!data || data->getLength() != 4) return false;
+    const UInt8 *p = static_cast<const UInt8 *>(data->getBytesNoCopy());
+    return p && (UInt32(p[0]) | (UInt32(p[1]) << 8) | (UInt32(p[2]) << 16) | (UInt32(p[3]) << 24)) == expected;
+}
+
+static bool hdr6Arg(const char *name, UInt32 expected, bool optional = false)
+{
+    UInt32 value = 0;
+    return PE_parse_boot_argn(name, &value, sizeof value) ? value == expected : optional;
+}
+
+IOService *NVRMAMDCompatFramebuffer::probe(IOService *provider, SInt32 *score)
+{
+    if (!provider || !provider->metaCast("NVRMDisplay")) return nullptr;
+    IOService *rm = provider->getProvider();
+    if (!rm || !rm->metaCast("NVRM")) return nullptr;
+    IOService *pci = rm->getProvider();
+    if (!pci || !pci->metaCast("IOPCIDevice") || !hdr6PCIValue(pci, "vendor-id", 0x10de))
+        return nullptr;
+    if (!hdr6Arg("nvfb", 1) || !hdr6Arg("nvfbhdr", 1) || !hdr6Arg("nvfb10bit", 1) ||
+        !hdr6Arg("nvfb30bitexp", 1) || !hdr6Arg("nvfb6compat", 1, true) ||
+        !hdr6Arg("nvfbsurround", 0, true) || !hdr6Arg("nvfbigpu", 0, true) ||
+        !hdr6Arg("nvfbbpc", 0, true) || !hdr6Arg("nvfbformat", 0, true) ||
+        !hdr6Arg("nvfbrange", 0, true) || nvrm_driver_off())
+        return nullptr;
+    return NVRMNVDAFramebuffer::probe(provider, score);
+}
+// End HDR6 probe
 struct nvrm_dpy_rec {
     NvKmsKapiDisplay handle; NvKmsKapiConnector connector; NvU32 headMask; NvBool internal;
     NvU32 hdaConnectorType; NvBool mst, connected, vrr; NvU32 edidSize; NvU8 edid[NVKMS_KAPI_EDID_BUFFER_SIZE];
@@ -1197,6 +1260,7 @@ template <typename C> static void nvrmAutoColorFormat(C *, long) {}
 // debug.nvrmfb_color_* sysctls. All default to "automatic": NVKMS decides, as before. They apply to every head.
 static NvU32 gSurroundMask = 0, gSurroundMaskOrig = 0;   // boot-arg nvfbsurround; the active mask is 0 while the group is degraded
 static bool gRotScale = false;                 // boot-arg nvfbrotscale
+static bool gExp30 = false;   // local experiment, nvfb30bitexp=1
 static bool gHdrOn = false, gTenBit = false;   // boot-args nvfbhdr / nvfb10bit
 static int gColorBpc = 0, gColorFormat = (int)kNvrmColorFormatAuto, gColorRange = 0, gVibrance = 0;
 // The fallbacks below let this file compile against an NVKMS interface without the fields, and then the colour controls do
@@ -1237,6 +1301,18 @@ static void nvrmHeadConfigBaseline(struct NvKmsKapiHeadRequestedConfig *hr, stru
         }
         lr->flags.cscChanged = NV_TRUE;
     }
+}
+// l10r (ARGB2101010) scanned as X2B10G10R10 arrives at the CSC with red and blue in each other's fields. Swapping
+// columns 0 and 2 of the primary layer's matrix puts them back; on top of the baseline it also composes with vibrance.
+static void nvrmHeadCscSwapRB(struct NvKmsKapiHeadRequestedConfig *hr)
+{
+    struct NvKmsKapiLayerRequestedConfig *lr = &hr->layerRequestedConfig[NVKMS_KAPI_LAYER_PRIMARY_IDX];
+    for (unsigned r = 0; r < 3; r++) {
+        const NvS32 t = lr->config.csc.m[r][0];
+        lr->config.csc.m[r][0] = lr->config.csc.m[r][2];
+        lr->config.csc.m[r][2] = t;
+    }
+    lr->flags.cscChanged = NV_TRUE;
 }
 void NVRMNVDAFramebuffer::surveyBar1()
 {
@@ -1727,7 +1803,7 @@ bool NVRMNVDAFramebuffer::kapiInit()
     struct NvKmsKapiCreateSurfaceParams sp = {};
     sp.planes[0].memory = fMem; sp.planes[0].offset = 0; sp.planes[0].pitch = fPitch;
     sp.width = fW; sp.height = fH; sp.format = NvKmsSurfaceMemoryFormatX8R8G8B8;
-    fScan30 = false; fHdrActive = false;   // the first scanout surface is 8-bit; a 30-bit one comes with a mode change
+    fHdr2Tested = 0; fDesktopDepth = 0; fScan30 = false; fHdrActive = false; fFrontRaw10 = false;   // the first scanout surface is 8-bit; a 30-bit one comes with a mode change
     fSurf = fKms->createSurface(fDev, &sp);
     if (!fSurf) {
         FBLOG("createSurface failed");
@@ -2424,7 +2500,7 @@ NvBool NVRMNVDAFramebuffer::submitConfig(struct NvKmsKapiRequestedModeSetConfig 
                                                         vh->flags.colorFormatChanged);
         if (full) nvrmApplyColorPrefs(vh);
         if (gHdrOn && fHdrCapable && vh->modeSetConfig.bActive) {
-            // HDR10: PQ in BT.2100 colorimetry, 10 bits, the composited pixels passed through untouched. Every config for the
+            // HDR10: PQ in BT.2100 colorimetry, 10 bits. Every config for the
             // head says so (a flip that left it out would fall back to SDR); a full mode set also flags the change, and also
             // when it turns HDR off.
             struct NvKmsKapiHeadModeSetConfig &mc = vh->modeSetConfig;
@@ -2432,7 +2508,9 @@ NvBool NVRMNVDAFramebuffer::submitConfig(struct NvKmsKapiRequestedModeSetConfig 
                 mc.hdrInfoFrame.enabled = NV_TRUE; mc.hdrInfoFrame.eotf = NVKMS_INFOFRAME_EOTF_ST2084;
                 mc.hdrInfoFrame.staticMetadata = fHdrMeta;
                 mc.colorimetry = NVKMS_OUTPUT_COLORIMETRY_BT2100;
-                mc.postcompColorPassthrough = NV_TRUE;
+                // NVKMS requires main-layer precomp passthrough for postcomp bypass.
+                // Keep normal composition (including the cursor) for experimental HDR10.
+                mc.postcompColorPassthrough = experimental30() ? NV_FALSE : NV_TRUE;
                 if (!gColorBpc && mc.colorBpc == 0) mc.colorBpc = 10;
                 mc.olut.enabled = NV_FALSE; mc.olut.lutSurface = NULL; mc.olut.lutEntries = 0;   // no gamma ramp on PQ content
             }
@@ -3325,6 +3403,8 @@ void NVRMNVDAFramebuffer::parseBootArgs()
     if (PE_parse_boot_argn("nvfbvib", &v, sizeof v) && v <= 200) gVibrance = (int)v - 100;
     gHdrOn = PE_parse_boot_argn("nvfbhdr", &v, sizeof v) && v;
     gRotScale = PE_parse_boot_argn("nvfbrotscale", &v, sizeof v) && v;
+    gExp30 = PE_parse_boot_argn("nvfb30bitexp", &v, sizeof v) && v == 1;
+    if (gExp30) FBLOG("nvfb30bitexp=1: experimental 4K depth negotiation requested");
     gTenBit = PE_parse_boot_argn("nvfb10bit", &v, sizeof v) && v;
     if (gHdrOn || gTenBit) FBLOG("%s%s", gTenBit ? "10-bit scanout on mode changes (nvfb10bit=1) " : "", gHdrOn ? "HDR10 advertised for PQ displays (nvfbhdr=1)" : "");
     if (gColorBpc || gColorFormat != 3 || gColorRange || gVibrance)
@@ -3351,6 +3431,11 @@ bool NVRMNVDAFramebuffer::start(IOService *provider)
     fKms = (struct NvKmsKapiFunctionsTable *)displayPtrs.kapi;
     fGpuId = (NvU32)propU64(provider, "gpu-id");
     fIndex = (unsigned)propU64(provider, "fb-index");
+    if (metaCast("NVRMAMDCompatFramebuffer")) {
+        setProperty("NVRMHDR6Compat", (unsigned long long)1, 32);
+        FBLOG("fb%u HDR6 compat class=%s NVIDIA parent=%u", fIndex, getMetaClass()->getClassName(),
+              (unsigned)(metaCast("NVRMNVDAFramebuffer") != nullptr));
+    }
     fConnectNotify = nvrmfbCall(connectNotifyFire, this);
     if (!fConnectNotify) { FBLOG("fb%u: connect notification allocation failed -- refusing to start", fIndex); return false; }
     nvrmDiscoverBar1(provider, &fBarLen, &fBar1Base);
@@ -3691,6 +3776,58 @@ IOReturn NVRMNVDAFramebuffer::enableController()
     }
     return kIOReturnSuccess;
 }
+// Pair only unscaled NVKMS entries. Preserve their clocks, sync and blanking exactly.
+// Keep a slot for an active alias when macOS replaces the timing array.
+unsigned NVRMNVDAFramebuffer::addHdr30Modes(unsigned n)
+{
+    if (!experimental30()) return n;
+    const unsigned base = n, limit = sizeof fDT / sizeof fDT[0] - 1;
+    for (unsigned i = 0; i < base && n < limit; ++i) {
+        const auto &src = fDT[i];
+        if ((src.detailedTimingModeID & 0xffff00ffu) != 0x10000u ||
+            src.dynamicRange == kIODynamicRangeHDR10 || !nvrmHdr30Raster(src)) continue;
+        const UInt32 id = 0x50000u | (src.detailedTimingModeID & 0xff00u);
+        bool present = false;
+        for (unsigned j = 0; j < n; ++j) {
+            const auto &t = fDT[j];
+            if (t.detailedTimingModeID == id || (t.dynamicRange == kIODynamicRangeHDR10 &&
+                !t.horizontalScaled && !t.verticalScaled && t.horizontalActive == src.horizontalActive &&
+                t.verticalActive == src.verticalActive && t.pixelClock == src.pixelClock &&
+                t.horizontalBlanking == src.horizontalBlanking && t.verticalBlanking == src.verticalBlanking)) {
+                present = true; break;
+            }
+        }
+        if (present) continue;
+        auto &hdr = fDT[n++];
+        hdr = src;
+        hdr.detailedTimingModeID = id;
+        hdr.dynamicRange = kIODynamicRangeHDR10;
+        hdr.bitsPerColorComponent = kIOBitsPerColorComponent10;
+        hdr.colorimetry = kIOColorimetryBT2100;
+        hdr.pixelEncoding = kIOPixelEncodingRGB444;
+        FBLOG("fb%u nvfb30bitexp: 4K HDR10 candidate 0x%x from 0x%x", fIndex, id, src.detailedTimingModeID);
+    }
+    return n;
+}
+bool NVRMNVDAFramebuffer::experimental30() const
+{
+    return gExp30 && gTenBit && gHdrOn && fHdrCapable && !fProxy && !fInternal && !gSurroundMaskOrig && !fTransform;
+}
+bool NVRMNVDAFramebuffer::offers30(const IODetailedTimingInformationV2 &d) const
+{
+    return experimental30() && (d.detailedTimingModeID >> 16) != 4 && nvrmHdr30Raster(d);
+}
+bool NVRMNVDAFramebuffer::primary10(const IODetailedTimingInformationV2 &d) const
+{
+    return experimental30() && nvrmHdr4Primary10(d);
+}
+IOIndex NVRMNVDAFramebuffer::maxDesktopDepth(const IODetailedTimingInformationV2 &d) const
+{
+    // WindowServer keeps the desktop's depth index when it switches to an HDR10 timing (HiDPI desktops and saved
+    // preferences ask for the twin at depth 1). Offer depth 1 on HDR10 twins too: getPixelInformation reports the
+    // same RGB10 descriptor for depth 0 and 1 there, and setDisplayMode accepts both.
+    return offers30(d) ? 1 : 0;
+}
 IOReturn NVRMNVDAFramebuffer::setDisplayMode(IODisplayModeID mode, IOIndex depth)
 {
     FBLOG("fb%u setDisplayMode 0x%x depth %d (current 0x%x)", fIndex, (unsigned)mode, (int)depth, (unsigned)fCurId);
@@ -3703,7 +3840,11 @@ IOReturn NVRMNVDAFramebuffer::setDisplayMode(IODisplayModeID mode, IOIndex depth
         return kIOReturnTimeout;
     }
     fNewIdOnce = 0;
-    if (depth != 0) return kIOReturnUnsupportedMode;
+    if (depth) {
+        const int i = dtIndex(mode);
+        if (depth != 1 || mode == kModeId || (mode >> 16) == 4 || i < 0 || !maxDesktopDepth(fDT[i]))
+            return kIOReturnUnsupportedMode;
+    }
     IOReturn result;
     if ((mode >> 16) == 4 && fSurN) {
         result = dtIndex(mode) >= 0 ? switchSurround(mode) : kIOReturnUnsupportedMode;
@@ -3715,7 +3856,7 @@ IOReturn NVRMNVDAFramebuffer::setDisplayMode(IODisplayModeID mode, IOIndex depth
     } else {
         int i = dtIndex(mode);
         if (i < 0) return kIOReturnUnsupportedMode;
-        if (mode == fCurId && dtIsCurrent(fDT[i])) {
+        if (mode == fCurId && depth == fDesktopDepth && dtIsCurrent(fDT[i])) {
             result = fModeSet ? kIOReturnSuccess : (applyMode() ? kIOReturnSuccess : kIOReturnError);
         } else {
             struct NvKmsKapiDisplayMode m = {};
@@ -3729,13 +3870,29 @@ IOReturn NVRMNVDAFramebuffer::setDisplayMode(IODisplayModeID mode, IOIndex depth
                 fPendingScaled = dt.horizontalScaled && dt.verticalScaled;
                 fPendingLoad = nvrmScalerLoad(dt.horizontalActive, dt.verticalActive, dt.horizontalScaled, dt.verticalScaled, hz);
             }
-            result = switchMode(mode, m, w, h, dt.scalerFlags & kIOScaleRotateFlags);
+            result = switchMode(mode, m, w, h, dt.scalerFlags & kIOScaleRotateFlags, depth);
             if (result == kIOReturnSuccess) fCurDT = dt;
         }
     }
     // macOS need not send the cursor image again after a mode change, so size the one on the plane for the new mode.
     if (result == kIOReturnSuccess && fCurHaveImage) cursorPack();
-    if (result == kIOReturnSuccess) refreshDisplayAudioProperties();
+    if (result == kIOReturnSuccess) {
+        fDesktopDepth = depth;
+        if (gExp30) {
+            // Report the actual pixel descriptor at the accepted depth. This
+            // does not assert that WindowServer has delivered a 10-bit frame.
+            IOPixelInformation desc = {};
+            const bool described = getPixelInformation(mode, depth, kIOFBSystemAperture, &desc) == kIOReturnSuccess;
+            setProperty("NVRMHDR4Mode", (unsigned long long)(UInt32)mode, 32);
+            setProperty("NVRMHDR4DesktopBpc", (unsigned long long)(described ? desc.bitsPerComponent : 0), 32);
+            FBLOG("HDR4 selected mode=0x%x index=%u descriptorBpc=%u scan30=%u hdr=%u",
+                  (unsigned)mode, (unsigned)depth, (unsigned)(described ? desc.bitsPerComponent : 0), (unsigned)fScan30, (unsigned)fHdrActive);
+            setProperty("NVRMExpDesktopDepth", (unsigned long long)depth, 32);
+            setProperty("NVRMExpScan30", (unsigned long long)fScan30, 32);
+            setProperty("NVRMExpHDRActive", (unsigned long long)fHdrActive, 32);
+        }
+        refreshDisplayAudioProperties();
+    }
     return result;
 }
 void NVRMNVDAFramebuffer::publishStartupTiming()
@@ -3751,7 +3908,7 @@ IOReturn NVRMNVDAFramebuffer::getCurrentDisplayMode(IODisplayModeID *mode, IOInd
     const UInt32 once = fNewIdOnce;
     if (once && OSCompareAndSwap(once, 0, &fNewIdOnce)) id = (IODisplayModeID)once;
     if (mode) *mode = id;
-    if (depth) *depth = 0;
+    if (depth) *depth = fDesktopDepth;
     return kIOReturnSuccess;
 }
 void NVRMNVDAFramebuffer::publishRotatedSizes(bool force)
@@ -4073,7 +4230,7 @@ int NVRMNVDAFramebuffer::dtIndex(IODisplayModeID id) const
     for (unsigned i = 0; i < fNDT; i++) if ((IODisplayModeID)fDT[i].detailedTimingModeID == id) return (int)i;
     return -1;
 }
-IOReturn NVRMNVDAFramebuffer::switchMode(IODisplayModeID id, const struct NvKmsKapiDisplayMode &m, NvU32 w, NvU32 h, UInt32 transform)
+IOReturn NVRMNVDAFramebuffer::switchMode(IODisplayModeID id, const struct NvKmsKapiDisplayMode &m, NvU32 w, NvU32 h, UInt32 transform, IOIndex depth)
 {
     NVRMDisplayGate gate; if (!gate.valid()) return kIOReturnNoMemory;
     if (fSubmissionFaulted) return kIOReturnNotReady;
@@ -4091,17 +4248,18 @@ IOReturn NVRMNVDAFramebuffer::switchMode(IODisplayModeID id, const struct NvKmsK
     // A 30-bit mode (HDR10, or nvfb10bit=1) scans an X2B10G10R10 surface; the accelerator is told in the nvScanoutInfo reply.
     const bool ten = fHdrWant || gTenBit;
     const bool hdrBefore = fHdrActive;
-    fHdrActive = fHdrWant;
     sp.width = w; sp.height = h; sp.format = ten ? NvKmsSurfaceMemoryFormatX2B10G10R10 : NvKmsSurfaceMemoryFormatX8R8G8B8;
     struct NvKmsKapiSurface *ns = fKms->createSurface(fDev, &sp);
-    if (!ns) { fHdrActive = hdrBefore; FBLOG("switchMode 0x%x: createSurface %ux%u pitch %u FAILED", (unsigned)id, w, h, pitch); return kIOReturnNoMemory; }
+    if (!ns) { FBLOG("switchMode 0x%x: createSurface %ux%u pitch %u FAILED", (unsigned)id, w, h, pitch); return kIOReturnNoMemory; }
     struct NvKmsKapiRequestedModeSetConfig *cfg = (struct NvKmsKapiRequestedModeSetConfig *)IOMalloc(sizeof *cfg);
     struct NvKmsKapiModeSetReplyConfig *rep = (struct NvKmsKapiModeSetReplyConfig *)IOMalloc(sizeof *rep);
     if (!cfg || !rep) { if (cfg) IOFree(cfg, sizeof *cfg); if (rep) IOFree(rep, sizeof *rep); fKms->destroySurface(fDev, ns); return kIOReturnNoMemory; }
     NvBool ok = NV_FALSE;
+    fHdrActive = fHdrWant;   // all allocations succeeded; a rejected commit restores hdrBefore
     // Boot-arg nvfbkeepfront=1: carry the frame on screen through the mode set (see nvrmKeepFrontSurface).
     UInt32 keepArg = 0; PE_parse_boot_argn("nvfbkeepfront", &keepArg, sizeof keepArg);
-    const bool keepFront = nvrmKeepFrontSurface(keepArg != 0, fFrontSurf != nullptr, fFrontSurf == fSurf, fW, fH, w, h, fCurTransform, transform);
+    const bool keepFront = depth == fDesktopDepth && (!gExp30 || (fScan30 == ten && hdrBefore == fHdrActive)) &&
+        nvrmKeepFrontSurface(keepArg != 0, fFrontSurf != nullptr, fFrontSurf == fSurf, fW, fH, w, h, fCurTransform, transform);
     struct NvKmsKapiSurface *shown = keepFront ? fFrontSurf : ns;
     for (int commit = 0; commit < 2; commit++) {
         nvu_zero(cfg, sizeof *cfg); nvu_zero(rep, sizeof *rep);
@@ -4121,6 +4279,20 @@ IOReturn NVRMNVDAFramebuffer::switchMode(IODisplayModeID id, const struct NvKmsK
         FBLOG("switchMode 0x%x: %s %ux%u -> raster %ux%u @%u mHz pclk %u rotation 0x%x -> %u (flipResult %d)", (unsigned)id,
               commit ? "COMMIT" : "test", w, h, m.timings.hVisible, m.timings.vVisible, m.timings.refreshRate,
               m.timings.pixelClockHz, (unsigned)transform, (unsigned)ok, (int)rep->flipResult);
+        if (!commit && experimental30() && fHdrWant && !transform && w == 3840 && h == 2160 &&
+            (id == 0x50000 || id == 0x50600) && shown == ns && ten && gNDpy == 1) {
+            const unsigned bit = id == 0x50000 ? 1u : 2u;
+            const char *key = bit == 1 ? "NVRMHDR2Test60" : "NVRMHDR2Test30";
+            if (ok) {
+                setProperty(key, (unsigned long long)0x1010, 32); // D passed preflight
+            } else if (!(fHdr2Tested & bit) && !fSubmissionFaulted) {
+                fHdr2Tested |= bit;
+                auto *s8 = !fScan30 && fW == w && fH == h && fPitch == pitch ? fSurf : nullptr;
+                const unsigned result = 0x1000u | nvrmHdr2Probes(true, fKms, fDev, cfg, rep, fHead, s8);
+                setProperty(key, (unsigned long long)result, 32);
+                FBLOG("HDR2 probes: id=0x%x attempted=0x%x passed=0x%x (test only)", (unsigned)id, result >> 8, result & 255);
+            }
+        }
         if (!ok) break;
     }
     IOFree(cfg, sizeof *cfg); IOFree(rep, sizeof *rep);
@@ -4136,7 +4308,7 @@ IOReturn NVRMNVDAFramebuffer::switchMode(IODisplayModeID id, const struct NvKmsK
     }
     struct NvKmsKapiSurface *old = fSurf;
     fScan30 = ten;
-    fSurf = ns; fFrontSurf = shown; fMode = m; fW = w; fH = h; fPitch = pitch;
+    fSurf = ns; fFrontSurf = shown; fFrontRaw10 = false; fMode = m; fW = w; fH = h; fPitch = pitch;
     fRasterW = m.timings.hVisible; fRasterH = m.timings.vVisible; fCurId = id; fModeSet = true; fModeSwitches++;
     fCurShownKnown = false;   // the mode set named no cursor
     publishFlipWait();
@@ -4208,7 +4380,7 @@ IOReturn NVRMNVDAFramebuffer::validateDetailedTiming(void *description, IOByteCo
         IODisplayModeInformation *info = &((IOFBDisplayModeDescription *)description)->info;
         const bool scaled = d->horizontalScaled && d->verticalScaled;
         const UInt64 tot = (UInt64)(d->horizontalActive + d->horizontalBlanking) * (d->verticalActive + d->verticalBlanking);
-        info->maxDepthIndex = 0;
+        info->maxDepthIndex = maxDesktopDepth(*d);
         info->nominalWidth = scaled ? d->horizontalScaled : d->horizontalActive;
         info->nominalHeight = scaled ? d->verticalScaled : d->verticalActive;
         info->refreshRate = tot ? (UInt32)((d->pixelClock << 16) / tot) : 0;
@@ -4404,7 +4576,7 @@ IOReturn NVRMNVDAFramebuffer::switchSurround(IODisplayModeID id)
     IOFree(cfg, sizeof *cfg); IOFree(rep, sizeof *rep);
     if (!ok) { if (!fSubmissionFaulted) fKms->destroySurface(fDev, ns); return kIOReturnUnsupportedMode; }
     struct NvKmsKapiSurface *old = fSurf;
-    fSurf = ns; fFrontSurf = ns; fSurActive = true; fMode = fSur[0].mode; fW = w; fH = h; fPitch = pitch;
+    fSurf = ns; fFrontSurf = ns; fFrontRaw10 = false; fSurActive = true; fMode = fSur[0].mode; fW = w; fH = h; fPitch = pitch;
     fRasterW = w; fRasterH = h; fCurId = id; fModeSet = true; fModeSwitches++; fCurShownKnown = false;
     publishFlipWait(); fHwVblTries = 0; fCurTransform = 0;
     if (old && old != ns) fKms->destroySurface(fDev, old);
@@ -4557,6 +4729,7 @@ IOReturn NVRMNVDAFramebuffer::setDetailedTimings(OSArray *array)
     { UInt32 der = 0; if (PE_parse_boot_argn("nvfbderived", &der, sizeof der) && der) n = addDerivedRateModes(n); }   // opt-in, #478
     n = addRotatedDesktops(n);
     if (gSurroundMask && !fHidden) { const unsigned s = addSurroundMode(0); if (s) n = s; }   // a surround group offers its combined mode only
+    n = addHdr30Modes(n);
     fNDT = n;
     setProperty(kIOFBDetailedTimingsKey, array);
     fBootInDT = false;
@@ -4582,7 +4755,7 @@ IOReturn NVRMNVDAFramebuffer::setDetailedTimings(OSArray *array)
     if (fCurId == kModeId || dtIndex(fCurId) < 0 || !dtIsCurrent(fDT[dtIndex(fCurId)])) {
         for (unsigned i = 0; i < n; i++) {
             const IODetailedTimingInformationV2 &d = fDT[i];
-            if (!dtIsBootRaster(d)) continue;
+            if (!dtIsBootRaster(d) || (experimental30() && d.dynamicRange == kIODynamicRangeHDR10)) continue;
             FBLOG("setDetailedTimings: boot raster %ux%u@%u is dt 0x%x -- that is the current mode now (no modeset)",
                   fBootW, fBootH, (fBootMode.timings.refreshRate + 500) / 1000, d.detailedTimingModeID);
             fCurId = (IODisplayModeID)d.detailedTimingModeID; fBootInDT = true;
@@ -4640,6 +4813,10 @@ void NVRMNVDAFramebuffer::publishTimingCaps()
     }
     OSData *g = OSData::withBytes(&r, sizeof r);
     if (g) { setProperty(kIOFBTimingRangeKey, g); g->release(); }
+    if (gExp30) {
+        setProperty("NVRMExpHDR30", (unsigned long long)1, 32);
+        setProperty("NVRMHDR2Version", (unsigned long long)2, 32);
+    }
     setProperty(kIOFBProbeOptionsKey, (unsigned long long)kNVRMFBSetTransform, 32);
     FBLOG("fbmodes: published IOFBScalerInfo (up+down+rotate, max %ux%u) + IOFBTimingRange (25 MHz..%u MHz, 23..%u Hz) + IOFBProbeOptions 0x%x",
           fScalerMaxW, fScalerMaxH, (unsigned)kNvrmMaxPixelClockMHz, (unsigned)kNvrmMaxFrameRate, (unsigned)kNVRMFBSetTransform);
@@ -4664,11 +4841,12 @@ IOReturn NVRMNVDAFramebuffer::getInformationForDisplayMode(IODisplayModeID mode,
         NvU32 rw = 0, rh = 0; dtRasterTurned(&d, &rw, &rh);
         const bool scaled = d.horizontalScaled && d.verticalScaled && !(d.horizontalScaled == rw && d.verticalScaled == rh);
         info->refreshRate = tot ? (UInt32)((d.pixelClock << 16) / tot) : (60u << 16);
-        info->maxDepthIndex = 0;
+        info->maxDepthIndex = maxDesktopDepth(d);
         // without ValidForHiRes, scaled modes stay out of the public mode list and HiDPI "looks like" sizes never show (#354)
         info->flags = kDisplayModeValidFlag | kDisplayModeSafeFlag | kDisplayModeAcceleratorBackedFlag
             | (scaled ? kDisplayModeNotPresetFlag | kDisplayModeValidForHiResFlag : 0);
-        if (!scaled && d.horizontalActive == fBootW && d.verticalActive == fBootH)
+        if (!scaled && d.horizontalActive == fBootW && d.verticalActive == fBootH &&
+            !(experimental30() && d.dynamicRange == kIODynamicRangeHDR10))
             info->flags |= (fTransform ? 0 : kDisplayModeNativeFlag) | kDisplayModeDefaultFlag;
         info->imageWidth = fEdidMmW; info->imageHeight = fEdidMmH;
         return kIOReturnSuccess;
@@ -4729,7 +4907,7 @@ IOReturn NVRMNVDAFramebuffer::getTimingInfoForDisplayMode(IODisplayModeID mode, 
 }
 IOReturn NVRMNVDAFramebuffer::getPixelInformation(IODisplayModeID mode, IOIndex depth, IOPixelAperture aperture, IOPixelInformation *pi)
 {
-    if (depth != 0 || aperture != kIOFBSystemAperture || !pi) return kIOReturnUnsupportedMode;
+    if ((depth && (depth != 1 || mode == kModeId || fProxy)) || aperture != kIOFBSystemAperture || !pi) return kIOReturnUnsupportedMode;
     if (fProxy) {
         if (mode != kModeId) return kIOReturnUnsupportedMode;
         nvu_zero(pi, sizeof *pi);
@@ -4739,9 +4917,12 @@ IOReturn NVRMNVDAFramebuffer::getPixelInformation(IODisplayModeID mode, IOIndex 
         strlcpy(pi->pixelFormat, IO32BitDirectPixels, sizeof pi->pixelFormat);
         return kIOReturnSuccess;
     }
+    bool rgb10 = false;
     NvU32 pw = fBootW ? fBootW : fW, ph = fBootH ? fBootH : fH, pp = fBootPitch ? fBootPitch : fPitch;
     if (mode != kModeId) {
         int i = dtIndex(mode); if (i < 0) return kIOReturnUnsupportedMode;
+        if (depth && !maxDesktopDepth(fDT[i])) return kIOReturnUnsupportedMode;
+        rgb10 = depth == 1 || primary10(fDT[i]);
         pw = fDT[i].horizontalScaled ? fDT[i].horizontalScaled : fDT[i].horizontalActive;
         ph = fDT[i].verticalScaled ? fDT[i].verticalScaled : fDT[i].verticalActive;
         pp = (pw * 4 + fPitchAlign - 1) & ~(fPitchAlign - 1);
@@ -4751,6 +4932,11 @@ IOReturn NVRMNVDAFramebuffer::getPixelInformation(IODisplayModeID mode, IOIndex 
     pi->bitsPerPixel = 32; pi->pixelType = kIORGBDirectPixels; pi->componentCount = 3; pi->bitsPerComponent = 8;
     pi->componentMasks[0] = 0x00ff0000; pi->componentMasks[1] = 0x0000ff00; pi->componentMasks[2] = 0x000000ff;
     strlcpy(pi->pixelFormat, IO32BitDirectPixels, sizeof pi->pixelFormat);
+    if (rgb10) {
+        pi->bitsPerComponent = 10;
+        pi->componentMasks[0] = 0x3ff00000; pi->componentMasks[1] = 0x000ffc00; pi->componentMasks[2] = 0x000003ff;
+        strlcpy(pi->pixelFormat, kIO30BitDirectPixels, sizeof pi->pixelFormat);
+    }
     pi->flags = 0;
     FBLOGV("getPixelInformation 0x%x ap %d -> %ux%u bytesPerRow %u", (unsigned)mode, (int)aperture, pw, ph, pp);
     return kIOReturnSuccess;
@@ -4902,6 +5088,34 @@ SYSCTL_INT(_debug, OID_AUTO, nvrmfb_flip_interval, CTLFLAG_RW | CTLFLAG_LOCKED, 
 SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_flip_us_sum, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gFlipUsSum, "microseconds spent in pure-flip applyModeSetConfig");
 SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_flip_n, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gFlipN, "pure flips timed");
 SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_flip_us_max, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gFlipUsMax, "the slowest pure flip, us");
+// HDR5 diagnostics for the primary framebuffer. Counters reflect successful
+// method calls, not a DP link analyser. No frame contents or identifiers.
+struct NVRMHdr5Stats {
+    SInt64 queries = 0, display10 = 0, controller10 = 0, current10 = 0;
+    SInt64 request10 = 0, direct8 = 0, home30 = 0;
+    void recordRead(IOSelect attr, uintptr_t bits)
+    {
+        OSAddAtomic64(1, &queries);
+        if (!(bits & kIODisplayRGBColorComponentBits10)) return;
+        if (attr == kConnectionColorDepthsSupported) OSAddAtomic64(1, &display10);
+        if (attr == kConnectionControllerDepthsSupported) OSAddAtomic64(1, &controller10);
+        if (attr == kConnectionControllerColorDepth) OSAddAtomic64(1, &current10);
+    }
+    void recordFlip(bool accepted, bool hdr, bool external, bool scan30)
+    {
+        if (!accepted || !hdr) return;
+        if (external) OSAddAtomic64(1, &direct8);
+        else if (scan30) OSAddAtomic64(1, &home30);
+    }
+};
+static NVRMHdr5Stats gHdr5Stats;
+SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_hdr5_queries, CTLFLAG_RD | CTLFLAG_LOCKED, &gHdr5Stats.queries, "connection depth reads with output storage");
+SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_hdr5_display10, CTLFLAG_RD | CTLFLAG_LOCKED, &gHdr5Stats.display10, "display capability replies including RGB10");
+SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_hdr5_controller10, CTLFLAG_RD | CTLFLAG_LOCKED, &gHdr5Stats.controller10, "controller capability replies including RGB10");
+SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_hdr5_current10, CTLFLAG_RD | CTLFLAG_LOCKED, &gHdr5Stats.current10, "controller selection replies for RGB10");
+SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_hdr5_request10, CTLFLAG_RD | CTLFLAG_LOCKED, &gHdr5Stats.request10, "RGB10 controller requests received, not hardware readback");
+SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_hdr5_direct8, CTLFLAG_RD | CTLFLAG_LOCKED, &gHdr5Stats.direct8, "accepted external X8R8G8B8 flips during HDR");
+SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_hdr5_home30, CTLFLAG_RD | CTLFLAG_LOCKED, &gHdr5Stats.home30, "accepted returns to the 30-bit framebuffer during HDR");
 static bool gFbSysctl = false;
 void nvrmfbColorChanged(bool needsModeset);
 static int nvrmfbColorSysctl SYSCTL_HANDLER_ARGS
@@ -4934,6 +5148,13 @@ static void nvrmfbInstallSysctl(void)
     sysctl_register_oid(&sysctl__debug_nvrmfb_flip_interval); sysctl_register_oid(&sysctl__debug_nvrmfb_flip_us_sum);
     sysctl_register_oid(&sysctl__debug_nvrmfb_flip_n); sysctl_register_oid(&sysctl__debug_nvrmfb_flip_us_max);
     sysctl_register_oid(&sysctl__debug_nvrmfb_flip_lean);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_hdr5_queries);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_hdr5_display10);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_hdr5_controller10);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_hdr5_current10);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_hdr5_request10);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_hdr5_direct8);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_hdr5_home30);
     sysctl_register_oid(&sysctl__debug_nvrmfb_flip_latch); sysctl_register_oid(&sysctl__debug_nvrmfb_flip_latch_waits);
     sysctl_register_oid(&sysctl__debug_nvrmfb_flip_latch_timeouts); sysctl_register_oid(&sysctl__debug_nvrmfb_flip_latch_max_us);
     sysctl_register_oid(&sysctl__debug_nvrmfb_flip_latch_late); sysctl_register_oid(&sysctl__debug_nvrmfb_flip_latch_deferred); sysctl_register_oid(&sysctl__debug_nvrmfb_flip_latch_auto);
@@ -5197,11 +5418,12 @@ IOReturn NVRMNVDAFramebuffer::callPlatformFunction(const OSSymbol *functionName,
         struct NVRMFlipRequest *f = (struct NVRMFlipRequest *)param1;
         if (!f || f->version != NVRM_FLIP_ABI_VERSION) return kIOReturnBadArgument;
         int rc = -1;
-        const bool home = (f->flags & 1u) != 0;
+        const bool home = (f->flags & NVRM_FLIP_FLAG_HOME) != 0;
         const bool pureHome = home && fModeSet;
+        const bool raw = !home && (f->flags & NVRM_FLIP_FLAG_RAW_L10R) != 0;
         if (pureHome) { fHomePure++; if (fHomePure <= 4) FBLOG("home flip #%u: pure (head %u already lit, no modeset)", fHomePure, fHead); }
         bool ok = flipToMemory(home ? nullptr : (struct NvKmsKapiMemory *)f->kapiMemory,
-                               f->width, f->height, f->pitch, &rc, !home || pureHome, f->allocationCookie);
+                               f->width, f->height, f->pitch, &rc, !home || pureHome, f->allocationCookie, raw);
         f->flipResult = rc;
         // Busy: the previous flip is still on its way to the panel; the caller keeps its frame and presents the next.
         return ok ? kIOReturnSuccess : rc == (int)NV_KMS_FLIP_RESULT_IN_PROGRESS ? kIOReturnBusy : (fHeadSlept || !rmGpuReady()) ? kIOReturnNotReady : kIOReturnIOError;
@@ -5211,7 +5433,8 @@ IOReturn NVRMNVDAFramebuffer::callPlatformFunction(const OSSymbol *functionName,
         if (!f || f->version != NVRM_FLIP_ABI_VERSION) return kIOReturnBadArgument;
         int rc = -1;
         bool ok = flipToMemory((struct NvKmsKapiMemory *)f->kapiMemory,
-                               f->width, f->height, f->pitch, &rc, false, f->allocationCookie);
+                               f->width, f->height, f->pitch, &rc, false, f->allocationCookie,
+                               (f->flags & NVRM_FLIP_FLAG_RAW_L10R) != 0);
         f->flipResult = rc;
         return ok ? kIOReturnSuccess : rc == (int)NV_KMS_FLIP_RESULT_IN_PROGRESS ? kIOReturnBusy : (fHeadSlept || !rmGpuReady()) ? kIOReturnNotReady : kIOReturnIOError;
     }
@@ -5231,7 +5454,7 @@ IOReturn NVRMNVDAFramebuffer::callPlatformFunction(const OSSymbol *functionName,
 }
 
 bool NVRMNVDAFramebuffer::flipToMemory(struct NvKmsKapiMemory *mem, unsigned w, unsigned h,
-                                   unsigned pitch, int *rcOut, bool pure, UInt64 cookie)
+                                   unsigned pitch, int *rcOut, bool pure, UInt64 cookie, bool rawL10r)
 {
     NVRMDisplayGate gate; if (!gate.valid() || fSubmissionFaulted) return false;
     if (mem) {
@@ -5247,6 +5470,12 @@ bool NVRMNVDAFramebuffer::flipToMemory(struct NvKmsKapiMemory *mem, unsigned w, 
                   w, h, pitch, fW, fH, fPitch); }
         return false;
     }
+    // Raw l10r memory is only flipped when the framebuffer's own scanout surface is 30-bit (fScan30); it is read as
+    // X2B10G10R10 (red and blue swapped) and the layer CSC swaps them back. 8-bit BGRA flips keep the old X8R8G8B8
+    // surface, whether or not fScan30 is set (with nvfb10bit=1 the copy target is 30-bit even in SDR modes).
+    if (rawL10r && !fScan30) return false;
+    const bool raw10 = rawL10r;
+    const unsigned fmt30 = raw10 ? 1u : 0u;
     struct NvKmsKapiSurface *surf = mem ? nullptr : fSurf;
     // Sampled before the lookup and stored with a new entry: an entry made across a grant/release keeps the older epoch
     // and so can never look current. Flips on one framebuffer come from its own display pipe; no other one reads this cache.
@@ -5260,7 +5489,8 @@ bool NVRMNVDAFramebuffer::flipToMemory(struct NvKmsKapiMemory *mem, unsigned w, 
         // change. Requiring the current epoch makes a reused address always take a fresh surface.
         for (unsigned i = 0; i < fFlipCacheN; i++)
             if (fFlipCache[i].epoch == epoch && fFlipCache[i].cookie == cookie && fFlipCache[i].mem == mem &&
-                fFlipCache[i].pitch == pitch && fFlipCache[i].w == w && fFlipCache[i].h == h) { surf = fFlipCache[i].surf; break; }
+                fFlipCache[i].pitch == pitch && fFlipCache[i].w == w && fFlipCache[i].h == h &&
+                fFlipCache[i].fmt30 == fmt30) { surf = fFlipCache[i].surf; break; }
         IOSimpleLockUnlockEnableInterrupt(fFlipCacheLock, state);
     }
     if (!surf) {
@@ -5292,11 +5522,11 @@ bool NVRMNVDAFramebuffer::flipToMemory(struct NvKmsKapiMemory *mem, unsigned w, 
         if (!pin) return false;
         struct NvKmsKapiCreateSurfaceParams sp = {};
         sp.planes[0].memory = pin; sp.planes[0].offset = 0; sp.planes[0].pitch = pitch;
-        sp.width = w; sp.height = h; sp.format = NvKmsSurfaceMemoryFormatX8R8G8B8;
+        sp.width = w; sp.height = h; sp.format = raw10 ? NvKmsSurfaceMemoryFormatX2B10G10R10 : NvKmsSurfaceMemoryFormatX8R8G8B8;
         surf = fKms->createSurface(fDev, &sp);
         if (!surf) { fKms->freeMemory(fDev, pin); return false; }
         entry.mem = mem; entry.surf = surf; entry.pin = pin; entry.cookie = cookie; entry.epoch = epoch;
-        entry.w = w; entry.h = h; entry.pitch = pitch;
+        entry.w = w; entry.h = h; entry.pitch = pitch; entry.fmt30 = fmt30;
         if (slot >= fFlipCacheN) fFlipCacheN = slot + 1;
     }
     struct NvKmsKapiRequestedModeSetConfig *cfg =
@@ -5308,6 +5538,7 @@ bool NVRMNVDAFramebuffer::flipToMemory(struct NvKmsKapiMemory *mem, unsigned w, 
     cfg->headsMask = 1u << fHead;
     struct NvKmsKapiHeadRequestedConfig *hr = &cfg->headRequestedConfig[fHead];
     nvrmHeadConfigBaseline(hr);
+    if (raw10) nvrmHeadCscSwapRB(hr);
     hr->modeSetConfig.bActive = NV_TRUE;
     hr->modeSetConfig.numDisplays = 1;
     hr->modeSetConfig.displays[0] = fDisplay;
@@ -5316,7 +5547,8 @@ bool NVRMNVDAFramebuffer::flipToMemory(struct NvKmsKapiMemory *mem, unsigned w, 
     const bool lean = pure && gFlipLean;
     if (lean) {
         hr->flags.olutFpNormScaleChanged = NV_FALSE;
-        for (unsigned i = 0; i < NVKMS_KAPI_LAYER_MAX; i++) hr->layerRequestedConfig[i].flags.cscChanged = NV_FALSE;
+        if (raw10 == fFrontRaw10)
+            for (unsigned i = 0; i < NVKMS_KAPI_LAYER_MAX; i++) hr->layerRequestedConfig[i].flags.cscChanged = NV_FALSE;
     }
     struct NvKmsKapiLayerRequestedConfig *lr = &hr->layerRequestedConfig[NVKMS_KAPI_LAYER_PRIMARY_IDX];
     lr->config.surface = surf;
@@ -5338,7 +5570,9 @@ bool NVRMNVDAFramebuffer::flipToMemory(struct NvKmsKapiMemory *mem, unsigned w, 
     IOFree(cfg, sizeof *cfg); IOFree(rep, sizeof *rep);
     if (rcOut) *rcOut = rc;
     const bool accepted = ok && rc == NV_KMS_FLIP_RESULT_SUCCESS;
-    if (accepted) fFrontSurf = surf;
+    if (accepted) { fFrontSurf = surf; fFrontRaw10 = raw10; }
+    // External surfaces are X8R8G8B8 in 8-bit modes and X2B10G10R10 in 30-bit modes (raw l10r, corrected by the layer CSC).
+    if (gExp30 && fIndex == 0) gHdr5Stats.recordFlip(accepted, fHdrActive, mem != nullptr, fScan30);
     fFlipCount++;
     if (fFlipCount <= 8 || (fFlipCount % 600) == 0)
         FBLOG("flipToMemory #%u -> ok %u rc %d (surface %s memory %s)",
@@ -5515,6 +5749,7 @@ bool NVRMNVDAFramebuffer::applyVibrance()
     nvu_zero(&lr->config.csc, sizeof lr->config.csc);
     int sm[3][3]; nvrmSaturationMatrix(gVibrance, sm);
     for (int r = 0; r < 3; r++) for (int c = 0; c < 3; c++) lr->config.csc.m[r][c] = sm[r][c];
+    if (fFrontRaw10) nvrmHeadCscSwapRB(hr);
     lr->flags.cscChanged = NV_TRUE;
     const NvBool ok = submitConfig(cfg, rep, NV_TRUE, false, true);
     FBLOG("fb%u: vibrance %d -> %s", fIndex, gVibrance, ok ? "committed" : "REFUSED");
@@ -5568,6 +5803,25 @@ IOReturn NVRMNVDAFramebuffer::getAttribute(IOSelect attribute, uintptr_t *value)
     }
     return r;
 }
+// The legacy connection attributes must agree with the RGB10 timing offer: any validated PQ (HDR10) EDID on a
+// DisplayPort head gets the RGB10 depth replies while the committed mode runs an HDR10 twin.
+uintptr_t NVRMNVDAFramebuffer::hdr5Depth(IOIndex connectIndex, IOSelect attribute) const
+{
+    constexpr uintptr_t rgb8 = kIODisplayRGBColorComponentBits8;
+    constexpr uintptr_t rgb10 = kIODisplayRGBColorComponentBits10;
+    if (connectIndex != 0 || !experimental30() || gNDpy <= 0 || fIndex >= (unsigned)gNDpy ||
+        fDpyLost || fHidden || gDpy[fIndex].mst || gDpy[fIndex].hdaConnectorType != 0x400 ||
+        (gColorBpc && gColorBpc != 10) || (gColorFormat && gColorFormat != (int)kNvrmColorFormatAuto) ||
+        fEdidSize < 256 || (fEdidSize & 127) || !nvrmEdidValid(fEdid, fEdidSize) ||
+        !nvrmEdidHdrPq(fEdid, fEdidSize, nullptr)) return rgb8;
+
+    // This selector is the controller setting, not a capability mask or a measurement of wire depth. Never infer
+    // it just from fScan30: nvfb10bit also enables 30-bit surfaces in SDR. The committed mode and the HDR policy in
+    // submitConfig must both request 10 bpc.
+    if (attribute == kConnectionControllerColorDepth)
+        return fModeSet && !fHeadSlept && fHdrActive && fScan30 && nvrmHdr4Primary10(fCurDT) ? rgb10 : rgb8;
+    return rgb8 | rgb10;
+}
 IOReturn NVRMNVDAFramebuffer::getAttributeForConnection(IOIndex connectIndex, IOSelect attribute, uintptr_t *value)
 {
     FBSEL(attribute);
@@ -5575,9 +5829,14 @@ IOReturn NVRMNVDAFramebuffer::getAttributeForConnection(IOIndex connectIndex, IO
     case kConnectionEnable: if (value) *value = (fDpyLost || fHidden) ? 0 : 1; FBLOGV("getAFC '%s' -> enable %u", _s, (unsigned)((fDpyLost || fHidden) ? 0 : 1)); return kIOReturnSuccess;
     case kConnectionFlags:  if (value) *value = fInternal ? kIOConnectionBuiltIn : 0; return kIOReturnSuccess;
     case kConnectionColorModesSupported:       if (value) *value = 0x00000001; return kIOReturnSuccess;
-    case kConnectionColorDepthsSupported:      if (value) *value = 0x00000002; return kIOReturnSuccess;
-    case kConnectionControllerColorDepth:      if (value) *value = 0x00000002; return kIOReturnSuccess;
-    case kConnectionControllerDepthsSupported: if (value) *value = 0x00000002; return kIOReturnSuccess;
+    case kConnectionColorDepthsSupported:
+    case kConnectionControllerDepthsSupported:
+    case kConnectionControllerColorDepth:
+        if (value) {
+            *value = hdr5Depth(connectIndex, attribute);
+            if (gExp30 && fIndex == 1 && !connectIndex) gHdr5Stats.recordRead(attribute, *value);
+        }
+        return kIOReturnSuccess;
     case kConnectionColorMode:                 if (value) *value = 0x00000001; return kIOReturnSuccess;
     case kConnectionCheckEnable:               if (value) *value = (fDpyLost || fHidden) ? 0 : 1; return kIOReturnSuccess;
     case kConnectionDisplayFlags:              if (value) *value = 0; return kIOReturnSuccess;
@@ -5797,6 +6056,8 @@ IOReturn NVRMNVDAFramebuffer::setAttributeForConnection(IOIndex connectIndex, IO
 {
     FBSEL(attribute);
     publishRotatedSizes(false);
+    if (gExp30 && fIndex == 0 && !connectIndex && attribute == kConnectionControllerColorDepth &&
+        value == kIODisplayRGBColorComponentBits10) OSAddAtomic64(1, &gHdr5Stats.request10);
     // Head power follows setPowerState only, the one path that has shipped; a second path here was new on every monitor
     // with no report asking for it, and its errors were new to callers that always got success (1.15 review).
     if (attribute == kConnectionPower) { FBLOGV("setAFC '%s' POWER %lu -> success", _s, (unsigned long)value); return kIOReturnSuccess; }

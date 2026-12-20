@@ -59,6 +59,15 @@
 			<key>IOMatchCategory</key><string>IOFramebuffer</string>
 			<key>IOProbeScore</key><integer>25000</integer>
 		</dict>
+		<!-- HDR6: same framebuffer with a class name CoreDisplay treats as the AMD policy (compat experiment,
+		     opt-in via nvfb30bitexp=1 and friends, see NVRMAMDCompatFramebuffer::probe). -->
+		<key>NVRMFBHDR6</key>
+		<dict>
+			<key>CFBundleIdentifier</key><string>com.nullmoth.NVRMFB</string>
+			<key>IOClass</key><string>NVRMAMDCompatFramebuffer</string>
+			<key>IOProviderClass</key><string>NVRMDisplay</string>
+			<key>IOProbeScore</key><integer>1100</integer>
+		</dict>
 	</dict>
 </dict>
 </plist>

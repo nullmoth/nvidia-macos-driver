@@ -2574,7 +2574,14 @@ static bool nvAccelIopFlip(IOService *fb, unsigned head, IOSurface *s, void *pip
     if (!fb->metaCast("NVRMNVDAFramebuffer")) return false;
     NVAccel *a = NVAccel::forDisplay();
     if (!a) return nvAccelIopFlipNo(1);
-    if (s->getPixelFormat() != 0x42475241u) return nvAccelIopFlipNo(2);
+    // 8-bit BGRA flips keep their X8R8G8B8 surface. Raw l10r (ARGB2101010) is flipped only into a 30-bit scanout
+    // (fScan30), where the framebuffer scans it as X2B10G10R10 and the layer CSC swaps red and blue back.
+    struct NVRMVramRequest q; nvSVZero(&q, sizeof q); q.version = NVRM_VRAM_ABI_VERSION;
+    if (a->askFramebufferForScanout(&q, fb) != kIOReturnSuccess) return nvAccelIopFlipNo(2);
+    const bool dst30 = (q.flags & NVRM_VRAM_SCANOUT_30BIT) != 0;
+    const unsigned fmt = s->getPixelFormat();
+    const bool raw10 = fmt == NV_IOP_FMT_L10R;
+    if (raw10 ? !dst30 : fmt != NV_IOP_FMT_BGRA) return nvAccelIopFlipNo(2);
     NVResource *res = nullptr; NVVidMemory *vm = nullptr; void *kmem = nullptr; unsigned long long bytes = 0;
     if (nvAccelIopCacheGet(s, &res, &vm, &kmem, &bytes)) {
         OSAddAtomic64(1, &gCntIopFlipHit);
@@ -2608,6 +2615,7 @@ static bool nvAccelIopFlip(IOService *fb, unsigned head, IOSurface *s, void *pip
     if (!W || !H || P < 4 * W || H * P > bytes) return nvAccelIopFlipNo(6);
     struct NVRMFlipRequest f; nvSVZero(&f, sizeof f);
     f.version = NVRM_FLIP_ABI_VERSION; f.kapiMemory = kmem; f.allocationCookie = vm->fAllocationCookie; f.width = (unsigned)W; f.height = (unsigned)H; f.pitch = (unsigned)P;
+    if (raw10) f.flags = NVRM_FLIP_FLAG_RAW_L10R;
     if (gIopAsync && pipe) return nvAccelIopAsyncStart(pipe, fb, head, s, &f);
     nvSurfWaitReady(s->getSurfaceID());
     const OSSymbol *sym = OSSymbol::withCStringNoCopy("nvFlipToSurfacePure");
