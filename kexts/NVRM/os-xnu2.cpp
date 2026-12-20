@@ -1648,9 +1648,16 @@ NV_STATUS NV_API_CALL nv_acpi_dsm_method(nv_state_t *nv, NvU8 *pAcpiDsmGuid, NvU
     IOACPIPlatformDevice *acpi = kind == NVRM_DSM_NVPCF ? nv_xnu_npcf() : nv_xnu_gpu_acpi(nv);
     if (!acpi) return NV_ERR_NOT_SUPPORTED;
 
+    // ACPI _DSM Arg4 is a Package (ACPI spec 9.1.1); passing the payload as a bare Buffer made AppleACPIPlatform
+    // warn "Argument #4 type mismatch - Found [Buffer], ACPI requires [Package]" and the firmware answered
+    // NBCI GETBACKLIGHT with 0 bytes. Wrap the function's arguments in a one-element Package.
+    OSData *inBuf = inParamSize ? OSData::withBytes(pInParams, inParamSize) : OSData::withCapacity(1);
+    OSArray *dsmPkg = OSArray::withCapacity(1);
+    if (inBuf && dsmPkg) dsmPkg->setObject(inBuf);
+    OSSafeReleaseNULL(inBuf);
     OSObject *args[4] = { OSData::withBytes(pAcpiDsmGuid, 16), OSNumber::withNumber(acpiDsmRev, 32),
                           OSNumber::withNumber(acpiDsmSubFunction, 32),
-                          inParamSize ? OSData::withBytes(pInParams, inParamSize) : OSData::withCapacity(1) };
+                          dsmPkg ? dsmPkg : (OSObject *)OSData::withCapacity(1) };
     OSObject *o = NULL;
     IOReturn r = (args[0] && args[1] && args[2] && args[3]) ? acpi->evaluateObject("_DSM", &o, args, 4) : kIOReturnNoMemory;
     for (OSObject *a : args) OSSafeReleaseNULL(a);
