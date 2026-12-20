@@ -9,7 +9,10 @@ NVMFB creates a sysmem object only when the request flag is set, never on its ow
 
 A sysmem grant (NV01_MEMORY_SYSTEM, useVideoMemory=NV_FALSE) has phys 0, a valid kernel kva and an RM handle/cookie, no
 BAR1 budget/hole accounting, and is never mapped/unmapped or flipped. The allocation table stores its kind explicitly;
-release unmaps the kernel kva before freeMemory; sticky park carries fParkSysmem; every 3D-lite remap path skips sysmem.
+release unmaps the kernel kva before freeMemory; sticky park carries fParkSysmem; every 3D-lite remap path skips sysmem. A
+sysmem grant is never shared with the plugin/NVK (nvAccelSurfVram refuses the RM handle, because NVK imports surface
+handles as VRAM/GART): clients fall back to their private image + copies over the IOSurface pages, and the kernel's
+sysmem page-off is a no-op success that never copies the unused kva over those pages.
 debug.nvaccel_vm_live gains a sysmem column and mapped/unmapped/sysmem byte totals (mapped+unmapped+sysmem == bytes).
 The host checks run a compiled C++ behavioural test of the allocation table and ABI plus source-contract and
 negative-control checks; models cover flags, fallback order, quota, alignment, byte accounting and page-off direction.
@@ -326,6 +329,16 @@ def acc_sysmem_problems(src, st):
          'nvAccelRestoreParkedForDirty validates and preserves parked sysmem')
     need(p, 'const bool p2p = vram && !nvVmIsSysmem(vram) && vram->fPhys' in src,
          'hybrid p2p is refused for sysmem')
+    sv = func(src, 'static IOReturn nvAccelSurfVram(NVAccel *owner, struct NVRMSurfShareEsc *p, task_t task, unsigned cmd)')
+    if 'else if (nvVmIsSysmem(vm)) {' not in sv:
+        need(p, False, 'nvAccelSurfVram refuses the shared RM handle for sysmem so the plugin uses private image + copies')
+    else:
+        svi = sv.index('else if (nvVmIsSysmem(vm)) {')
+        svb = sv[svi:sv.index('else if (p->size > vm->fBytes)', svi)]
+        need(p, 'p->status = NVRM_SS_NO_VRAM;' in svb and
+             '&gCntSysmemShareRefused' in svb and 'plugin private image + copies' in svb and
+             svi < sv.index('NVRM_SS_FN_RM') and 'nvVmIsSysmem' not in sv[sv.index('NVRM_SS_FN_RM'):],
+             'nvAccelSurfVram refuses the shared RM handle for sysmem so the plugin uses private image + copies')
     io = func(src, 'static bool nvAccelIopFlip(IOService *fb, unsigned head, IOSurface *s, void *pipe)')
     need(p, 'kmem = (vm && !nvVmIsSysmem(vm) && vm->fRmHandle && vm->fBytes && !vm->fScanout) ? vm->fRmHandle : nullptr;' in io and
          'if (!kmem || nvVmIsSysmem(vm)) return nvAccelIopFlipNo(4);' in io,
@@ -345,12 +358,15 @@ def acc_sysmem_problems(src, st):
     need(p, 'if (!s && nvVmNeedsBar1Map(vm)) nvVmEnsureMapped(vm, "iop-resource");' in pt and 'if (!s && vm && vm->fKva)' in pt,
          'performTransaction remaps only VIDMEM and reads fKva for sysmem resource planes')
     pg = func(src, 'void NVResource::pageoff(IOAccelEvent *ev')
-    sbi = pg.index('if (nvVmIsSysmem(vm)) {')
-    sb = pg[sbi:pg.index('unsigned long long pages = (len + 4095) >> 12;', sbi)]
-    need(p, 'md->writeBytes(0, vm->fKva, (IOByteCount)len)' in sb and
-         'valid[0] |= 1;' in sb and 'nvSVPend(_ZNK9IOSurface12getSurfaceIDEv(surf), 0);' in sb and
-         'md->complete(kIODirectionNone);' in sb and pg.index('nvVmObserve(vm, this, kNvUsePageoff') < sbi,
-         'sysmem page-off copies its kernel kva into IOSurface pages with the CPU, marks valid[0] and is observed')
+    noguard = 'if (nvVmIsSysmem(vm)) { if (out) *out = true; return; }'
+    if noguard not in pg:
+        need(p, False, 'sysmem page-off is observed and returns success without copying unused kva over IOSurface pages')
+    else:
+        sbi = pg.index(noguard)
+        need(p, 'nvVmObserve(vm, this, kNvUsePageoff' in pg and
+             pg.index('nvVmObserve(vm, this, kNvUsePageoff') < sbi < pg.index('IOMemoryDescriptor *md = ') and
+             pg.count('if (nvVmIsSysmem(vm)) {') == 1,
+             'sysmem page-off is observed and returns success without copying unused kva over IOSurface pages')
     need(p, 'static inline bool nvAccelIopCopyNeedsPageoff(bool sysmemCurrent, bool pluginWrote) { return !sysmemCurrent && pluginWrote; }' in src,
          'copy-requires-page-off rule uses valid[0] (sysmemCurrent) and pluginWrote')
     # vm_live snapshot
@@ -369,12 +385,20 @@ def acc_sysmem_problems(src, st):
     need(p, 'static int gNvVmSysmemFallback = 0;' in src and
          'nvaccel_vm_sysmem_fallback, CTLFLAG_RW | CTLFLAG_LOCKED, &gNvVmSysmemFallback, 0' in src and
          'NVACCEL_CNT(nvaccel_vm_sysmem,       gCntVmSysmem,' in src and
-         'NVACCEL_CNT(nvaccel_vm_sysmem_bytes, gCntVmSysmemBytes,' in src,
+         'NVACCEL_CNT(nvaccel_vm_sysmem_bytes, gCntVmSysmemBytes,' in src and
+         'NVACCEL_CNT(nvaccel_sysmem_share_refused, gCntSysmemShareRefused,' in src and
+         'static volatile SInt64 gCntSysmemShareRefused;' in src,
          'sysmem fallback defaults to 0 and exposes counters/mode switch')
     for sym in ('sysctl__debug_nvaccel_vm_sysmem', 'sysctl__debug_nvaccel_vm_sysmem_bytes',
-                'sysctl__debug_nvaccel_vm_sysmem_fallback'):
+                'sysctl__debug_nvaccel_vm_sysmem_fallback', 'sysctl__debug_nvaccel_sysmem_share_refused'):
         need(p, f'sysctl_register_oid(&{sym})' in src, f'{sym} registered')
     need(p, '"nvaccel_vm_sysmem_fallback"' in allow, 'nvaccel_vm_sysmem_fallback in sysctl allowlist')
+    # the kernel's refusal relies on the plugin's existing private image + copies fallback (no plugin/NVK rebuild)
+    pv = (root / 'plugin/nvmtl_vk.c').read_text()
+    pd = (root / 'plugin/NVMTLDevice.m').read_text()
+    need(p, 'if (vr != VK_SUCCESS)' in pv and 'private image + copies' in pv and
+         'nvmtl_ic_get(surf, row * h, &vb)' in pd and 'g_surf_private++;' in pd,
+         'plugin falls back to private image + copies when the surface VRAM share is refused')
     return p
 
 
@@ -433,9 +457,15 @@ neg_acc = [
     ('vm_live loses sysmem row classification', acc_sysmem_problems(mut_acc(
         "        const bool rowMapped = !rowSysmem && (active ? vm->fBar1Mapped : vm->fParkMapped);",
         "        const bool rowMapped = active ? vm->fBar1Mapped : false;"), stubs)),
-    ('sysmem page-off drops valid[0] update', acc_sysmem_problems(mut_acc(
-        "            if (valid) valid[0] |= 1;\n            gNVSVPageoff++;\n        } else gNVSVPageoffFail++;\n        if (out) *out = sok;",
-        "            gNVSVPageoff++;\n        } else gNVSVPageoffFail++;\n        if (out) *out = sok;"), stubs)),
+    ('surfvram shares sysmem RM handles to NVK', acc_sysmem_problems(mut_acc(
+        "else if (nvVmIsSysmem(vm)) {\n        // Phase 3C: never share",
+        "else if (false && nvVmIsSysmem(vm)) {\n        // Phase 3C: never share"), stubs)),
+    ('surfvram sysmem share returns success instead of NO_VRAM', acc_sysmem_problems(mut_acc(
+        "p->status = NVRM_SS_NO_VRAM;\n        const SInt64 n = OSAddAtomic64(1, &gCntSysmemShareRefused) + 1;",
+        "p->status = 0;\n        const SInt64 n = OSAddAtomic64(1, &gCntSysmemShareRefused) + 1;"), stubs)),
+    ('sysmem page-off stops being a no-op', acc_sysmem_problems(mut_acc(
+        "if (nvVmIsSysmem(vm)) { if (out) *out = true; return; }",
+        "if (false) { if (out) *out = true; return; }"), stubs)),
 ]
 for label, probs in neg_acc:
     check(f'control: {label} fails the NVAccel contract', bool(probs))
@@ -634,6 +664,9 @@ def copy_needs_pageoff(sysmem_current, plugin_wrote):
 check('model: copy page-off direction for sysmem uses valid[0] + pluginWrote (no reverse copy)',
       copy_needs_pageoff(False, True) and not copy_needs_pageoff(False, False) and
       not copy_needs_pageoff(True, True) and not copy_needs_pageoff(True, False))
+check('model: sysmem share refusal forces plugin private image + copies and skips kernel page-off',
+      (lambda status, vram_on: (status != 0) and (not vram_on) and not copy_needs_pageoff(False, vram_on))(0x80000005, False) and
+      not (lambda status, vram_on: (status != 0) and (not vram_on) and not copy_needs_pageoff(False, vram_on))(0, True))
 check('model: 3C-0 probe concurrent objects keep distinct patterns across 16 MiB ranges',
       all((0x3C3CC3C35A5AA5A5 ^ (i + 1)) != (0x3C3CC3C35A5AA5A5 ^ (j + 1)) for i in range(2) for j in range(2) if i != j))
 words16 = (16 << 20) // 8

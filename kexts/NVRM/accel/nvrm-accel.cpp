@@ -136,6 +136,7 @@ static volatile SInt64 gCntVmAlloc, gCntVmAllocBytes, gCntVmDealloc, gCntVmDeall
 // on demand, and the pressure/manual idle-reclaim policy (default 0 = off, 1 = reclaim on grant refusal).
 static volatile SInt64 gCntVmUnmapped, gCntVmUnmappedBytes, gCntVmRemapped, gCntVmMapFail;
 static volatile SInt64 gCntVmSysmem, gCntVmSysmemBytes;
+static volatile SInt64 gCntSysmemShareRefused;
 static volatile SInt64 gLastIdleUnmapBytes;
 static volatile SInt32 gLastIdleUnmapCount;
 static int gNvVmLazyBar1 = 0;
@@ -1986,6 +1987,7 @@ SYSCTL_INT(_debug, OID_AUTO, nvaccel_vm_lazy_bar1, CTLFLAG_RW | CTLFLAG_LOCKED, 
            "1 = when a new grant is refused, unmap idle surface BAR1 mappings and retry (default 0 = off)");
 NVACCEL_CNT(nvaccel_vm_sysmem,       gCntVmSysmem,      "NVVidMemory::allocPhysical grants backed by system memory (3C)");
 NVACCEL_CNT(nvaccel_vm_sysmem_bytes, gCntVmSysmemBytes, "bytes granted to NVVidMemory backed by system memory (3C, cumulative)");
+NVACCEL_CNT(nvaccel_sysmem_share_refused, gCntSysmemShareRefused, "surfvram shares refused for sysmem grants (plugin uses private image + copies)");
 SYSCTL_INT(_debug, OID_AUTO, nvaccel_vm_sysmem_fallback, CTLFLAG_RW | CTLFLAG_LOCKED, &gNvVmSysmemFallback, 0,
            "Phase 3C: 0 = off (VIDMEM only), 1 = ask NVRMFB for system-memory backing after VIDMEM/lazy-reclaim failure, 2 = force system-memory backing for non-scanout grants (testing)");
 static int nvaccel_vm_unmap_idle_sysctl SYSCTL_HANDLER_ARGS
@@ -2310,6 +2312,7 @@ static void nvaccelInstallSysctl(void)
     sysctl_register_oid(&sysctl__debug_nvaccel_vm_lazy_bar1);  sysctl_register_oid(&sysctl__debug_nvaccel_vm_unmap_idle);
     sysctl_register_oid(&sysctl__debug_nvaccel_vm_sysmem);    sysctl_register_oid(&sysctl__debug_nvaccel_vm_sysmem_bytes);
     sysctl_register_oid(&sysctl__debug_nvaccel_vm_sysmem_fallback);
+    sysctl_register_oid(&sysctl__debug_nvaccel_sysmem_share_refused);
     sysctl_register_oid(&sysctl__debug_nvaccel_vm_live);
     sysctl_register_oid(&sysctl__debug_nvaccel_res_new);        sysctl_register_oid(&sysctl__debug_nvaccel_res_free);
     sysctl_register_oid(&sysctl__debug_nvaccel_map_commit);     sysctl_register_oid(&sysctl__debug_nvaccel_map_release);
@@ -2697,6 +2700,17 @@ static IOReturn nvAccelSurfVram(NVAccel *owner, struct NVRMSurfShareEsc *p, task
     nvVmObserve(vm, res, kNvUseShare, p->surfaceID);
     if (!cache || !res) p->status = NVRM_SS_NO_CACHE;
     else if (!vm || !vm->fRmHandle || !vm->fBytes) p->status = NVRM_SS_NO_VRAM;
+    else if (nvVmIsSysmem(vm)) {
+        // Phase 3C: never share a system-memory grant's RM handle. NVK imports surface handles as VRAM/GART (cache
+        // snoop disabled, direct-map/device-local semantics); importing an NV01_MEMORY_SYSTEM handle that way corrupted
+        // ordinary window surfaces (forced-mode test: Terminal/OpenCode garbling). Refusing the share makes the plugin
+        // fall back to its private image + copies over the IOSurface pages, which every client already implements.
+        p->status = NVRM_SS_NO_VRAM;
+        const SInt64 n = OSAddAtomic64(1, &gCntSysmemShareRefused) + 1;
+        if (n <= 8 || (n & 1023) == 0)
+            ALOG("surfvram: surface %u plane %u sysmem backing (%llu B) -> share refused, plugin private image + copies (#%lld)",
+                 p->surfaceID, p->plane, (unsigned long long)vm->fBytes, (long long)n);
+    }
     else if (p->size > vm->fBytes) p->status = NVRM_SS_TOO_SMALL;
     else {
         struct NVRMSurfShareRm g; nvSVZero(&g, sizeof g);
@@ -2772,10 +2786,11 @@ void NVResource::pageoff(IOAccelEvent *ev, bool a1, bool *out, unsigned long lon
         NV_FAM_PAGEOFF(ev, a1, out, a3);
         return;
     }
-    // Phase 3C: sysmem grants share this page-off. The GPU/plugin write the shared RM memory object while CPU consumers
-    // read the IOSurface pages, so the copy direction stays RM object -> IOSurface pages (valid[0] marks the surface copy
-    // current); it is never reversed and below a sysmem backing is copied straight from its kernel kva.
     nvVmObserve(vm, this, kNvUsePageoff, _ZNK9IOSurface12getSurfaceIDEv(surf));
+    // Phase 3C: sysmem grants are never shared with the plugin/NVK (nvAccelSurfVram refuses the share), so no client or
+    // GPU writes the RM system-memory object: every client renders into its private image and exchanges through the
+    // IOSurface's pages. A page-off must not copy the unused kva over those pages; the surface copy is already current.
+    if (nvVmIsSysmem(vm)) { if (out) *out = true; return; }
     // a CPU lock that arrives while WindowServer's GPU is still writing this surface waits for that write first, as a
     // normal IOSurfaceLock does on Apple's drivers (the commit marked it pending; see nvmtl_ws_mark_pending)
     // While the accelerator lock is free (the unlocked wait below) another thread may drop the last reference to this
@@ -2814,27 +2829,6 @@ void NVResource::pageoff(IOAccelEvent *ev, bool a1, bool *out, unsigned long lon
     bool mayUnwire = true;
     unsigned long long len = md->getLength();
     if (len > vm->fBytes) len = vm->fBytes;
-    if (nvVmIsSysmem(vm)) {
-        // Phase 3C: the shared RM object is already system memory mapped at fKva, so copy the newest pixels straight
-        // into the IOSurface pages with the CPU (same RM object -> IOSurface direction, no CE/staging detour and no
-        // BAR1 mapping). valid[0] marks the IOSurface copy current exactly as the CE path does.
-        const uint64_t t0 = mach_absolute_time();
-        const IOByteCount w = vm->fKva ? md->writeBytes(0, vm->fKva, (IOByteCount)len) : 0;
-        const unsigned long long cpuUs = (mach_absolute_time() - t0) / 1000;
-        const bool sok = vm->fKva && w == (IOByteCount)len;
-        md->complete(kIODirectionNone);
-        if (sok) {
-            nvSVPend(_ZNK9IOSurface12getSurfaceIDEv(surf), 0);
-            volatile unsigned short *valid = *(unsigned short *volatile *)(r + kNvResValid);
-            if (valid) valid[0] |= 1;
-            gNVSVPageoff++;
-        } else gNVSVPageoffFail++;
-        if (out) *out = sok;
-        if (gNVSVPageoff + gNVSVPageoffFail <= 8 || ((gNVSVPageoff + gNVSVPageoffFail) & 1023) == 0)
-            ALOG("surfvram pageoff: res %p sysmem %llu B kva -> IOSurface cpu %llu us%s (ok %u, failed %u)",
-                 this, len, cpuUs, sok ? "" : " FAILED", gNVSVPageoff, gNVSVPageoffFail);
-        return;
-    }
     unsigned long long pages = (len + 4095) >> 12;
     bool ok = false; unsigned st = NVRM_SS_OFF; unsigned long long usec = 0, cpuUs = 0;
     bool staged = false;
