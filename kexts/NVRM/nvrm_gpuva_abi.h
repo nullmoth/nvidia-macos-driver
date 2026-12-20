@@ -27,6 +27,11 @@ struct NVRMDisplayPointers {
 #define NVRM_FLIP_ABI_VERSION 2u
 
 #define NVRM_FLIP_FN  "nvFlipToSurface"
+// NVRMFlipRequest::flags: bit 0 = nvFlipToSurfacePure HOME flip (mem == NULL, back to the framebuffer's own scanout).
+// bit 1 = the memory holds raw l10r (ARGB2101010) and the scanout is 30-bit (X2B10G10R10): the framebuffer scans it as
+// X2B10G10R10 (red and blue swapped) and programs the primary layer's CSC to swap the two channels back.
+#define NVRM_FLIP_FLAG_HOME     0x1u
+#define NVRM_FLIP_FLAG_RAW_L10R 0x2u
 
 struct NVRMFlipRequest {
     unsigned int version;
