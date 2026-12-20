@@ -6,7 +6,7 @@
 
 #pragma once
 
-#define NVRM_VRAM_ABI_VERSION 3u
+#define NVRM_VRAM_ABI_VERSION 4u
 #define NVRM_VRAM_FN_ALLOC    "nvAllocVram"
 #define NVRM_VRAM_FN_FREE     "nvFreeVram"
 // Phase 3D-lite: an existing grant keeps its handle/cookie but its kernel BAR1 mapping can be removed and restored
@@ -16,6 +16,14 @@
 #define NVRM_VRAM_FN_UNMAP    "nvUnmapVram"
 // Response flags of nvAllocVram/nvMapVram (NVRMVramRequest::flags): the grant currently has a kernel BAR1 mapping.
 #define NVRM_VRAM_GRANT_MAPPED 0x1u
+// Phase 3C response flag: the grant is backed by NV01_MEMORY_SYSTEM (useVideoMemory=NV_FALSE). kva is a valid kernel
+// mapping, phys is 0, and the grant occupies no BAR1 budget or BAR1 hole; it is never passed to nvMapVram/nvUnmapVram.
+#define NVRM_VRAM_GRANT_SYSMEM 0x2u
+// Phase 3C request flags (NVRMVramRequest::requestFlags, input to nvAllocVram only):
+//   ALLOW_SYSMEM: try normal VIDMEM first; if budget/allocation/map fails, allocate a system-memory backing instead.
+//   FORCE_SYSMEM: skip VIDMEM and allocate the system-memory backing directly (forced verification; non-scanout only).
+#define NVRM_VRAM_REQ_ALLOW_SYSMEM 0x1u
+#define NVRM_VRAM_REQ_FORCE_SYSMEM 0x2u
 
 #define NVRM_VRAM_FN_SCANOUT  "nvScanoutInfo"
 // Reply flag of nvScanoutInfo (NVRMVramRequest::flags): the scanout is 30-bit X2B10G10R10, not 8-bit X8R8G8B8. A framebuffer that
@@ -35,4 +43,6 @@ struct NVRMVramRequest {
     unsigned long long mappedTotal;
     unsigned int width, height, pitch;
     unsigned long long allocationCookie;
+    // Phase 3C: request bits for nvAllocVram (see NVRM_VRAM_REQ_*); response is in flags. Zero for VIDMEM-only callers.
+    unsigned int       requestFlags;
 };

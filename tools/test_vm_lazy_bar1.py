@@ -20,6 +20,7 @@ acc = (root / 'kexts/NVRM/accel/nvrm-accel.cpp').read_text()
 stubs = (root / 'kexts/NVRM/accel/nvaccel_stubs.h').read_text()
 abi_fb = (root / 'kexts/NVRMFB/nvrm_vram_abi.h').read_text()
 abi_nv = (root / 'kexts/NVRM/nvrm_vram_abi.h').read_text()
+abi_intel = (root / 'kexts/NMIntelFB/nvrm_vram_abi.h').read_text()
 tab = (root / 'kexts/NVRMFB/fb/nvrm-allocation-table.h').read_text()
 allow = (root / 'tools/test_sysctl_allowlist.py').read_text()
 fails = 0
@@ -36,13 +37,16 @@ def bounds(src, start, end):
     return src[i:src.index(end, i)]
 
 
-# ABI v3 and both copies
-check('ABI is version 3 in both copies and identical', 'NVRM_VRAM_ABI_VERSION 3u' in abi_fb and abi_fb == abi_nv)
-for macro in ('NVRM_VRAM_FN_MAP', 'NVRM_VRAM_FN_UNMAP', 'NVRM_VRAM_GRANT_MAPPED'):
+# ABI v4 in all three copies (Phase 3C added requestFlags + sysmem flags on top of v3 map/unmap)
+check('ABI is version 4 in all three copies and identical',
+      'NVRM_VRAM_ABI_VERSION 4u' in abi_fb and abi_fb == abi_nv and abi_fb == abi_intel)
+for macro in ('NVRM_VRAM_FN_MAP', 'NVRM_VRAM_FN_UNMAP', 'NVRM_VRAM_GRANT_MAPPED',
+              'NVRM_VRAM_GRANT_SYSMEM', 'NVRM_VRAM_REQ_ALLOW_SYSMEM', 'NVRM_VRAM_REQ_FORCE_SYSMEM'):
     check(f'ABI defines {macro}', macro in abi_fb)
+check('ABI splits request flags from response flags', 'requestFlags;' in abi_fb and 'unsigned int       flags;' in abi_fb)
 
-# allocation table mapping state
-for fn in ('setMapping', 'getMapping', 'clearMapping', 'take'):
+# allocation table mapping state (explicit kind: unmapped VIDMEM / mapped VIDMEM / SYSMEM)
+for fn in ('setMapping', 'getMapping', 'clearMapping', 'take', 'markSysmem', 'isSysmem'):
     check(f'NVRMAllocationTable has {fn}', f'{fn}(' in tab)
 
 # NVRMFB grant/release/map/unmap
@@ -52,6 +56,9 @@ unmap = bounds(fb, 'bool NVRMNVDAFramebuffer::vramUnmap(', '\n}\n')
 mapfn = bounds(fb, 'bool NVRMNVDAFramebuffer::vramMap(', '\n}\n')
 check('vramGrant records the mapping state and reports NVRM_VRAM_GRANT_MAPPED',
       'setMapping(mem, allocationCookie, kva' in grant and 'r->flags = NVRM_VRAM_GRANT_MAPPED;' in grant)
+check('vramGrant reads requestFlags before clearing the response flags',
+      'const unsigned int reqFlags = r->requestFlags;' in grant and
+      grant.index('const unsigned int reqFlags = r->requestFlags;') < grant.index('r->flags = 0;'))
 check('vramUnmap clears the mapping, unmaps KAPI, removes holes and moves mapped bytes to unmapped bytes',
       'clearMapping(' in unmap and 'unmapMemory(' in unmap and 'nvrmHolesRemove(' in unmap and
       '&gVramMappedBytes);' in unmap and '&gVramUnmappedBytes);' in unmap)
@@ -78,16 +85,16 @@ check('NVAccel asks the framebuffer for map/unmap ops with the ABI names',
 ensure = bounds(acc, 'static bool nvVmEnsureMapped(', '\n}\n')
 unmapf = bounds(acc, 'static bool nvVmUnmap(', '\n}\n')
 check('nvVmEnsureMapped maps the same handle/cookie via op 2 and updates kva/phys/phys field + counters',
-      'askFramebufferForVramOp(&r, 2u)' in ensure and 'vm->fBar1Mapped = true;' in ensure and
+      'askFramebufferForVramOp(&r, 2u)' in ensure and 'vm->fBar1Mapped = true;' in ensure and 'nvVmIsSysmem(vm)' in ensure and
       'kNvVidMemPhysOff' in ensure and '&gCntVmRemapped' in ensure and 'r.handle = vm->fRmHandle' in ensure and
       'r.allocationCookie = vm->fAllocationCookie' in ensure)
 check('nvVmUnmap unmaps via op 3, clears kva/phys/mapped and keeps handle/cookie; skips pinned grants',
       'askFramebufferForVramOp(&r, 3u)' in unmapf and 'vm->fBar1Mapped = false;' in unmapf and
       'vm->fKva = nullptr; vm->fPhys = 0;' in unmapf and '&gCntVmUnmapped' in unmapf and
       'vm->fRmHandle = nullptr' not in unmapf and unmapf.count('vm->fPinned') >= 2)
-check('allocPhysical sets fBar1Mapped from response and retries after lazy reclaim only when enabled',
-      'fBar1Mapped = (r.flags & NVRM_VRAM_GRANT_MAPPED)' in acc and 'if (pass == 0 && gNvVmLazyBar1)' in acc and
-      'nvVmReclaimIdleMappings(this, "pressure")' in acc)
+check('allocPhysical sets fBar1Mapped from response (never for sysmem) and retries after lazy reclaim only when enabled',
+      'fBar1Mapped = !fSysmem && vidmemOk && ((r.flags & NVRM_VRAM_GRANT_MAPPED) != 0' in acc and
+      'if (pass == 0 && gNvVmLazyBar1)' in acc and 'nvVmReclaimIdleMappings(this, "pressure")' in acc)
 check('CPU/display/sample/aperture paths ensure mapping before consuming fKva/fPhys',
       all(s in acc for s in ['nvVmEnsureMapped(vm, "iop-resource")', 'nvVmEnsureMapped(vm, "copyToScanout")',
                              'nvVmEnsureMapped(vm, "resHasContent")', 'nvVmEnsureMapped(vm, "sampleFront")',

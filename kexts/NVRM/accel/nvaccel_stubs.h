@@ -101,11 +101,15 @@ public:
     // so its kernel mapping and physical address must stay stable for the life of the resource; set before remapping,
     // and re-checked under gNvVmMapLock in nvVmUnmap so a concurrent reclaim cannot remove a mapping being handed out.
     bool fPinned = false;
+    // Phase 3C: grant is backed by NV01_MEMORY_SYSTEM (phys 0, kva valid, no BAR1 mapping/budget/hole). It never enters
+    // remap/unmap, aperture, zero-copy flip or p2p; CPU/display copy paths read fKva.
+    bool fSysmem = false;
     // VRAM kept across deallocPhysical/allocPhysical (debug.nvaccel_vm_sticky): see NVVidMemory::deallocPhysical
     void              *fParkHandle = nullptr;
     void              *fParkKva    = nullptr;
     unsigned long long fParkPhys = 0, fParkBytes = 0, fParkCookie = 0;
     bool fParkMapped = false;
+    bool fParkSysmem = false;
     // Phase 3B grant attribution (read-only diagnostics, debug.nvaccel_vm_live): who holds each live BAR1 grant, how
     // large it is, and when it was last seen in use. Nothing reads these for allocation decisions yet.
     unsigned long long fGrantSerial = 0;              // 1-based serial of the current backing
