@@ -5060,7 +5060,7 @@ bool NVRMNVDAFramebuffer::vramGrant(struct NVRMVramRequest *r)
     if (!fKms || !fDev) { FBLOG("nvAllocVram: no NVKMS device yet"); return false; }
     NvU64 want = (r->size + 0xFFFFull) & ~0xFFFFull;
     if (!want) return false;
-    const NvU64 sysmemWant = want;   // sysmem needs no BAR1 hole size class: allocate the page-aligned request itself
+    const NvU64 sysmemWant = want;   // page-aligned request: sysmem size, and raw retry after a failed size class
     if (fBarLen && fBarLen <= (512ull << 20)) want = nvrmVramSizeClass(want);   // few hole sizes in a small window (see nvrm-vram-class.h)
     if (reqFlags & NVRM_VRAM_REQ_FORCE_SYSMEM) return vramGrantSysmem(r, sysmemWant);
 
@@ -5071,191 +5071,219 @@ bool NVRMNVDAFramebuffer::vramGrant(struct NVRMVramRequest *r)
     if (softReserve < 0) softReserve = 0;
     if (softReserve > budget) softReserve = budget;
     const SInt64 limit = budget - softReserve;
-    // Parked blocks keep their BAR1 mapping (see below), so they count against the budget. On a 256 MB BAR1 (every
-    // GTX 16, boards without Resizable BAR) the park ceiling is the smaller one, so surfaces keep most of the budget.
-    SInt64 before = OSAddAtomic64((SInt64)want, &gVramMappedBytes) + gVramParkedBytes;
-    if (before + (SInt64)want > limit) {
-        OSAddAtomic64(-(SInt64)want, &gVramMappedBytes);
-        // A full 256 MB window is refused thousands of times in a session (one size, retried every frame: 1,413 lines in
-        // one user log), and each line costs a kernel log write on the path that is already out of room. Log the first
-        // eight, then every 256th with the running count, and say once who holds the window: grants against releases
-        // tell a working set from a leak.
-        static volatile SInt32 refused = 0;
-        const SInt32 nRefused = OSIncrementAtomic(&refused) + 1;
-        OSAddAtomic64(1, &gCntRefusedBudget);
-        if (nRefused <= 8 || (nRefused & 255) == 0)
-            FBLOG("nvAllocVram(%llu): REFUSED (#%d) — BAR1 budget spent (%lld of %llu bytes). "
-                  "This is the resizable-BAR ceiling, not a VRAM shortage.%s",
-                  (unsigned long long)want, (int)nRefused, (long long)before, (unsigned long long)limit,
-                  softReserve ? " (soft reserve active)" : "");
-        if (nRefused == 1)
-            FBLOG("BAR1 full: %lld grants (%lld bytes) vs %lld releases (%lld bytes); live %lld, console parks %lld bytes "
-                  "in %d slots, display %lld, budget %lld, BAR1 %llu",
-                  (long long)gCntGrant, (long long)gCntGrantBytes, (long long)gCntRelease, (long long)gCntReleaseBytes,
-                  (long long)gVramMappedBytes, (long long)gVramParkedBytes, gNParkedForever, (long long)gVramDisplayBytes,
-                  (long long)budget, (unsigned long long)fBarLen);
-        if (reqFlags & NVRM_VRAM_REQ_ALLOW_SYSMEM) return vramGrantSysmem(r, sysmemWant);
-        return false;
-    }
-
-    struct NvKmsKapiMemory *mem = nullptr; void *kva = nullptr; NvU64 phys = 0;
-
-    for (int attempt = 0; attempt < 8 && !mem; attempt++) {
-        struct NvKmsKapiAllocateMemoryParams mp; nvu_zero(&mp, sizeof mp);
-        NvU8 compressible = 0;
-        mp.layout = NvKmsSurfaceMemoryLayoutPitch;
-        mp.type   = NVKMS_KAPI_ALLOCATION_TYPE_SCANOUT;
-        mp.size   = want;
-        mp.useVideoMemory = NV_TRUE;
-        mp.compressible   = &compressible;
-        struct NvKmsKapiMemory *m = fKms->allocateMemory(fDev, &mp);
-        // Both failures print what the budget counted at that moment: the real BAR1 limit of a 256 MB window is
-        // somewhere under the budget, and only these lines can show where.
-        if (!m) { FBLOG("nvAllocVram(%llu): allocateMemory failed (mapped %lld + parked %lld of %lld budget, BAR1 %llu)",
-                        (unsigned long long)want, (long long)gVramMappedBytes, (long long)gVramParkedBytes, (long long)budget,
-                        (unsigned long long)fBarLen); break; }
-        void *k = nullptr;
-        if (!fKms->mapMemory(fDev, m, NVKMS_KAPI_MAPPING_TYPE_KERNEL, &k) || !k) {
-            // Bytes under the budget but no hole big enough is fragmentation, not a full window: say which, with the
-            // largest hole of the ranges this driver was given (RM's own mappings are not in the table).
-            const unsigned long long hole = nvrmHolesLargest(&gVramHoles, fBarLen);
-            OSAddAtomic64(1, hole < want ? &gCntRefusedFrag : &gCntRefusedRm);
-            FBLOG("nvAllocVram(%llu): mapMemory(KERNEL) failed (mapped %lld + parked %lld of %lld budget, BAR1 %llu) - "
-                  "largest free hole %llu bytes over %d recorded ranges: %s",
-                  (unsigned long long)want, (long long)gVramMappedBytes, (long long)gVramParkedBytes, (long long)budget,
-                  (unsigned long long)fBarLen, hole, gVramHoles.n,
-                  hole < want ? "FRAGMENTED (free bytes exist, no hole fits)" : "a hole fits, so RM's own mappings hold the rest");
-            fKms->freeMemory(fDev, m); break;
+    // Phase 3C/3D allocation fallback: on a small BAR1 the request is rounded up to a size class (a 12.35 MiB surface to
+    // 16 MiB) so freed blocks fit requests of the same class. If the rounded request cannot be granted (budget,
+    // fragmentation or RM mapping), retry once with the unrounded 64 KiB-aligned request, which can fit a hole too small
+    // for the class and costs less BAR1. Refusal counters/logs fire once, only when the last pass fails too.
+    const NvU64 classWant = want;
+    const bool sizeClassed = classWant != sysmemWant;
+    const int vramPasses = sizeClassed ? 2 : 1;
+    for (int vramPass = 0; vramPass < vramPasses; vramPass++) {
+        const bool finalPass = (vramPass == vramPasses - 1);
+        if (vramPass == 1) {
+            static volatile SInt32 rawRetry = 0;
+            const SInt32 nr = OSIncrementAtomic(&rawRetry) + 1;
+            if (nr <= 8 || (nr & 255) == 0)
+                FBLOG("nvAllocVram(%llu): size-class request failed — retrying the %llu-byte aligned request (#%d)",
+                      (unsigned long long)classWant, (unsigned long long)sysmemWant, (int)nr);
+            want = sysmemWant;
         }
-        NvU64 p = fPhysForVa ? fPhysForVa(k) : 0;
-        bool onScanout = p && fPhys  && fSize     && p < (fPhys + fSize)         && (p + want) > fPhys;
-        const bool consoleLive = OSAddAtomic(0, &gConsoleRetired) == 0;
-        bool onConsole = consoleLive && p && fConsPhys && fConsSize && p < (fConsPhys + fConsSize) && (p + want) > fConsPhys;
-        if (!p) {
-            // No physical address means RM's mapping table could not record this mapping. Parking it would hold one
-            // more mapping per attempt and the next attempt fails the same way: release it and refuse this request.
-            FBLOG("nvAllocVram(%llu): attempt %d has no physical address — released, request refused (RM mapping table full?)",
-                  (unsigned long long)want, attempt);
-            fKms->unmapMemory(fDev, m, NVKMS_KAPI_MAPPING_TYPE_KERNEL, k); fKms->freeMemory(fDev, m);
+        // Parked blocks keep their BAR1 mapping (see below), so they count against the budget. On a 256 MB BAR1 (every
+        // GTX 16, boards without Resizable BAR) the park ceiling is the smaller one, so surfaces keep most of the budget.
+        const SInt64 before = OSAddAtomic64((SInt64)want, &gVramMappedBytes) + gVramParkedBytes;
+        if (before + (SInt64)want > limit) {
+            OSAddAtomic64(-(SInt64)want, &gVramMappedBytes);
+            if (!finalPass) continue;
+            // A full 256 MB window is refused thousands of times in a session (one size, retried every frame: 1,413 lines in
+            // one user log), and each line costs a kernel log write on the path that is already out of room. Log the first
+            // eight, then every 256th with the running count, and say once who holds the window: grants against releases
+            // tell a working set from a leak.
+            static volatile SInt32 refused = 0;
+            const SInt32 nRefused = OSIncrementAtomic(&refused) + 1;
+            OSAddAtomic64(1, &gCntRefusedBudget);
+            if (nRefused <= 8 || (nRefused & 255) == 0)
+                FBLOG("nvAllocVram(%llu): REFUSED (#%d) — BAR1 budget spent (%lld of %llu bytes). "
+                      "This is the resizable-BAR ceiling, not a VRAM shortage.%s",
+                      (unsigned long long)want, (int)nRefused, (long long)before, (unsigned long long)limit,
+                      softReserve ? " (soft reserve active)" : "");
+            if (nRefused == 1)
+                FBLOG("BAR1 full: %lld grants (%lld bytes) vs %lld releases (%lld bytes); live %lld, console parks %lld bytes "
+                      "in %d slots, display %lld, budget %lld, BAR1 %llu",
+                      (long long)gCntGrant, (long long)gCntGrantBytes, (long long)gCntRelease, (long long)gCntReleaseBytes,
+                      (long long)gVramMappedBytes, (long long)gVramParkedBytes, gNParkedForever, (long long)gVramDisplayBytes,
+                      (long long)budget, (unsigned long long)fBarLen);
             break;
         }
-        if (onScanout || onConsole) {
-            FBLOG("nvAllocVram: attempt %d phys 0x%llx %s — parking it and rolling again",
-                  attempt, (unsigned long long)p,
-                  !p ? "has no physical address" : onScanout ? "OVERLAPS THE SCANOUT" : "OVERLAPS THE CONSOLE");
-            if (gNParkedForever < (int)(sizeof gParkedForever / sizeof gParkedForever[0]) &&
-                gVramParkedBytes + (SInt64)want <= nvrmParkCeiling(fBarLen)) {
-                // kept allocated AND mapped: the overlap is judged by the BAR1 address of this mapping, so unmapping
-                // it hands that address straight back and the next allocation lands on the console again (one machine
-                // logged the same address 600 times, every attempt refused: black screen with a cursor)
-                gParkedForever[gNParkedForever].m = m;
-                gParkedForever[gNParkedForever].k = k;
-                gParkedForever[gNParkedForever].n = want;
-                gParkedForever[gNParkedForever].scanout = onScanout ? 1 : 0;
-                gNParkedForever++;
-                OSAddAtomic64((SInt64)want, &gVramParkedBytes);
-            } else {
-                fKms->unmapMemory(fDev, m, NVKMS_KAPI_MAPPING_TYPE_KERNEL, k); fKms->freeMemory(fDev, m);
-                // A surface larger than the park ceiling (a 3840x2560 desktop is 37.5 MB, the ceiling on a 256 MB BAR1
-                // is 32 MB) was never parked, so the same address came back on every attempt. Hold only the part of
-                // the range that overlaps instead: a guard block from this address to the end of the console or
-                // scanout, which the allocator hands out at the address just freed.
-                const NvU64 rEnd = onScanout ? fPhys + fSize : fConsPhys + fConsSize;
-                const NvU64 g = (p && rEnd > p) ? ((rEnd - p) + 0x1FFFFFull) & ~0x1FFFFFull : 0;
-                bool guarded = false;
-                if (g && g < want && gNParkedForever < (int)(sizeof gParkedForever / sizeof gParkedForever[0]) &&
-                    gVramParkedBytes + (SInt64)g <= nvrmParkCeiling(fBarLen)) {
-                    struct NvKmsKapiAllocateMemoryParams gp; nvu_zero(&gp, sizeof gp);
-                    NvU8 gc = 0;
-                    gp.layout = NvKmsSurfaceMemoryLayoutPitch; gp.type = NVKMS_KAPI_ALLOCATION_TYPE_SCANOUT;
-                    gp.size = g; gp.useVideoMemory = NV_TRUE; gp.compressible = &gc;
-                    struct NvKmsKapiMemory *gm = fKms->allocateMemory(fDev, &gp);
-                    void *gk = nullptr;
-                    if (gm && fKms->mapMemory(fDev, gm, NVKMS_KAPI_MAPPING_TYPE_KERNEL, &gk) && gk) {
-                        const NvU64 gpa = fPhysForVa ? fPhysForVa(gk) : 0;
-                        const NvU64 rStart = onScanout ? fPhys : fConsPhys;
-                        if (gpa && gpa < rEnd && gpa + g > rStart) {
-                            gParkedForever[gNParkedForever].m = gm;
-                            gParkedForever[gNParkedForever].k = gk;
-                            gParkedForever[gNParkedForever].n = g;
-                            gParkedForever[gNParkedForever].scanout = onScanout ? 1 : 0;
-                            gNParkedForever++;
-                            OSAddAtomic64((SInt64)g, &gVramParkedBytes);
-                            guarded = true;
-                        } else {
-                            fKms->unmapMemory(fDev, gm, NVKMS_KAPI_MAPPING_TYPE_KERNEL, gk); fKms->freeMemory(fDev, gm);
-                        }
-                    } else if (gm) {
-                        fKms->freeMemory(fDev, gm);
-                    }
-                }
-                FBLOG("nvAllocVram: %llu bytes cannot be parked (%lld bytes parked over %d slots) — %s",
-                      (unsigned long long)want, (long long)gVramParkedBytes, gNParkedForever,
-                      guarded ? "holding a guard block over the overlap instead" : "released, no guard block placed");
+
+        struct NvKmsKapiMemory *mem = nullptr; void *kva = nullptr; NvU64 phys = 0;
+
+        for (int attempt = 0; attempt < 8 && !mem; attempt++) {
+            struct NvKmsKapiAllocateMemoryParams mp; nvu_zero(&mp, sizeof mp);
+            NvU8 compressible = 0;
+            mp.layout = NvKmsSurfaceMemoryLayoutPitch;
+            mp.type   = NVKMS_KAPI_ALLOCATION_TYPE_SCANOUT;
+            mp.size   = want;
+            mp.useVideoMemory = NV_TRUE;
+            mp.compressible   = &compressible;
+            struct NvKmsKapiMemory *m = fKms->allocateMemory(fDev, &mp);
+            // Both failures print what the budget counted at that moment: the real BAR1 limit of a 256 MB window is
+            // somewhere under the budget, and only these lines can show where.
+            if (!m) {
+                if (finalPass)
+                    FBLOG("nvAllocVram(%llu): allocateMemory failed (mapped %lld + parked %lld of %lld budget, BAR1 %llu)",
+                          (unsigned long long)want, (long long)gVramMappedBytes, (long long)gVramParkedBytes, (long long)budget,
+                          (unsigned long long)fBarLen);
+                break;
             }
-            continue;
+            void *k = nullptr;
+            if (!fKms->mapMemory(fDev, m, NVKMS_KAPI_MAPPING_TYPE_KERNEL, &k) || !k) {
+                // Bytes under the budget but no hole big enough is fragmentation, not a full window: say which, with the
+                // largest hole of the ranges this driver was given (RM's own mappings are not in the table).
+                if (finalPass) {
+                    const unsigned long long hole = nvrmHolesLargest(&gVramHoles, fBarLen);
+                    OSAddAtomic64(1, hole < want ? &gCntRefusedFrag : &gCntRefusedRm);
+                    FBLOG("nvAllocVram(%llu): mapMemory(KERNEL) failed (mapped %lld + parked %lld of %lld budget, BAR1 %llu) - "
+                          "largest free hole %llu bytes over %d recorded ranges: %s",
+                          (unsigned long long)want, (long long)gVramMappedBytes, (long long)gVramParkedBytes, (long long)budget,
+                          (unsigned long long)fBarLen, hole, gVramHoles.n,
+                          hole < want ? "FRAGMENTED (free bytes exist, no hole fits)" : "a hole fits, so RM's own mappings hold the rest");
+                }
+                fKms->freeMemory(fDev, m); break;
+            }
+            NvU64 p = fPhysForVa ? fPhysForVa(k) : 0;
+            bool onScanout = p && fPhys  && fSize     && p < (fPhys + fSize)         && (p + want) > fPhys;
+            const bool consoleLive = OSAddAtomic(0, &gConsoleRetired) == 0;
+            bool onConsole = consoleLive && p && fConsPhys && fConsSize && p < (fConsPhys + fConsSize) && (p + want) > fConsPhys;
+            if (!p) {
+                // No physical address means RM's mapping table could not record this mapping. Parking it would hold one
+                // more mapping per attempt and the next attempt fails the same way: release it and refuse this request.
+                if (finalPass)
+                    FBLOG("nvAllocVram(%llu): attempt %d has no physical address — released, request refused (RM mapping table full?)",
+                          (unsigned long long)want, attempt);
+                fKms->unmapMemory(fDev, m, NVKMS_KAPI_MAPPING_TYPE_KERNEL, k); fKms->freeMemory(fDev, m);
+                break;
+            }
+            if (onScanout || onConsole) {
+                FBLOG("nvAllocVram: attempt %d phys 0x%llx %s — parking it and rolling again",
+                      attempt, (unsigned long long)p,
+                      !p ? "has no physical address" : onScanout ? "OVERLAPS THE SCANOUT" : "OVERLAPS THE CONSOLE");
+                if (gNParkedForever < (int)(sizeof gParkedForever / sizeof gParkedForever[0]) &&
+                    gVramParkedBytes + (SInt64)want <= nvrmParkCeiling(fBarLen)) {
+                    // kept allocated AND mapped: the overlap is judged by the BAR1 address of this mapping, so unmapping
+                    // it hands that address straight back and the next allocation lands on the console again (one machine
+                    // logged the same address 600 times, every attempt refused: black screen with a cursor)
+                    gParkedForever[gNParkedForever].m = m;
+                    gParkedForever[gNParkedForever].k = k;
+                    gParkedForever[gNParkedForever].n = want;
+                    gParkedForever[gNParkedForever].scanout = onScanout ? 1 : 0;
+                    gNParkedForever++;
+                    OSAddAtomic64((SInt64)want, &gVramParkedBytes);
+                } else {
+                    fKms->unmapMemory(fDev, m, NVKMS_KAPI_MAPPING_TYPE_KERNEL, k); fKms->freeMemory(fDev, m);
+                    // A surface larger than the park ceiling (a 3840x2560 desktop is 37.5 MB, the ceiling on a 256 MB BAR1
+                    // is 32 MB) was never parked, so the same address came back on every attempt. Hold only the part of
+                    // the range that overlaps instead: a guard block from this address to the end of the console or
+                    // scanout, which the allocator hands out at the address just freed.
+                    const NvU64 rEnd = onScanout ? fPhys + fSize : fConsPhys + fConsSize;
+                    const NvU64 g = (p && rEnd > p) ? ((rEnd - p) + 0x1FFFFFull) & ~0x1FFFFFull : 0;
+                    bool guarded = false;
+                    if (g && g < want && gNParkedForever < (int)(sizeof gParkedForever / sizeof gParkedForever[0]) &&
+                        gVramParkedBytes + (SInt64)g <= nvrmParkCeiling(fBarLen)) {
+                        struct NvKmsKapiAllocateMemoryParams gp; nvu_zero(&gp, sizeof gp);
+                        NvU8 gc = 0;
+                        gp.layout = NvKmsSurfaceMemoryLayoutPitch; gp.type = NVKMS_KAPI_ALLOCATION_TYPE_SCANOUT;
+                        gp.size = g; gp.useVideoMemory = NV_TRUE; gp.compressible = &gc;
+                        struct NvKmsKapiMemory *gm = fKms->allocateMemory(fDev, &gp);
+                        void *gk = nullptr;
+                        if (gm && fKms->mapMemory(fDev, gm, NVKMS_KAPI_MAPPING_TYPE_KERNEL, &gk) && gk) {
+                            const NvU64 gpa = fPhysForVa ? fPhysForVa(gk) : 0;
+                            const NvU64 rStart = onScanout ? fPhys : fConsPhys;
+                            if (gpa && gpa < rEnd && gpa + g > rStart) {
+                                gParkedForever[gNParkedForever].m = gm;
+                                gParkedForever[gNParkedForever].k = gk;
+                                gParkedForever[gNParkedForever].n = g;
+                                gParkedForever[gNParkedForever].scanout = onScanout ? 1 : 0;
+                                gNParkedForever++;
+                                OSAddAtomic64((SInt64)g, &gVramParkedBytes);
+                                guarded = true;
+                            } else {
+                                fKms->unmapMemory(fDev, gm, NVKMS_KAPI_MAPPING_TYPE_KERNEL, gk); fKms->freeMemory(fDev, gm);
+                            }
+                        } else if (gm) {
+                            fKms->freeMemory(fDev, gm);
+                        }
+                    }
+                    FBLOG("nvAllocVram: %llu bytes cannot be parked (%lld bytes parked over %d slots) — %s",
+                          (unsigned long long)want, (long long)gVramParkedBytes, gNParkedForever,
+                          guarded ? "holding a guard block over the overlap instead" : "released, no guard block placed");
+                }
+                continue;
+            }
+            mem = m; kva = k; phys = p;
+            if (fBar1Base && p >= fBar1Base) nvrmHolesAdd(&gVramHoles, p - fBar1Base, want);
         }
-        mem = m; kva = k; phys = p;
-        if (fBar1Base && p >= fBar1Base) nvrmHolesAdd(&gVramHoles, p - fBar1Base, want);
-    }
-    if (!mem) {
-        OSAddAtomic64(-(SInt64)want, &gVramMappedBytes);
-        // Who holds the window, once per boot: a 256 MB BAR1 that fills up cannot be told apart from a leak by the
-        // failure lines alone; grants against releases can.
-        static volatile SInt32 said = 0;
-        if (OSCompareAndSwap(0, 1, &said))
-            FBLOG("BAR1 full: %lld grants (%lld bytes) vs %lld releases (%lld bytes); live %lld, console parks %lld bytes "
-                  "in %d slots, display %lld, budget %lld, BAR1 %llu",
-                  (long long)gCntGrant, (long long)gCntGrantBytes, (long long)gCntRelease, (long long)gCntReleaseBytes,
-                  (long long)gVramMappedBytes, (long long)gVramParkedBytes, gNParkedForever, (long long)gVramDisplayBytes,
-                  (long long)budget, (unsigned long long)fBarLen);
-        if (reqFlags & NVRM_VRAM_REQ_ALLOW_SYSMEM) return vramGrantSysmem(r, sysmemWant);
-        return false;
-    }
+        if (!mem) {
+            OSAddAtomic64(-(SInt64)want, &gVramMappedBytes);
+            if (!finalPass) continue;
+            // Who holds the window, once per boot: a 256 MB BAR1 that fills up cannot be told apart from a leak by the
+            // failure lines alone; grants against releases can.
+            static volatile SInt32 said = 0;
+            if (OSCompareAndSwap(0, 1, &said))
+                FBLOG("BAR1 full: %lld grants (%lld bytes) vs %lld releases (%lld bytes); live %lld, console parks %lld bytes "
+                      "in %d slots, display %lld, budget %lld, BAR1 %llu",
+                      (long long)gCntGrant, (long long)gCntGrantBytes, (long long)gCntRelease, (long long)gCntReleaseBytes,
+                      (long long)gVramMappedBytes, (long long)gVramParkedBytes, gNParkedForever, (long long)gVramDisplayBytes,
+                      (long long)budget, (unsigned long long)fBarLen);
+            break;
+        }
 
-    nvu_zero_wide(kva, (size_t)want);
-    volatile NvU64 *q = (volatile NvU64 *)kva;
-    q[0] = 0x5A5AA5A5C0FFEE01ull;
-    NvU64 back = q[0];
-    q[0] = 0;
-    if (back != 0x5A5AA5A5C0FFEE01ull) {
-        FBLOG("nvAllocVram(%llu): kva %s phys <phys> WROTE 0x5A5AA5A5C0FFEE01 AND READ 0x%llx — "
-              "the aperture is not live; refusing to hand this out",
-              (unsigned long long)want, kva ? "set" : "null", (unsigned long long)back);
-        fKms->unmapMemory(fDev, mem, NVKMS_KAPI_MAPPING_TYPE_KERNEL, kva);
-        fKms->freeMemory(fDev, mem);
-        OSAddAtomic64(-(SInt64)want, &gVramMappedBytes);
-        if (reqFlags & NVRM_VRAM_REQ_ALLOW_SYSMEM) return vramGrantSysmem(r, sysmemWant);
-        return false;
-    }
+        nvu_zero_wide(kva, (size_t)want);
+        volatile NvU64 *q = (volatile NvU64 *)kva;
+        q[0] = 0x5A5AA5A5C0FFEE01ull;
+        NvU64 back = q[0];
+        q[0] = 0;
+        if (back != 0x5A5AA5A5C0FFEE01ull) {
+            if (finalPass)
+                FBLOG("nvAllocVram(%llu): kva %s phys <phys> WROTE 0x5A5AA5A5C0FFEE01 AND READ 0x%llx — "
+                      "the aperture is not live; refusing to hand this out",
+                      (unsigned long long)want, kva ? "set" : "null", (unsigned long long)back);
+            fKms->unmapMemory(fDev, mem, NVKMS_KAPI_MAPPING_TYPE_KERNEL, kva);
+            fKms->freeMemory(fDev, mem);
+            OSAddAtomic64(-(SInt64)want, &gVramMappedBytes);
+            if (!finalPass) continue;
+            break;
+        }
 
-    const UInt64 allocationCookie = gAllocations.insert(mem, want);
-    if (!allocationCookie) {
-        fKms->unmapMemory(fDev, mem, NVKMS_KAPI_MAPPING_TYPE_KERNEL, kva);
-        fKms->freeMemory(fDev, mem); OSAddAtomic64(-(SInt64)want, &gVramMappedBytes);
-        if (reqFlags & NVRM_VRAM_REQ_ALLOW_SYSMEM) return vramGrantSysmem(r, sysmemWant);
-        return false;
+        const UInt64 allocationCookie = gAllocations.insert(mem, want);
+        if (!allocationCookie) {
+            fKms->unmapMemory(fDev, mem, NVKMS_KAPI_MAPPING_TYPE_KERNEL, kva);
+            fKms->freeMemory(fDev, mem); OSAddAtomic64(-(SInt64)want, &gVramMappedBytes);
+            if (!finalPass) continue;
+            break;
+        }
+        if (!gAllocations.setMapping(mem, allocationCookie, kva, (unsigned long long)phys)) {
+            gAllocations.remove(mem, allocationCookie);
+            fKms->unmapMemory(fDev, mem, NVKMS_KAPI_MAPPING_TYPE_KERNEL, kva);
+            fKms->freeMemory(fDev, mem); OSAddAtomic64(-(SInt64)want, &gVramMappedBytes);
+            if (!finalPass) continue;
+            break;
+        }
+        r->flags = NVRM_VRAM_GRANT_MAPPED;
+        r->allocationCookie = allocationCookie;
+        advanceFlipEpoch();   // before the caller can see this memory, so it can never match an entry made for a freed one
+        r->handle = mem; r->kva = kva; r->phys = (unsigned long long)phys;
+        r->actualSize = (unsigned long long)want;
+        r->mappedTotal = (unsigned long long)(before + (SInt64)want);
+        fVramGrants++;
+        OSAddAtomic64(1, &gCntGrant); OSAddAtomic64((SInt64)want, &gCntGrantBytes);
+        if (fVramGrantLogged < 16) { fVramGrantLogged++;
+            FBLOGV("nvAllocVram #%u: %llu bytes REAL VRAM — kva %s phys <phys>  [BAR1 %llu / %llu]",
+                  fVramGrants, (unsigned long long)want, kva ? "set" : "null",
+                  r->mappedTotal, (unsigned long long)budget); }
+        return true;
     }
-    if (!gAllocations.setMapping(mem, allocationCookie, kva, (unsigned long long)phys)) {
-        gAllocations.remove(mem, allocationCookie);
-        fKms->unmapMemory(fDev, mem, NVKMS_KAPI_MAPPING_TYPE_KERNEL, kva);
-        fKms->freeMemory(fDev, mem); OSAddAtomic64(-(SInt64)want, &gVramMappedBytes);
-        if (reqFlags & NVRM_VRAM_REQ_ALLOW_SYSMEM) return vramGrantSysmem(r, sysmemWant);
-        return false;
-    }
-    r->flags = NVRM_VRAM_GRANT_MAPPED;
-    r->allocationCookie = allocationCookie;
-    advanceFlipEpoch();   // before the caller can see this memory, so it can never match an entry made for a freed one
-    r->handle = mem; r->kva = kva; r->phys = (unsigned long long)phys;
-    r->actualSize = (unsigned long long)want;
-    r->mappedTotal = (unsigned long long)(before + (SInt64)want);
-    fVramGrants++;
-    OSAddAtomic64(1, &gCntGrant); OSAddAtomic64((SInt64)want, &gCntGrantBytes);
-    if (fVramGrantLogged < 16) { fVramGrantLogged++;
-        FBLOGV("nvAllocVram #%u: %llu bytes REAL VRAM — kva %s phys <phys>  [BAR1 %llu / %llu]",
-              fVramGrants, (unsigned long long)want, kva ? "set" : "null",
-              r->mappedTotal, (unsigned long long)budget); }
-    return true;
+    if (reqFlags & NVRM_VRAM_REQ_ALLOW_SYSMEM) return vramGrantSysmem(r, sysmemWant);
+    return false;
 }
 
 // Phase 3C: allocate a system-memory (NV01_MEMORY_SYSTEM, useVideoMemory=NV_FALSE) backing when VIDMEM allocation or

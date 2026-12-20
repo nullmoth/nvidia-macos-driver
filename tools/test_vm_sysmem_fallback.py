@@ -156,9 +156,9 @@ def fb_sysmem_problems(src):
          'vramGrant must read requestFlags before clearing response flags')
     need(p, 'const NvU64 sysmemWant = want;' in g and
          g.index('const NvU64 sysmemWant = want;') < g.index('nvrmVramSizeClass(want)') and
-         g.count('vramGrantSysmem(r, sysmemWant)') == 6,
+         g.count('vramGrantSysmem(r, sysmemWant)') == 2,
          'sysmem gets the page-aligned request, not the BAR1 size class; only explicit flag paths call vramGrantSysmem')
-    need(p, g.count('if (reqFlags & NVRM_VRAM_REQ_ALLOW_SYSMEM) return vramGrantSysmem(r, sysmemWant);') == 5 and
+    need(p, g.count('if (reqFlags & NVRM_VRAM_REQ_ALLOW_SYSMEM) return vramGrantSysmem(r, sysmemWant);') == 1 and
          'if (reqFlags & NVRM_VRAM_REQ_FORCE_SYSMEM) return vramGrantSysmem(r, sysmemWant);' in g,
          'every sysmem call in vramGrant is gated by an explicit caller request flag')
     need(p, g.index('if (reqFlags & NVRM_VRAM_REQ_FORCE_SYSMEM)') < g.index('nvrmSurfaceBudget(fBarLen'),
