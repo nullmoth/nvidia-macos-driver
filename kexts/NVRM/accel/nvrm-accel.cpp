@@ -1369,13 +1369,13 @@ static bool nvVmEnsureMapped(NVVidMemory *vm, const char *why)
 // use; only CPU/copy paths need nvVmEnsureMapped() first. NVRMFB releases the BAR1 bytes back to the grant budget.
 static bool nvVmUnmap(NVVidMemory *vm, const char *why)
 {
-    if (!vm || vm->fScanout || !vm->fRmHandle || !vm->fBar1Mapped) return false;
+    if (!vm || vm->fScanout || !vm->fRmHandle || !vm->fBar1Mapped || vm->fPinned) return false;
     NVAccel *owner = NVAccel::resolve(vm->fAccel);
     if (!owner) return false;
     IOLock *lk = nvVmMapLock(); if (!lk) return false;
     IOLockLock(lk);
     bool ok = false;
-    if (vm->fRmHandle && !vm->fScanout && vm->fBar1Mapped) {
+    if (vm->fRmHandle && !vm->fScanout && vm->fBar1Mapped && !vm->fPinned) {
         struct NVRMVramRequest r; nvVramReqZero(&r);
         r.handle = vm->fRmHandle; r.allocationCookie = vm->fAllocationCookie;
         r.actualSize = vm->fBytes; r.kva = vm->fKva; r.phys = vm->fPhys; r.flags = NVRM_VRAM_GRANT_MAPPED;
@@ -1440,6 +1440,10 @@ static void nvVmGranted(NVVidMemory *vm)
 bool NVResource::addToAperture()
 {
     NVVidMemory *m = nvres_vidmem(this);
+    if (m && m->fRmHandle) {
+        m->fPinned = true;   // the family may keep the BAR1 address: pin before remapping
+        if (!m->fScanout && !m->fBar1Mapped) nvVmEnsureMapped(m, "addToAperture");
+    }
     if (fApLogged < 4) { fApLogged++;
         ALOG("NVResource::addToAperture -> true (vidmem %p phys 0x%llx %llu bytes, already in BAR1)",
              m, m ? m->fPhys : 0ull, m ? m->fBytes : 0ull); }
@@ -1457,8 +1461,12 @@ void *NVResource::getApertureMemoryDescriptor(unsigned long long *a0)
                  "(sysctl debug.nvaccelfb=4 opens it)"); }
         return nullptr;
     }
-    if (fApDesc) return fApDesc;
     NVVidMemory *m = nvres_vidmem(this);
+    if (m && m->fRmHandle) {
+        m->fPinned = true;   // the returned descriptor names m->fPhys: pin before remapping
+        if (!m->fScanout && !m->fBar1Mapped) nvVmEnsureMapped(m, "getApertureMemoryDescriptor");
+    }
+    if (fApDesc) return fApDesc;
     if (!m || !m->fPhys || !m->fBytes) {
         if (fApLogged < 8) { fApLogged++;
             ALOG("NVResource::getApertureMemoryDescriptor: no BAR1-backed vidmem at +0x88 (mem %p)", m); }
@@ -2453,13 +2461,14 @@ static void nvSVForgetResource(NVResource *resource)
 static void    *gNVSVRoot;
 static unsigned gNVSVOk, gNVSVRefused;
 static inline void nvSVZero(void *p, unsigned long n) { volatile unsigned char *b = (volatile unsigned char *)p; while (n--) *b++ = 0; }
-// Phase 3D-lite idle reclaim: walk live NVVidMemory objects (retaining each only while unlocked) and unmap the BAR1
+// Phase 3D-lite idle reclaim: walk live NVVidMemory objects (serialized with free() by gNvVmOpLock) and unmap the BAR1
 // mappings of old surface grants. Eligibility is deliberately conservative: only resType 0xc0 surfaces with a known
-// surface id, non-scanout, mapped, not parked, idle at least 1 s, and with no pending surface page-off/GPU mark. The
-// handle/cookie/VRAM stay valid, so the plugin/WindowServer/GPU continue using them; CPU paths remap on demand.
+// surface id, non-scanout, mapped, not parked, unpinned by the aperture path, idle at least 1 s, and with no pending
+// surface page-off/GPU mark. The handle/cookie/VRAM stay valid, so the plugin/WindowServer/GPU continue using them; CPU
+// paths remap on demand. Running with debug.nvaccelfb=4 (the aperture gate open) is fine: only resources whose
+// addToAperture/getApertureMemoryDescriptor handed the family a BAR1 address are pinned and skipped.
 static unsigned long long nvVmReclaimIdleMappings(NVVidMemory *except, const char *why)
 {
-    if (gNvAperture) return 0;   // aperture descriptors require stable physical addresses (debug gate)
     IOSimpleLock *regLock = nvVmRegLock();
     if (!regLock) return 0;
     IOLock *opLock = nvVmOpLock();
@@ -2474,7 +2483,7 @@ static unsigned long long nvVmReclaimIdleMappings(NVVidMemory *except, const cha
         NVVidMemory *vm = (NVVidMemory *)gNvVmReg[i];
         IOSimpleLockUnlock(regLock);
         if (!vm) continue;
-        if (vm != except && !vm->fScanout && vm->fRmHandle && !vm->fParkHandle && vm->fBar1Mapped &&
+        if (vm != except && !vm->fScanout && vm->fRmHandle && !vm->fParkHandle && vm->fBar1Mapped && !vm->fPinned &&
             vm->fResType == 0xc0 && vm->fSurfaceID != 0) {
             bool idle = true;
             if (vm->fLastUseAbs && now > vm->fLastUseAbs) {
@@ -2496,6 +2505,8 @@ static unsigned long long nvVmReclaimIdleMappings(NVVidMemory *except, const cha
         if (nLog++ < 8 || (nLog & 63) == 0)
             ALOG("lazy bar1: unmapped %u idle surface grant(s), %llu bytes freed from BAR1 (%s); remapped %lld, map failures %lld",
                  freedCount, freedBytes, why, (long long)gCntVmRemapped, (long long)gCntVmMapFail);
+    } else if (why && why[0] == 's') {
+        ALOG("lazy bar1: manual pass freed 0 grants (aperture gate %d, scanned %u slots)", gNvAperture, (unsigned)kNvVmReg);
     }
     return freedBytes;
 }
@@ -3391,6 +3402,7 @@ static bool nvAccelHybridImport(IOService *fb, unsigned head, IOSurface *s, NVVi
     // the surface's pixels must be final: the GPU done with them, and in system memory where the other GPU reads them
     nvSurfWaitReady(id);
     const unsigned long long len = (unsigned long long)q.pitch * q.height;
+    if (vram && !vram->fScanout && vram->fRmHandle && !vram->fBar1Mapped) nvVmEnsureMapped(vram, "hybrid");
     // zero copy: the frame stays in the NVIDIA GPU's memory and the table entries point at its BAR1 window. The GPU's memory is the newest
     // copy, so there is nothing to page out or flush; a frame that does not fit the window or sits off a page boundary takes the paths below.
     const bool p2p = vram && vram->fPhys && !(vram->fPhys & 4095ull) && len <= vram->fBytes && nvAccelP2pAllowed(fb, head, len);
@@ -3538,6 +3550,7 @@ static unsigned nvFrontSamples, nvFrontFlips;
 static unsigned nvFrontLastSum;
 static void nvAccelSampleFront(NVVidMemory *vm, unsigned w, unsigned h, unsigned pitch)
 {
+    if (vm && !vm->fScanout && vm->fRmHandle && !vm->fBar1Mapped) nvVmEnsureMapped(vm, "sampleFront");
     if (!vm || !vm->fKva || !pitch || !w || !h) return;
 #define NVFRONT_EVERY 10u
     if (++nvFrontFlips % NVFRONT_EVERY) return;
@@ -3570,6 +3583,7 @@ static void nvAccelResStats(IOAccelResource2 *res, const char *tag)
 {
     if (!res) { ALOG("  swap %s: (null)", tag); return; }
     NVVidMemory *vm = nvres_vidmem(res);
+    if (vm && !vm->fScanout && vm->fRmHandle && !vm->fBar1Mapped) nvVmEnsureMapped(vm, "swapStats");
     const unsigned char *r = (const unsigned char *)res;
     const unsigned w     = *(const volatile unsigned short *)(r + kNvResWidth);
     const unsigned h     = *(const volatile unsigned short *)(r + kNvResHeight);
@@ -3595,6 +3609,7 @@ bool nvAccelResHasContent(IOAccelResource2 *res)
 {
     if (!res) return false;
     NVVidMemory *vm = nvres_vidmem(res);
+    if (vm && !vm->fScanout && vm->fRmHandle && !vm->fBar1Mapped) nvVmEnsureMapped(vm, "resHasContent");
     if (!vm || !vm->fKva) return false;
     const unsigned char *r = (const unsigned char *)res;
     const unsigned w     = *(const volatile unsigned short *)(r + kNvResWidth);

@@ -97,6 +97,10 @@ public:
     // Phase 3D-lite: fRmHandle is live and currently has a kernel BAR1 mapping (fKva/fPhys valid). Unmapping keeps the
     // handle/cookie/VRAM object; CPU paths call nvVmEnsureMapped() and map it back on demand.
     bool fBar1Mapped = false;
+    // Phase 3D-lite: the family has been given this grant's BAR1 aperture (addToAperture/getApertureMemoryDescriptor),
+    // so its kernel mapping and physical address must stay stable for the life of the resource; set before remapping,
+    // and re-checked under gNvVmMapLock in nvVmUnmap so a concurrent reclaim cannot remove a mapping being handed out.
+    bool fPinned = false;
     // VRAM kept across deallocPhysical/allocPhysical (debug.nvaccel_vm_sticky): see NVVidMemory::deallocPhysical
     void              *fParkHandle = nullptr;
     void              *fParkKva    = nullptr;

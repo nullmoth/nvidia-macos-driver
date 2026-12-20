@@ -71,7 +71,8 @@ check('callPlatformFunction dispatches map and unmap functions',
       'NVRM_VRAM_FN_MAP' in fb and 'NVRM_VRAM_FN_UNMAP' in fb and 'vramMap(r)' in fb and 'vramUnmap(r)' in fb)
 
 # NVAccel state and helpers
-check('NVVidMemory tracks fBar1Mapped and fParkMapped', 'bool fBar1Mapped = false;' in stubs and 'bool fParkMapped = false;' in stubs)
+check('NVVidMemory tracks fBar1Mapped, fPinned and fParkMapped',
+      'bool fBar1Mapped = false;' in stubs and 'bool fPinned = false;' in stubs and 'bool fParkMapped = false;' in stubs)
 check('NVAccel asks the framebuffer for map/unmap ops with the ABI names',
       'askFramebufferForVramOp' in acc and 'NVRM_VRAM_FN_MAP' in acc and 'NVRM_VRAM_FN_UNMAP' in acc)
 ensure = bounds(acc, 'static bool nvVmEnsureMapped(', '\n}\n')
@@ -80,25 +81,34 @@ check('nvVmEnsureMapped maps the same handle/cookie via op 2 and updates kva/phy
       'askFramebufferForVramOp(&r, 2u)' in ensure and 'vm->fBar1Mapped = true;' in ensure and
       'kNvVidMemPhysOff' in ensure and '&gCntVmRemapped' in ensure and 'r.handle = vm->fRmHandle' in ensure and
       'r.allocationCookie = vm->fAllocationCookie' in ensure)
-check('nvVmUnmap unmaps via op 3, clears kva/phys/mapped and keeps handle/cookie',
+check('nvVmUnmap unmaps via op 3, clears kva/phys/mapped and keeps handle/cookie; skips pinned grants',
       'askFramebufferForVramOp(&r, 3u)' in unmapf and 'vm->fBar1Mapped = false;' in unmapf and
       'vm->fKva = nullptr; vm->fPhys = 0;' in unmapf and '&gCntVmUnmapped' in unmapf and
-      'vm->fRmHandle = nullptr' not in unmapf)
+      'vm->fRmHandle = nullptr' not in unmapf and unmapf.count('vm->fPinned') >= 2)
 check('allocPhysical sets fBar1Mapped from response and retries after lazy reclaim only when enabled',
       'fBar1Mapped = (r.flags & NVRM_VRAM_GRANT_MAPPED)' in acc and 'if (pass == 0 && gNvVmLazyBar1)' in acc and
       'nvVmReclaimIdleMappings(this, "pressure")' in acc)
-check('CPU paths ensure mapping before consuming fKva/fPhys',
-      'nvVmEnsureMapped(vm, "iop-resource")' in acc and 'nvVmEnsureMapped(vm, "copyToScanout")' in acc)
+check('CPU/display/sample/aperture paths ensure mapping before consuming fKva/fPhys',
+      all(s in acc for s in ['nvVmEnsureMapped(vm, "iop-resource")', 'nvVmEnsureMapped(vm, "copyToScanout")',
+                             'nvVmEnsureMapped(vm, "resHasContent")', 'nvVmEnsureMapped(vm, "sampleFront")',
+                             'nvVmEnsureMapped(vm, "swapStats")', 'nvVmEnsureMapped(vram, "hybrid")',
+                             'nvVmEnsureMapped(m, "addToAperture")', 'nvVmEnsureMapped(m, "getApertureMemoryDescriptor")']))
+add_ap = bounds(acc, 'bool NVResource::addToAperture()', '\n}\n')
+get_ap = bounds(acc, 'void *NVResource::getApertureMemoryDescriptor(', '\n}\n')
+check('aperture helpers pin the grant before remapping (descriptor physical address stays stable)',
+      'm->fPinned = true;' in add_ap and add_ap.index('m->fPinned = true;') < add_ap.index('nvVmEnsureMapped(m, "addToAperture")') and
+      'm->fPinned = true;' in get_ap and get_ap.index('m->fPinned = true;') < get_ap.index('nvVmEnsureMapped(m, "getApertureMemoryDescriptor")'))
 check('sticky park carries mapped state (park/unpark/restore)',
       'fParkMapped = fBar1Mapped;' in acc and 'fBar1Mapped = fParkMapped;' in acc and 'wasMapped' in acc)
 
 _ri = acc.index('// Phase 3D-lite idle reclaim:')
 _i = acc.index('static unsigned long long nvVmReclaimIdleMappings(', _ri)
 reclaim = acc[_i:acc.index('\n}\n', _i)]
-check('reclaim is conservative: surface type/id, mapped, non-scanout, not parked, 1s idle, not pending, not except',
-      'vm != except' in reclaim and '!vm->fScanout' in reclaim and '!vm->fParkHandle' in reclaim and
-      'vm->fResType == 0xc0' in reclaim and 'vm->fSurfaceID != 0' in reclaim and 'idleNs = 1000ull * 1000000ull' in reclaim and
-      'nvSVPend(vm->fSurfaceID, 2, nullptr)' in reclaim and 'if (gNvAperture) return 0;' in reclaim)
+check('reclaim is conservative and works with the aperture gate open: fPinned excludes handed-out apertures',
+      'vm != except' in reclaim and '!vm->fScanout' in reclaim and '!vm->fParkHandle' in reclaim and '!vm->fPinned' in reclaim and
+      'vm->fBar1Mapped' in reclaim and 'vm->fResType == 0xc0' in reclaim and 'vm->fSurfaceID != 0' in reclaim and
+      'idleNs = 1000ull * 1000000ull' in reclaim and 'nvSVPend(vm->fSurfaceID, 2, nullptr)' in reclaim and
+      'if (gNvAperture) return 0;' not in reclaim)
 check('reclaim excludes frees via the op lock and calls nvVmUnmap while holding it',
       'IOLockLock(opLock);' in reclaim and 'IOLockUnlock(opLock);' in reclaim and
       'nvVmUnmap(vm, why)' in reclaim and 'IOLockLock(opLock);' in bounds(acc, 'void NVVidMemory::free()', '\n}\n'))
@@ -116,12 +126,14 @@ check('new sysctls are registered and counters/snapshot expose mapped state',
 for label, mutated, needle in [
     ('unmap without clearing mapped flag', unmapf.replace('vm->fBar1Mapped = false;', ''), 'vm->fBar1Mapped = false;'),
     ('reclaim without the 1 s idle gate', reclaim.replace('idleNs = 1000ull * 1000000ull', 'idleNs = 0'), 'idleNs = 1000ull * 1000000ull'),
+    ('reclaim without the pin gate', reclaim.replace('!vm->fPinned', ''), '!vm->fPinned'),
+    ('aperture helper without pinning before remap', add_ap.replace('m->fPinned = true;', ''), 'm->fPinned = true;'),
 ]:
     check(f'control: {label} fails the contract', needle not in mutated)
 
 # model: eligibility, byte accounting and budget arithmetic
-def eligible(vm, now_ns, pending, aperture=False):
-    if aperture or vm is None or vm.get('scanout') or not vm.get('handle') or vm.get('parked') or not vm.get('mapped'):
+def eligible(vm, now_ns, pending, aperture=False, pinned=False):
+    if pinned or vm is None or vm.get('scanout') or not vm.get('handle') or vm.get('parked') or not vm.get('mapped'):
         return False
     if vm.get('rt') != 0xc0 or not vm.get('sid'):
         return False
@@ -129,13 +141,15 @@ def eligible(vm, now_ns, pending, aperture=False):
         return False
     return not pending
 
-check('model: idle surface is eligible', eligible({'rt': 0xc0, 'sid': 5, 'handle': 1, 'mapped': True, 'last_ns': 0}, 5_000_000_000, False))
-check('model: recent use, pending, scanout, unobserved type and aperture gate are excluded',
+check('model: idle surface is eligible (with aperture gate open or closed)',
+      eligible({'rt': 0xc0, 'sid': 5, 'handle': 1, 'mapped': True, 'last_ns': 0}, 5_000_000_000, False) and
+      eligible({'rt': 0xc0, 'sid': 5, 'handle': 1, 'mapped': True, 'last_ns': 0}, 5_000_000_000, False, aperture=True))
+check('model: recent use, pending, scanout, unobserved type and pinned aperture are excluded',
       not eligible({'rt': 0xc0, 'sid': 5, 'handle': 1, 'mapped': True, 'last_ns': 4_500_000_000}, 5_000_000_000, False) and
       not eligible({'rt': 0xc0, 'sid': 5, 'handle': 1, 'mapped': True, 'last_ns': 0}, 5_000_000_000, True) and
       not eligible({'rt': 0xc0, 'sid': 5, 'handle': 1, 'mapped': True, 'last_ns': 0, 'scanout': True}, 5_000_000_000, False) and
       not eligible({'rt': 0, 'sid': 0, 'handle': 1, 'mapped': True, 'last_ns': 0}, 5_000_000_000, False) and
-      not eligible({'rt': 0xc0, 'sid': 5, 'handle': 1, 'mapped': True, 'last_ns': 0}, 5_000_000_000, False, aperture=True))
+      not eligible({'rt': 0xc0, 'sid': 5, 'handle': 1, 'mapped': True, 'last_ns': 0}, 5_000_000_000, False, aperture=True, pinned=True))
 check('model: unmap moves bytes from mapped to unmapped and map restores under budget',
       100 + 20 - 20 == 100 and 243073024 - 33554432 == 209518592)
 print('PASS' if not fails else 'FAILED')
