@@ -59,9 +59,10 @@ int main() {
     std::printf("size classes:  %u refused, %u with the bytes free but no hole\n", c.refused, c.frag);
     CHECK("the model reproduces refusals with free bytes but no contiguous hole (the #364 shape)", a.frag > 0);
     CHECK("size classes cut those refusals by at least a third", c.frag * 3 <= a.frag * 2);
-    CHECK("size classes: 8323072 -> 8 MB, 2088960 -> 2 MB, 3145728 -> 4 MB, 12582912 -> 16 MB, 20 MB unchanged, tiny -> 512 KB",
+    CHECK("size classes: 8323072 -> 8 MB, 2088960 -> 2 MB, 3145728 -> 4 MB, 12386304/12582912 -> 12 MB, 12587008 -> 16 MB, 20 MB unchanged, tiny -> 512 KB",
           nvrmVramSizeClass(8323072) == 8 * MB && nvrmVramSizeClass(2088960) == 2 * MB && nvrmVramSizeClass(3145728) == 4 * MB &&
-          nvrmVramSizeClass(12582912) == 16 * MB && nvrmVramSizeClass(20 * MB) == 20 * MB && nvrmVramSizeClass(4096) == 512 * 1024);
+          nvrmVramSizeClass(12386304) == 12 * MB && nvrmVramSizeClass(12582912) == 12 * MB &&
+          nvrmVramSizeClass(12587008) == 16 * MB && nvrmVramSizeClass(20 * MB) == 20 * MB && nvrmVramSizeClass(4096) == 512 * 1024);
     return bad;
 }
 '''

@@ -482,6 +482,8 @@ def align64k(n):
 def size_class(n):
     if n > (16 << 20):
         return n
+    if (8 << 20) < n <= (12 << 20):
+        return 12 << 20
     c = 512 << 10
     while c < n:
         c <<= 1
@@ -564,8 +566,8 @@ check('model: old silent-fallback would bypass lazy reclaim (negative control)',
       old_ok and 'reclaim' not in [c[0] for c in old_calls] and old_calls == [('vidmem', 0, 'silent-sysmem')])
 
 raw = 12349440
-check('model: sysmem uses the 64 KiB aligned request, not the 16 MiB BAR1 size class',
-      align64k(raw) == 12386304 and size_class(align64k(raw)) == 16 << 20 and align64k(raw) < size_class(align64k(raw)))
+check('model: sysmem uses the 64 KiB aligned request, not the 12 MiB BAR1 size class',
+      align64k(raw) == 12386304 and size_class(align64k(raw)) == 12 << 20 and align64k(raw) < size_class(align64k(raw)))
 
 
 class Acct:

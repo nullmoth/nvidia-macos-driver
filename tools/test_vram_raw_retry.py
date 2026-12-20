@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """Small-BAR1 FRAGMENTED fallback: retry a failed size-class request at its raw 64 KiB-aligned size.
 
-On a 256 MB BAR1 NVRMFB rounds requests up to a size class (a 12,349,440 B IINA surface becomes 16 MiB) so freed blocks
-fit later requests of the same class. With the lazy BAR1 reclaim active (3D-lite) the biggest holes seen were 12-13.96 MiB:
-the 16 MiB class does not fit a 12.58 MiB hole although the raw 12,386,304 B request does. vramGrant now has two passes:
+On a 256 MB BAR1 NVRMFB rounds requests up to a size class (a 12,349,440 B 1920x804 surface becomes 12 MiB) so freed
+blocks fit later requests of the same class. With the lazy BAR1 reclaim active (3D-lite) the biggest holes seen were
+12-13.96 MiB, and a 12 MiB class block can still miss a hole between the raw 12,386,304 B and the 12,582,912 B class.
+vramGrant now has two passes:
 the existing size-class pass, then (only when the class differs from the raw size) one pass at the raw 64 KiB-aligned size
 for VIDMEM allocations. Refusal counters/logs fire once, only when the final pass also fails; ALLOW_SYSMEM fallback still
 happens only after both VIDMEM passes fail and only with the explicit request flag. No ABI change.
@@ -97,6 +98,8 @@ def align64k(n):
 def size_class(n):
     if n > (16 << 20):
         return n
+    if (8 << 20) < n <= (12 << 20):
+        return 12 << 20
     c = 512 << 10
     while c < n:
         c <<= 1
@@ -133,15 +136,20 @@ def grant(raw_size, budget, mapped, parked, max_hole, allow=False, force=False, 
 
 
 raw_iina = 12_349_440
-check('model: IINA raw request aligns to 12,386,304 B, class rounds to 16 MiB',
-      align64k(raw_iina) == 12_386_304 and size_class(12_386_304) == 16 << 20)
+check('model: 1920x804 raw request aligns to 12,386,304 B, class rounds to 12 MiB (12,582,912 B)',
+      align64k(raw_iina) == 12_386_304 and size_class(12_386_304) == 12 << 20)
 r = grant(raw_iina, 243_073_024, 221_773_824, 0, 13_959_168)
-check('model: class 16 MiB fails a 12-13.96 MiB hole, raw 12,386,304 B succeeds with no refusal counted and no sysmem',
+check('model: class 12 MiB fits a 12-13.96 MiB hole directly in one pass with no refusal and no sysmem',
+      r['want'] == 12_582_912 and r['holes'] == [12_582_912] and r['passes'] == 1 and
+      r['refusals'] == {'budget': 0, 'frag': 0} and r['sysmem'] == [] and
+      r['mapped'] == 221_773_824 + 12_582_912)
+r = grant(raw_iina, 243_073_024, 221_773_824, 0, 12_517_376)
+check('model: class 12 MiB misses a 12,517,376 B hole, raw 12,386,304 B succeeds on pass 2 with no refusal counted and no sysmem',
       r['want'] == 12_386_304 and r['holes'] == [12_386_304] and r['passes'] == 2 and
       r['refusals'] == {'budget': 0, 'frag': 0} and r['sysmem'] == [] and
       r['mapped'] == 221_773_824 + 12_386_304)
 r = grant(raw_iina, 243_073_024, 230_686_720, 0, 1 << 40)
-check('model: class fails the budget by 4.4 MiB, raw fits exactly under the same limit with no refusal/sysmem',
+check('model: class 12 MiB fails the budget by 196,608 B, raw fits exactly under the same limit with no refusal/sysmem',
       r['want'] == 12_386_304 and r['mapped'] == 243_073_024 and r['passes'] == 2 and
       r['refusals'] == {'budget': 0, 'frag': 0} and r['sysmem'] == [])
 r = grant(raw_iina, 243_073_024, 239_075_328, 0, 1 << 40, allow=True)
