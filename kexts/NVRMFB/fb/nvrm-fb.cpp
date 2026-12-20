@@ -118,6 +118,28 @@ static inline uint64_t nvrmVramBudget(uint64_t barLen)
 // display lowers it instead of overflowing the aperture. gVramDisplayBytes is the measured scanout+cursor; 0 means the
 // scanout is not mapped yet, so the conservative policy stands until it is.
 static volatile SInt64 gVramDisplayBytes = 0;
+// 1 = normal (BAR1 window). 6 = when the BAR1 budget is spent, grant the surface from video memory mapped through the
+// GPU's own page tables (NVRM GPU-VA ABI): the display engine can scan it out, the CPU window is never used.
+static int gVramSysmem = 1;
+static SInt64 gMode6Bytes = 0;
+static int gCntMode6 = 0, gCntMode6Fail = 0;
+struct NVRMGpuVaRequest gMode6Last;
+// The GPU-VA record of every mode-6 grant, keyed by allocation cookie: release needs hVirt/hClient/hDevice to unmap.
+struct NvrmMode6Va { unsigned long long cookie; unsigned hVirt, hClient, hDevice; unsigned long long gpuva, size; };
+static NvrmMode6Va gMode6Va[256];
+static int gMode6VaN = 0;
+static void mode6VaAdd(unsigned long long cookie, const struct NVRMGpuVaRequest &a, unsigned long long gpuva, unsigned long long size)
+{
+    for (int i = 0; i < gMode6VaN; i++) if (gMode6Va[i].cookie == cookie) return;
+    if (gMode6VaN >= 256) return;
+    gMode6Va[gMode6VaN++] = { cookie, a.hVirt, a.hClient, a.hDevice, gpuva, size };
+}
+static bool mode6VaTake(unsigned long long cookie, NvrmMode6Va *out)
+{
+    for (int i = 0; i < gMode6VaN; i++) if (gMode6Va[i].cookie == cookie) {
+        *out = gMode6Va[i]; gMode6Va[i] = gMode6Va[--gMode6VaN]; return true; }
+    return false;
+}
 static int gVramDisplayAware = 1;
 static inline uint64_t nvrmSurfaceBudget(uint64_t barLen, SInt64 displayBytes)
 {
@@ -606,6 +628,7 @@ class NVRMNVDAFramebuffer : public IOFramebuffer {
     void *fUserPhys = nullptr;
     IOService *fPciNub = nullptr;
     IOService *pciNub();
+    IOService *fProvider = nullptr;   // NVRM nub: platform functions (GPU-VA ABI) are called on it
     IOMemoryDescriptor *fBarMem = nullptr; IOMemoryMap *fBarMap = nullptr;
     void *fBarKva = nullptr; NvU64 fBarLen = 0;
     // Surround (boot-arg nvfbsurround=<mask of framebuffer indices>): this framebuffer is the master of a group of displays that
@@ -2323,6 +2346,7 @@ static int gFlipLatch = 1;
 // 1 = at 143 Hz and above a latch setting of 1 is run as 2 (see nvrmFlipLatchMode); 0 keeps the synchronous wait at any rate.
 static int gFlipLatchAuto = 1;
 static int gFlipLatchWaits = 0, gFlipLatchTimeouts = 0, gFlipLatchMaxUs = 0, gFlipLatchLate = 0;
+static int gFlipFaultCleared = 0;
 // gFlipLatch == 2 (opt in): priorFlipState() at the head of the next submit verifies the flip instead of this submit
 // waiting for it. The wait costs half a refresh period on the present path (2.08 ms of a 4.17 ms 240 Hz frame, #300).
 static int gFlipLatchDeferred = 0;
@@ -3319,6 +3343,8 @@ void NVRMNVDAFramebuffer::parseBootArgs()
 {
     static bool done; if (done) return; done = true;
     UInt32 v = 0;
+    { UInt32 m = 0; if (PE_parse_boot_argn("nvrmfbvramsysmem", &m, sizeof m) && m <= 6) { gVramSysmem = (int)m;
+          FBLOG("vram sysmem mode forced by boot-arg nvrmfbvramsysmem=%u", m); } }
     if (PE_parse_boot_argn("nvfbbpc", &v, sizeof v) && nvrmColorBpcValid(v)) gColorBpc = (int)v;
     if (PE_parse_boot_argn("nvfbformat", &v, sizeof v) && nvrmColorFormatValid(v)) gColorFormat = (int)v;
     if (PE_parse_boot_argn("nvfbrange", &v, sizeof v) && nvrmColorRangeValid(v)) gColorRange = (int)v;
@@ -3332,6 +3358,7 @@ void NVRMNVDAFramebuffer::parseBootArgs()
 }
 bool NVRMNVDAFramebuffer::start(IOService *provider)
 {
+    fProvider = provider;
     { if (nvrm_driver_off()) return false; }
     {
         int gate = 0;
@@ -3695,6 +3722,11 @@ IOReturn NVRMNVDAFramebuffer::setDisplayMode(IODisplayModeID mode, IOIndex depth
 {
     FBLOG("fb%u setDisplayMode 0x%x depth %d (current 0x%x)", fIndex, (unsigned)mode, (int)depth, (unsigned)fCurId);
     if (fProxy) return (mode == kModeId && depth == 0) ? kIOReturnSuccess : kIOReturnUnsupportedMode;
+    // A submission fault (a prior flip that never completed) used to survive every later mode set: the success path
+    // was the only place that cleared it, and a faulted framebuffer refuses flips and mode sets alike, so one illegal
+    // mode request left the panel frozen until reboot. Every attempt builds fresh surfaces, so the fault belongs to
+    // the previous state and is cleared here whether or not this request is accepted.
+    if (fSubmissionFaulted) { fSubmissionFaulted = false; gFlipFaultCleared++; }
     NVRMBoundedGate modeGate(kModeChangeGateMs);   // held to the end of the call; the inner gates are recursive
     if (!modeGate.held()) {
         FBLOG("fb%u setDisplayMode 0x%x: the display gate was not free in %u ms (another framebuffer is starting, relighting or "
@@ -4895,6 +4927,7 @@ static void fbGuardCleared(const char *why)
 SYSCTL_INT(_debug, OID_AUTO, nvrmfb_flip_latch_timeouts, CTLFLAG_RD | CTLFLAG_LOCKED, &gFlipLatchTimeouts, 0, "flips not on the panel within a refresh period and a quarter of their submit (waited on to the stuck limit)");
 SYSCTL_INT(_debug, OID_AUTO, nvrmfb_flip_latch_max_us, CTLFLAG_RD | CTLFLAG_LOCKED, &gFlipLatchMaxUs, 0, "longest submit-to-completion wait (us)");
 SYSCTL_INT(_debug, OID_AUTO, nvrmfb_flip_latch_late, CTLFLAG_RD | CTLFLAG_LOCKED, &gFlipLatchLate, 0, "presents skipped because the previous flip was still on its way to the panel");
+SYSCTL_INT(_debug, OID_AUTO, nvrmfb_flip_fault_cleared, CTLFLAG_RD | CTLFLAG_LOCKED, &gFlipFaultCleared, 0, "submission faults cleared by a later mode set");
 static int gFlipLean = 1;
 SYSCTL_INT(_debug, OID_AUTO, nvrmfb_flip_lean, CTLFLAG_RW | CTLFLAG_LOCKED, &gFlipLean, 0, "1 = lean pure flip (surface only)");
 static SInt64 gFlipUsSum, gFlipN, gFlipUsMax;
@@ -4921,6 +4954,11 @@ SYSCTL_PROC(_debug, OID_AUTO, nvrmfb_color_bpc, CTLTYPE_INT | CTLFLAG_RW | CTLFL
 SYSCTL_PROC(_debug, OID_AUTO, nvrmfb_color_format, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, &gColorFormat, 1, nvrmfbColorSysctl, "I", "output colour format: 0 RGB, 1 YCbCr 4:2:2, 2 YCbCr 4:4:4, 3 automatic");
 SYSCTL_PROC(_debug, OID_AUTO, nvrmfb_color_range, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, &gColorRange, 2, nvrmfbColorSysctl, "I", "output range: 0 automatic, 1 full, 2 limited");
 SYSCTL_PROC(_debug, OID_AUTO, nvrmfb_color_vibrance, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, &gVibrance, 3, nvrmfbColorSysctl, "I", "saturation gain in percent, -100 (grey) to 100 (double); 0 off");
+SYSCTL_INT(_debug, OID_AUTO, nvrmfb_vram_sysmem, CTLFLAG_RW | CTLFLAG_LOCKED, &gVramSysmem, 0,
+           "1 = normal BAR1 grants; 6 = when the BAR1 budget is spent, grant from VRAM through the GPU page tables (no CPU window)");
+SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_vram_mode6, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gMode6Bytes, "bytes granted through GPU VA (mode 6)");
+SYSCTL_INT(_debug, OID_AUTO, nvrmfb_vram_mode6_count, CTLFLAG_RD | CTLFLAG_LOCKED, &gCntMode6, 0, "mode-6 grants");
+SYSCTL_INT(_debug, OID_AUTO, nvrmfb_vram_mode6_fail, CTLFLAG_RD | CTLFLAG_LOCKED, &gCntMode6Fail, 0, "mode-6 grant failures");
 static void nvrmfbInstallSysctl(void)
 {
     if (gFbSysctl) return; gFbSysctl = true;
@@ -4930,13 +4968,14 @@ static void nvrmfbInstallSysctl(void)
     sysctl_register_oid(&sysctl__debug_nvrmfb_vram_refused_rm);
     sysctl_register_oid(&sysctl__debug_nvrmfb_vram_mapped_bytes); sysctl_register_oid(&sysctl__debug_nvrmfb_vram_budget_bytes);
     sysctl_register_oid(&sysctl__debug_nvrmfb_vram_display_bytes); sysctl_register_oid(&sysctl__debug_nvrmfb_vram_display_aware);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_vram_sysmem); sysctl_register_oid(&sysctl__debug_nvrmfb_vram_mode6);
     sysctl_register_oid(&sysctl__debug_nvrmfb_vramtest); sysctl_register_oid(&sysctl__debug_nvrmfb_vramtest_mode);
     sysctl_register_oid(&sysctl__debug_nvrmfb_flip_interval); sysctl_register_oid(&sysctl__debug_nvrmfb_flip_us_sum);
     sysctl_register_oid(&sysctl__debug_nvrmfb_flip_n); sysctl_register_oid(&sysctl__debug_nvrmfb_flip_us_max);
     sysctl_register_oid(&sysctl__debug_nvrmfb_flip_lean);
     sysctl_register_oid(&sysctl__debug_nvrmfb_flip_latch); sysctl_register_oid(&sysctl__debug_nvrmfb_flip_latch_waits);
     sysctl_register_oid(&sysctl__debug_nvrmfb_flip_latch_timeouts); sysctl_register_oid(&sysctl__debug_nvrmfb_flip_latch_max_us);
-    sysctl_register_oid(&sysctl__debug_nvrmfb_flip_latch_late); sysctl_register_oid(&sysctl__debug_nvrmfb_flip_latch_deferred); sysctl_register_oid(&sysctl__debug_nvrmfb_flip_latch_auto);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_flip_latch_late); sysctl_register_oid(&sysctl__debug_nvrmfb_flip_fault_cleared); sysctl_register_oid(&sysctl__debug_nvrmfb_flip_latch_deferred); sysctl_register_oid(&sysctl__debug_nvrmfb_flip_latch_auto);
     sysctl_register_oid(&sysctl__debug_nvrmfb_color_bpc); sysctl_register_oid(&sysctl__debug_nvrmfb_color_format);
     sysctl_register_oid(&sysctl__debug_nvrmfb_color_range); sysctl_register_oid(&sysctl__debug_nvrmfb_color_vibrance);
 }
@@ -4975,6 +5014,62 @@ bool NVRMNVDAFramebuffer::vramGrant(struct NVRMVramRequest *r)
                   (long long)gCntGrant, (long long)gCntGrantBytes, (long long)gCntRelease, (long long)gCntReleaseBytes,
                   (long long)gVramMappedBytes, (long long)gVramParkedBytes, gNParkedForever, (long long)gVramDisplayBytes,
                   (long long)budget, (unsigned long long)fBarLen);
+        if (gVramSysmem == 6) {
+            // Allocate real video memory and map it through the GPU's page tables (NVRM GPU-VA ABI) instead of the CPU
+            // window: no BAR1 mapping is held for the surface's life, so the 256 MB window stops being the ceiling.
+            // If anything fails, fall through to the normal refusal.
+            struct NvKmsKapiAllocateMemoryParams vp; nvu_zero(&vp, sizeof vp);
+            NvU8 vc = 0;
+            vp.layout = NvKmsSurfaceMemoryLayoutPitch;
+            vp.type   = NVKMS_KAPI_ALLOCATION_TYPE_SCANOUT;
+            vp.size   = want;
+            vp.useVideoMemory = NV_TRUE;
+            vp.compressible   = &vc;
+            struct NvKmsKapiMemory *vm = fKms->allocateMemory(fDev, &vp);
+            NvU64 gpuva = 0;
+            if (vm && fProvider) {
+                struct NVRMGpuVaRequest a; nvu_zero(&a, sizeof a);
+                a.version = NVRM_GPUVA_ABI_VERSION; a.kapiDevice = fDev; a.kapiMemory = vm;
+                a.size = want; a.isVidmem = 1; a.align = 0x10000;
+                const OSSymbol *fnA = OSSymbol::withCStringNoCopy(NVRM_GPUVA_FN_ALLOC);
+                const OSSymbol *fnM = OSSymbol::withCStringNoCopy(NVRM_GPUVA_FN_MAP);
+                if (fnA && fnM) {
+                    fProvider->callPlatformFunction(fnA, false, &a, nullptr, nullptr, nullptr);
+                    if (a.hVirt) { gMode6Last = a;
+                        struct NVRMGpuVaRequest m; nvu_zero(&m, sizeof m);
+                        m.version = NVRM_GPUVA_ABI_VERSION; m.kapiDevice = fDev; m.kapiMemory = vm;
+                        m.size = want; m.isVidmem = 1; m.hVirt = a.hVirt; m.hClient = a.hClient; m.hDevice = a.hDevice;
+                        if (fProvider->callPlatformFunction(fnM, false, &m, nullptr, nullptr, nullptr) == kIOReturnSuccess)
+                            gpuva = m.gpuva;
+                        if (!gpuva) {
+                            const OSSymbol *fnF = OSSymbol::withCStringNoCopy(NVRM_GPUVA_FN_FREE);
+                            if (fnF) { fProvider->callPlatformFunction(fnF, false, &a, nullptr, nullptr, nullptr); fnF->release(); }
+                        }
+                    }
+                    fnA->release(); fnM->release();
+                }
+            }
+            const UInt64 c6 = (vm && gpuva) ? gAllocations.insert(vm, want) : 0;
+            if (c6) {
+                gCntMode6++;
+                OSAddAtomic64((SInt64)want, &gMode6Bytes);
+                r->handle = vm; r->actualSize = want; r->phys = gpuva; r->kva = nullptr;
+                r->mappedTotal = (unsigned long long)gVramMappedBytes;
+                r->allocationCookie = c6;
+                if (gCntMode6 <= 8 || (gCntMode6 & 63) == 0)
+                    FBLOG("nvAllocVram(%llu): granted in VIDEO MEMORY with GPU VA 0x%llx (mode 6, #%d) -- no CPU window",
+                          (unsigned long long)want, (unsigned long long)gpuva, gCntMode6);
+                { struct NVRMGpuVaRequest rec; nvu_zero(&rec, sizeof rec);
+                  // reuse the alloc answer kept above for its hVirt/hClient/hDevice
+                  extern struct NVRMGpuVaRequest gMode6Last; rec = gMode6Last; mode6VaAdd(c6, rec, gpuva, want); }
+                return true;
+            }
+            if (vm) fKms->freeMemory(fDev, vm);
+            gCntMode6Fail++;
+            if (gCntMode6Fail <= 8)
+                FBLOG("nvAllocVram(%llu): mode 6 GPU-VA mapping failed (#%d) -- falling back to the refusal",
+                      (unsigned long long)want, gCntMode6Fail);
+        }
         return false;
     }
 
@@ -5130,10 +5225,25 @@ bool NVRMNVDAFramebuffer::vramRelease(struct NVRMVramRequest *r)
     if (!mem || !fKms || !fDev) return false;
     if (!gAllocations.remove(mem, r->allocationCookie)) return false;
     advanceFlipEpoch();   // every cached surface made before this free stops matching (see gFlipEpoch)
+    if (!r->kva && r->phys && fProvider) {
+        // mode-6 grant: drop the GPU page-table mapping first, then the VA (NVRM unmaps when hMemory is set)
+        NvrmMode6Va rec;
+        if (mode6VaTake(r->allocationCookie, &rec)) {
+            struct NVRMGpuVaRequest g; nvu_zero(&g, sizeof g);
+            g.version = NVRM_GPUVA_ABI_VERSION; g.kapiDevice = fDev; g.kapiMemory = mem;
+            g.size = rec.size; g.isVidmem = 1;
+            g.hVirt = rec.hVirt; g.hClient = rec.hClient; g.hDevice = rec.hDevice;
+            g.gpuva = rec.gpuva; g.hMemory = 1;   // any non-zero: unmap, then free the VA
+            const OSSymbol *fnF = OSSymbol::withCStringNoCopy(NVRM_GPUVA_FN_FREE);
+            if (fnF) { fProvider->callPlatformFunction(fnF, false, &g, nullptr, nullptr, nullptr); fnF->release(); }
+        }
+    }
     if (r->kva) fKms->unmapMemory(fDev, mem, NVKMS_KAPI_MAPPING_TYPE_KERNEL, r->kva);
     fKms->freeMemory(fDev, mem);
-    if (fBar1Base && r->phys >= fBar1Base && r->actualSize) nvrmHolesRemove(&gVramHoles, r->phys - fBar1Base, r->actualSize);
-    if (r->actualSize) OSAddAtomic64(-(SInt64)r->actualSize, &gVramMappedBytes);
+    // Only BAR1 grants (kva set) hold window bytes and holes; a mode-6 grant (kva NULL, phys = GPU VA) holds neither.
+    if (r->kva && fBar1Base && r->phys >= fBar1Base && r->actualSize) nvrmHolesRemove(&gVramHoles, r->phys - fBar1Base, r->actualSize);
+    if (r->kva && r->actualSize) OSAddAtomic64(-(SInt64)r->actualSize, &gVramMappedBytes);
+    if (!r->kva && r->phys && r->actualSize) OSAddAtomic64(-(SInt64)r->actualSize, &gMode6Bytes);
     OSAddAtomic64(1, &gCntRelease); OSAddAtomic64((SInt64)r->actualSize, &gCntReleaseBytes);
     r->handle = nullptr; r->kva = nullptr; r->phys = 0; r->actualSize = 0; r->allocationCookie = 0;
     return true;
