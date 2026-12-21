@@ -1360,6 +1360,15 @@ static inline void nvVramReqZero(struct NVRMVramRequest *r)
     for (unsigned i = 0; i < sizeof *r; i++) ((volatile unsigned char *)r)[i] = 0;
     r->version = NVRM_VRAM_ABI_VERSION;
 }
+// A VIDMEM grant response is either fully mapped (old response: MAPPED set, kva+phys valid) or, with
+// NVRM_VRAM_REQ_DEFER_MAP, initially unmapped (no MAPPED flag, kva/phys null, handle/cookie/VRAM valid). Reject mixed
+// or malformed responses; sysmem is classified separately.
+static inline bool nvVramResponseIsVidmem(const NVRMVramRequest *r)
+{
+    return r && r->handle && !(r->flags & NVRM_VRAM_GRANT_SYSMEM) &&
+           ((r->flags & NVRM_VRAM_GRANT_MAPPED) ? (r->kva != nullptr && r->phys != 0)
+                                                 : (r->kva == nullptr && r->phys == 0));
+}
 // Phase 3D-lite: restore the kernel BAR1 mapping of a live grant on demand (handle/cookie/VRAM object stay the same;
 // NVRMFB may place it at another BAR1 physical address). Serialized with nvVmUnmap by gNvVmMapLock.
 static bool nvVmEnsureMapped(NVVidMemory *vm, const char *why)
@@ -1582,8 +1591,9 @@ bool NVVidMemory::allocPhysical()
         for (int pass = 0; pass < 2; pass++) {
             nvVramReqZero(&r);
             r.size = want;
+            r.requestFlags = NVRM_VRAM_REQ_DEFER_MAP;
             ret = owner->askFramebufferForVram(&r, true);
-            if (ret == kIOReturnSuccess && r.handle && !(r.flags & NVRM_VRAM_GRANT_SYSMEM) && r.phys) break;
+            if (ret == kIOReturnSuccess && nvVramResponseIsVidmem(&r)) break;
             if (pass == 0 && gNvVmLazyBar1) {
                 const unsigned long long freed = nvVmReclaimIdleMappings(this, "pressure");
                 if (!freed) break;
@@ -1599,7 +1609,7 @@ bool NVVidMemory::allocPhysical()
         // failed. The explicit ALLOW_SYSMEM request flag is required so NVRMFB never falls back silently and bypasses
         // 3D-lite. If the retry already got VIDMEM, no sysmem request is sent.
         if (sysMode == 1) {
-            const bool vidmemOk = ret == kIOReturnSuccess && r.handle && !(r.flags & NVRM_VRAM_GRANT_SYSMEM) && r.phys != 0;
+            const bool vidmemOk = ret == kIOReturnSuccess && nvVramResponseIsVidmem(&r);
             if (!vidmemOk) {
                 nvVramReqZero(&r);
                 r.size = want;
@@ -1608,7 +1618,7 @@ bool NVVidMemory::allocPhysical()
             }
         }
     }
-    const bool vidmemOk = ret == kIOReturnSuccess && r.handle && !(r.flags & NVRM_VRAM_GRANT_SYSMEM) && r.phys != 0;
+    const bool vidmemOk = ret == kIOReturnSuccess && nvVramResponseIsVidmem(&r);
     const bool sysmemOk = ret == kIOReturnSuccess && r.handle && (r.flags & NVRM_VRAM_GRANT_SYSMEM) != 0 &&
         (r.flags & NVRM_VRAM_GRANT_MAPPED) == 0 && r.kva != nullptr && r.phys == 0;
     if (!vidmemOk && !sysmemOk) {
@@ -1630,7 +1640,7 @@ bool NVVidMemory::allocPhysical()
     }
     fRmHandle = r.handle; fKva = r.kva; fPhys = r.phys; fBytes = r.actualSize; fAllocationCookie = r.allocationCookie;
     fSysmem = sysmemOk;
-    fBar1Mapped = !fSysmem && vidmemOk && ((r.flags & NVRM_VRAM_GRANT_MAPPED) != 0 || (r.kva != nullptr && r.phys != 0));
+    fBar1Mapped = !fSysmem && vidmemOk && (r.flags & NVRM_VRAM_GRANT_MAPPED) != 0 && r.kva != nullptr && r.phys != 0;
     if (fSysmem) fPhys = 0;
     nvVmGranted(this);
     OSAddAtomic64(1, &gCntVmAlloc); OSAddAtomic64((SInt64)fBytes, &gCntVmAllocBytes);

@@ -293,8 +293,10 @@ def acc_sysmem_problems(src, st):
          'allocPhysical has off/auto/force modes; force skips VIDMEM')
     loop = al[al.index('for (int pass = 0; pass < 2; pass++) {'):al.index('if (pass == 0 && gNvVmLazyBar1)')]
     need(p, 'nvVramReqZero(&r);' in loop and 'r.size = want;' in loop and
-         'askFramebufferForVram(&r, true);' in loop and 'requestFlags' not in loop,
-         'stage 1 sends VIDMEM-only requests (requestFlags 0) and never sets ALLOW_SYSMEM')
+         'r.requestFlags = NVRM_VRAM_REQ_DEFER_MAP;' in loop and
+         'askFramebufferForVram(&r, true);' in loop and
+         'ALLOW_SYSMEM' not in loop and 'FORCE_SYSMEM' not in loop,
+         'stage 1 sends VIDMEM-only requests with DEFER_MAP (never ALLOW/FORCE_SYSMEM)')
     need(p, 'if (pass == 0 && gNvVmLazyBar1)' in al and
          al.index('if (pass == 0 && gNvVmLazyBar1)') < al.index('nvVmReclaimIdleMappings(this, "pressure")') <
          al.index('r.requestFlags = NVRM_VRAM_REQ_ALLOW_SYSMEM;'),
@@ -302,10 +304,11 @@ def acc_sysmem_problems(src, st):
     need(p, al.count('r.requestFlags = NVRM_VRAM_REQ_ALLOW_SYSMEM;') == 1 and
          al.index('r.requestFlags = NVRM_VRAM_REQ_ALLOW_SYSMEM;') > al.index('if (sysMode == 1) {'),
          'ALLOW_SYSMEM is sent once, only in auto mode after stage 1 fails')
-    need(p, al.count('const bool vidmemOk =') >= 2 and
+    need(p, al.count('const bool vidmemOk = ret == kIOReturnSuccess && nvVramResponseIsVidmem(&r);') >= 2 and
+         'static inline bool nvVramResponseIsVidmem' in acc and
          '(r.flags & NVRM_VRAM_GRANT_SYSMEM) != 0' in al and '(r.flags & NVRM_VRAM_GRANT_MAPPED) == 0' in al and
          'r.kva != nullptr && r.phys == 0' in al and 'if (!vidmemOk && !sysmemOk)' in al,
-         'grant acceptance requires vidmem (handle+phys, no SYSMEM) or sysmem (SYSMEM+!MAPPED+kva, phys 0)')
+         'grant acceptance requires vidmem response (mapped or deferred-unmapped, no SYSMEM) or sysmem (SYSMEM+!MAPPED+kva, phys 0)')
     at = al[al.index('fSysmem = sysmemOk;'):al.index('nvVmGranted(this);', al.index('fSysmem = sysmemOk;'))]
     need(p, 'fSysmem = sysmemOk;' in al and 'fBar1Mapped = !fSysmem && vidmemOk &&' in at and
          'if (fSysmem) fPhys = 0;' in at and '&gCntVmSysmem)' in al and '&gCntVmSysmemBytes)' in al and
@@ -443,8 +446,8 @@ neg_acc = [
         "if (vm != except && !vm->fScanout && !nvVmIsSysmem(vm) && vm->fRmHandle && !vm->fParkHandle && vm->fBar1Mapped && !vm->fPinned &&",
         "if (vm != except && !vm->fScanout && vm->fRmHandle && !vm->fParkHandle && vm->fBar1Mapped && !vm->fPinned &&"), stubs)),
     ('ALLOW_SYSMEM request moved before lazy reclaim', acc_sysmem_problems(mut_acc(
-        "        if (sysMode == 1) {\n            const bool vidmemOk = ret == kIOReturnSuccess && r.handle && !(r.flags & NVRM_VRAM_GRANT_SYSMEM) && r.phys != 0;\n            if (!vidmemOk) {",
-        "        r.requestFlags = NVRM_VRAM_REQ_ALLOW_SYSMEM;\n        if (sysMode == 1) {\n            const bool vidmemOk = ret == kIOReturnSuccess && r.handle && !(r.flags & NVRM_VRAM_GRANT_SYSMEM) && r.phys != 0;\n            if (!vidmemOk) {"), stubs)),
+        "        if (sysMode == 1) {\n            const bool vidmemOk = ret == kIOReturnSuccess && nvVramResponseIsVidmem(&r);\n            if (!vidmemOk) {",
+        "        r.requestFlags = NVRM_VRAM_REQ_ALLOW_SYSMEM;\n        if (sysMode == 1) {\n            const bool vidmemOk = ret == kIOReturnSuccess && nvVramResponseIsVidmem(&r);\n            if (!vidmemOk) {"), stubs)),
     ('nvAccelFlipTo stops rejecting sysmem', acc_sysmem_problems(mut_acc(
         "    if (nvVmIsSysmem(vm)) { NVFLIPWHY(\"nvAccelFlipTo: sysmem backing has no BAR1 scanout -- copy path instead\"); return false; }\n",
         ""), stubs)),

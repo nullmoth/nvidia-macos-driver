@@ -24,6 +24,11 @@
 //   FORCE_SYSMEM: skip VIDMEM and allocate the system-memory backing directly (forced verification; non-scanout only).
 #define NVRM_VRAM_REQ_ALLOW_SYSMEM 0x1u
 #define NVRM_VRAM_REQ_FORCE_SYSMEM 0x2u
+// Phase 3P (initial-unmapped): zero the VIDMEM object through a temporary KERNEL mapping during allocation, then
+// remove that mapping before returning the grant. The response has kva/phys null and NVRM_VRAM_GRANT_MAPPED clear;
+// handle/cookie/VRAM stay valid and CPU/copy/display paths restore the mapping with nvMapVram on demand. Requests
+// without this flag keep the old fully mapped response (ABI v4 stays source- and binary-layout compatible).
+#define NVRM_VRAM_REQ_DEFER_MAP 0x4u
 
 #define NVRM_VRAM_FN_SCANOUT  "nvScanoutInfo"
 // Reply flag of nvScanoutInfo (NVRMVramRequest::flags): the scanout is 30-bit X2B10G10R10, not 8-bit X8R8G8B8. A framebuffer that

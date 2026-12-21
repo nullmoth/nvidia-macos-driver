@@ -4883,6 +4883,8 @@ static volatile SInt64 gCntVramMap, gCntVramMapFail, gCntVramUnmap, gCntVramUnma
 // P0 diagnostics: the grant allocation table has 4096 slots. Insert failure used to be silent (vramGrant/vramGrantSysmem
 // only unmapped/freed and failed); count it, report occupancy, and log the first eight then every 256th failure.
 static volatile SInt64 gCntVramInsertFail;
+// Phase 3P: grants returned fully unmapped after their one-time zeroing self-test (defer-map request flag).
+static volatile SInt64 gCntVramDeferred;
 // Refusals by kind (#399): the budget was spent; the kernel mapping failed with free bytes but no hole that fits
 // (fragmentation); the mapping failed although a recorded hole fits (RM's own mappings hold the rest).
 static volatile SInt64 gCntRefusedBudget, gCntRefusedFrag, gCntRefusedRm;
@@ -4909,6 +4911,7 @@ static int nvrmfb_vram_table_used_sysctl SYSCTL_HANDLER_ARGS
 }
 SYSCTL_PROC(_debug, OID_AUTO, nvrmfb_vram_table_used, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0,
             nvrmfb_vram_table_used_sysctl, "I", "NVRMFB grant allocation table slots in use (of 4096)");
+SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_vram_deferred_grants, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gCntVramDeferred, "vramGrant successes returned without a kernel BAR1 mapping (zeroed via temporary map; handle/cookie kept)");
 // Phase 3C: system-memory (NV01_MEMORY_SYSTEM) grants used when VIDMEM allocation/mapping fails. They do not count
 // against the BAR1 budget or holes and have phys 0 (only the kernel kva is usable). Limit is a live soft cap checked
 // by vramGrantSysmem; 0 or negative means no cap (default 128 MiB).
@@ -5044,6 +5047,7 @@ static void nvrmfbInstallSysctl(void)
     sysctl_register_oid(&sysctl__debug_nvrmfb_vram_maps); sysctl_register_oid(&sysctl__debug_nvrmfb_vram_map_fail);
     sysctl_register_oid(&sysctl__debug_nvrmfb_vram_unmaps); sysctl_register_oid(&sysctl__debug_nvrmfb_vram_unmap_bytes);
     sysctl_register_oid(&sysctl__debug_nvrmfb_vram_insert_fail); sysctl_register_oid(&sysctl__debug_nvrmfb_vram_table_used);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_vram_deferred_grants);
     sysctl_register_oid(&sysctl__debug_nvrmfb_vram_sysmem_bytes); sysctl_register_oid(&sysctl__debug_nvrmfb_vram_sysmem_limit_bytes);
     sysctl_register_oid(&sysctl__debug_nvrmfb_vram_sysmem_grants); sysctl_register_oid(&sysctl__debug_nvrmfb_vram_sysmem_grant_bytes);
     sysctl_register_oid(&sysctl__debug_nvrmfb_vram_sysmem_releases); sysctl_register_oid(&sysctl__debug_nvrmfb_vram_sysmem_release_bytes);
@@ -5276,6 +5280,29 @@ bool NVRMNVDAFramebuffer::vramGrant(struct NVRMVramRequest *r)
             fKms->freeMemory(fDev, mem); OSAddAtomic64(-(SInt64)want, &gVramMappedBytes);
             if (!finalPass) continue;
             break;
+        }
+        if (reqFlags & NVRM_VRAM_REQ_DEFER_MAP) {
+            // Phase 3P initial-unmapped grant: the temporary KERNEL map above carried the zeroing/self-test (and the
+            // overlap checks); drop it before returning so the grant occupies no BAR1 budget, hole or RM VA. The
+            // handle/cookie/VRAM and table kind 1 entry stay valid; nvMapVram restores a mapping on demand.
+            fKms->unmapMemory(fDev, mem, NVKMS_KAPI_MAPPING_TYPE_KERNEL, kva);
+            if (fBar1Base && phys >= fBar1Base) nvrmHolesRemove(&gVramHoles, phys - fBar1Base, want);
+            OSAddAtomic64(-(SInt64)want, &gVramMappedBytes);
+            OSAddAtomic64((SInt64)want, &gVramUnmappedBytes);
+            OSAddAtomic64(1, &gCntVramDeferred);
+            r->flags = 0;
+            r->allocationCookie = allocationCookie;
+            advanceFlipEpoch();
+            r->handle = mem; r->kva = nullptr; r->phys = 0;
+            r->actualSize = (unsigned long long)want;
+            r->mappedTotal = 0;
+            fVramGrants++;
+            OSAddAtomic64(1, &gCntGrant); OSAddAtomic64((SInt64)want, &gCntGrantBytes);
+            if (fVramGrantLogged < 16) { fVramGrantLogged++;
+                FBLOGV("nvAllocVram #%u: %llu bytes REAL VRAM — returned UNMAPPED after temporary KERNEL zeroing [unmapped %lld bytes]",
+                      fVramGrants, (unsigned long long)want, (long long)gVramUnmappedBytes);
+            }
+            return true;
         }
         if (!gAllocations.setMapping(mem, allocationCookie, kva, (unsigned long long)phys)) {
             gAllocations.remove(mem, allocationCookie);

@@ -95,7 +95,7 @@ check('nvVmUnmap unmaps via op 3, clears kva/phys/mapped and keeps handle/cookie
       'vm->fKva = nullptr; vm->fPhys = 0;' in unmapf and '&gCntVmUnmapped' in unmapf and
       'vm->fRmHandle = nullptr' not in unmapf and unmapf.count('vm->fPinned') >= 2)
 check('allocPhysical sets fBar1Mapped from response (never for sysmem) and retries after lazy reclaim only when enabled',
-      'fBar1Mapped = !fSysmem && vidmemOk && ((r.flags & NVRM_VRAM_GRANT_MAPPED) != 0' in acc and
+      'fBar1Mapped = !fSysmem && vidmemOk && (r.flags & NVRM_VRAM_GRANT_MAPPED) != 0 && r.kva != nullptr && r.phys != 0;' in acc and
       'if (pass == 0 && gNvVmLazyBar1)' in acc and 'nvVmReclaimIdleMappings(this, "pressure")' in acc)
 check('CPU/display/sample/aperture paths ensure mapping before consuming fKva/fPhys',
       all(s in acc for s in ['nvVmEnsureMapped(vm, "iop-resource")', 'nvVmEnsureMapped(vm, "copyToScanout")',
