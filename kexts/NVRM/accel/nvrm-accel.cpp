@@ -2536,10 +2536,12 @@ static unsigned gNVSVOk, gNVSVRefused;
 static inline void nvSVZero(void *p, unsigned long n) { volatile unsigned char *b = (volatile unsigned char *)p; while (n--) *b++ = 0; }
 // Phase 3D-lite idle reclaim: walk live NVVidMemory objects (serialized with free() by gNvVmOpLock) and unmap the BAR1
 // mappings of old surface grants. Eligibility is deliberately conservative: only resType 0xc0 surfaces with a known
-// surface id, non-scanout, mapped, not parked, unpinned by the aperture path, idle at least 1 s, and with no pending
-// surface page-off/GPU mark. The handle/cookie/VRAM stay valid, so the plugin/WindowServer/GPU continue using them; CPU
-// paths remap on demand. Running with debug.nvaccelfb=4 (the aperture gate open) is fine: only resources whose
-// addToAperture/getApertureMemoryDescriptor handed the family a BAR1 address are pinned and skipped.
+// surface id, non-scanout, mapped, not parked, unpinned by the aperture path, and idle at least 1 s. A pending surface
+// page-off/GPU mark is a pixel-residency flag (newest pixels are still in VRAM for page-off/display copy); it does not
+// own the kernel BAR1 mapping, so an idle pending surface is eligible too: the handle/cookie/VRAM and pending mark stay
+// intact, plugin/WindowServer/GPU paths use the stable handle, and CPU/display paths remap on demand. Running with
+// debug.nvaccelfb=4 (the aperture gate open) is fine: only resources whose addToAperture/getApertureMemoryDescriptor
+// handed the family a BAR1 address are pinned and skipped.
 static unsigned long long nvVmReclaimIdleMappings(NVVidMemory *except, const char *why)
 {
     IOSimpleLock *regLock = nvVmRegLock();
@@ -2550,7 +2552,7 @@ static unsigned long long nvVmReclaimIdleMappings(NVVidMemory *except, const cha
     const uint64_t now = mach_absolute_time();
     const unsigned long long idleNs = 1000ull * 1000000ull;
     unsigned long long freedBytes = 0;
-    unsigned freedCount = 0;
+    unsigned freedCount = 0, pendingEligible = 0;
     for (unsigned i = 0; i < kNvVmReg; i++) {
         IOSimpleLockLock(regLock);
         NVVidMemory *vm = (NVVidMemory *)gNvVmReg[i];
@@ -2564,7 +2566,8 @@ static unsigned long long nvVmReclaimIdleMappings(NVVidMemory *except, const cha
                 absolutetime_to_nanoseconds(now - vm->fLastUseAbs, &ns);
                 idle = ns >= idleNs;
             }
-            if (idle && !nvSVPend(vm->fSurfaceID, 2, nullptr)) {
+            if (idle) {
+                if (nvSVPend(vm->fSurfaceID, 2, nullptr)) pendingEligible++;
                 const unsigned long long bytes = vm->fBytes;
                 if (nvVmUnmap(vm, why)) { freedCount++; freedBytes += bytes; }
             }
@@ -2576,8 +2579,8 @@ static unsigned long long nvVmReclaimIdleMappings(NVVidMemory *except, const cha
     if (freedCount) {
         static unsigned nLog;
         if (nLog++ < 8 || (nLog & 63) == 0)
-            ALOG("lazy bar1: unmapped %u idle surface grant(s), %llu bytes freed from BAR1 (%s); remapped %lld, map failures %lld",
-                 freedCount, freedBytes, why, (long long)gCntVmRemapped, (long long)gCntVmMapFail);
+            ALOG("lazy bar1: unmapped %u idle surface grant(s), %llu bytes freed from BAR1 (%s); remapped %lld, map failures %lld; idle pending included %u",
+                 freedCount, freedBytes, why, (long long)gCntVmRemapped, (long long)gCntVmMapFail, pendingEligible);
     } else if (why && why[0] == 's') {
         ALOG("lazy bar1: manual pass freed 0 grants (aperture gate %d, scanned %u slots)", gNvAperture, (unsigned)kNvVmReg);
     }

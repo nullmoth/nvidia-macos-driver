@@ -8,7 +8,9 @@ fKva/fPhys, keeps plugin share/dirty/pageoff/flip paths on the stable handle, an
   debug.nvaccel_vm_lazy_bar1  default 0 off; 1 = when a new grant is refused, unmap idle surface mappings and retry
   debug.nvaccel_vm_unmap_idle root-only manual trigger (write 1), read = grant count unmapped by the last pass
 Eligibility is conservative: resType 0xc0 surface, known surface id, non-scanout, mapped, not parked, idle >= 1 s,
-not pending in nvSVPend, and not the allocating VM itself. Default 0/off keeps old behaviour.
+and not the allocating VM itself. A pending surface page-off/GPU mark is a pixel-residency flag, not ownership of the
+kernel BAR1 mapping, so idle pending surfaces are eligible (handle/VRAM/pending mark stay; CPU/display paths remap on
+demand). Default 0/off keeps old behaviour.
 """
 import pathlib
 import re
@@ -114,8 +116,11 @@ reclaim = acc[_i:acc.index('\n}\n', _i)]
 check('reclaim is conservative and works with the aperture gate open: fPinned excludes handed-out apertures',
       'vm != except' in reclaim and '!vm->fScanout' in reclaim and '!vm->fParkHandle' in reclaim and '!vm->fPinned' in reclaim and
       'vm->fBar1Mapped' in reclaim and 'vm->fResType == 0xc0' in reclaim and 'vm->fSurfaceID != 0' in reclaim and
-      'idleNs = 1000ull * 1000000ull' in reclaim and 'nvSVPend(vm->fSurfaceID, 2, nullptr)' in reclaim and
-      'if (gNvAperture) return 0;' not in reclaim)
+      'idleNs = 1000ull * 1000000ull' in reclaim and 'if (gNvAperture) return 0;' not in reclaim)
+check('reclaim no longer blocks idle pending surfaces (pending is only counted; pending mark stays intact)',
+      'if (idle && !nvSVPend(' not in reclaim and 'if (idle) {' in reclaim and
+      'if (nvSVPend(vm->fSurfaceID, 2, nullptr)) pendingEligible++;' in reclaim and
+      'nvVmUnmap(vm, why)' in reclaim and 'pending included %u' in reclaim)
 check('reclaim excludes frees via the op lock and calls nvVmUnmap while holding it',
       'IOLockLock(opLock);' in reclaim and 'IOLockUnlock(opLock);' in reclaim and
       'nvVmUnmap(vm, why)' in reclaim and 'IOLockLock(opLock);' in bounds(acc, 'void NVVidMemory::free()', '\n}\n'))
@@ -134,26 +139,28 @@ for label, mutated, needle in [
     ('unmap without clearing mapped flag', unmapf.replace('vm->fBar1Mapped = false;', ''), 'vm->fBar1Mapped = false;'),
     ('reclaim without the 1 s idle gate', reclaim.replace('idleNs = 1000ull * 1000000ull', 'idleNs = 0'), 'idleNs = 1000ull * 1000000ull'),
     ('reclaim without the pin gate', reclaim.replace('!vm->fPinned', ''), '!vm->fPinned'),
+    ('reclaim blocked by the pending mark again', reclaim.replace('if (idle) {', 'if (idle && !nvSVPend(vm->fSurfaceID, 2, nullptr)) {'),
+     'if (idle) {'),
     ('aperture helper without pinning before remap', add_ap.replace('m->fPinned = true;', ''), 'm->fPinned = true;'),
 ]:
     check(f'control: {label} fails the contract', needle not in mutated)
 
 # model: eligibility, byte accounting and budget arithmetic
-def eligible(vm, now_ns, pending, aperture=False, pinned=False):
+def eligible(vm, now_ns, pending=False, aperture=False, pinned=False):
     if pinned or vm is None or vm.get('scanout') or not vm.get('handle') or vm.get('parked') or not vm.get('mapped'):
         return False
     if vm.get('rt') != 0xc0 or not vm.get('sid'):
         return False
     if vm.get('last_ns') is not None and now_ns - vm['last_ns'] < 1000 * 1000000:
         return False
-    return not pending
+    return True   # pending marks no longer block the kernel BAR1 unmap
 
-check('model: idle surface is eligible (with aperture gate open or closed)',
+check('model: idle surface is eligible (with aperture gate open or closed, pending or not)',
       eligible({'rt': 0xc0, 'sid': 5, 'handle': 1, 'mapped': True, 'last_ns': 0}, 5_000_000_000, False) and
+      eligible({'rt': 0xc0, 'sid': 5, 'handle': 1, 'mapped': True, 'last_ns': 0}, 5_000_000_000, True) and
       eligible({'rt': 0xc0, 'sid': 5, 'handle': 1, 'mapped': True, 'last_ns': 0}, 5_000_000_000, False, aperture=True))
-check('model: recent use, pending, scanout, unobserved type and pinned aperture are excluded',
+check('model: recent use, scanout, unobserved type and pinned aperture are still excluded',
       not eligible({'rt': 0xc0, 'sid': 5, 'handle': 1, 'mapped': True, 'last_ns': 4_500_000_000}, 5_000_000_000, False) and
-      not eligible({'rt': 0xc0, 'sid': 5, 'handle': 1, 'mapped': True, 'last_ns': 0}, 5_000_000_000, True) and
       not eligible({'rt': 0xc0, 'sid': 5, 'handle': 1, 'mapped': True, 'last_ns': 0, 'scanout': True}, 5_000_000_000, False) and
       not eligible({'rt': 0, 'sid': 0, 'handle': 1, 'mapped': True, 'last_ns': 0}, 5_000_000_000, False) and
       not eligible({'rt': 0xc0, 'sid': 5, 'handle': 1, 'mapped': True, 'last_ns': 0}, 5_000_000_000, False, aperture=True, pinned=True))
