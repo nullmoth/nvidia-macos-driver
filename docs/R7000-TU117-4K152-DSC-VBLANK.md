@@ -1,0 +1,100 @@
+# Lenovo Legion R7000 2020 (TU117): 4K 152 Hz 12 bpc over DSC, and the Turing vblank fallback
+
+Hardware: Lenovo Legion R7000 2020, Ryzen 7 4800H, GTX 1650 (TU117, 10de:1f99), dGPU-only (both displays on
+the NVIDIA GPU). macOS 26.7.4. Internal LQ156T1JW05 eDP 2560x1440@165, external HKC G28XR 3840x2160@152
+(needs DSC). RM/NVKMS tree: open-gpu-kernel-modules 620.70.06. Two patches in `kexts/NVRM/patches/` came
+out of this machine:
+
+* `620-dsc-handshake-workaround.patch` — DP library: DSC caps on every assessment, a forced DSC support when
+  the DPCD 0x60 read comes back zero, extra 150 ms retries at the max link configuration, no NLT/FLT first,
+  and a HBR2 cap for the external (non-eDP) link.
+* `620-rm-vblank-fallback.patch` — NVKMS: drive the RG interrupt callback list from the RM vblank callback
+  when the HAL has no `SetupVBlankRgSemaphoreInterrupt` (Turing `nvEvoC5`).
+
+## 1. Cold-boot DSC: the caps read is skipped and the read can return zero
+
+Two things kept the 3840x2160@152 mode list at 0 on cold boots:
+
+* `ConnectorImpl::assessLink()` only called `ReadAndParseDSCCaps()` after an HPD long pulse
+  (`bLinkStateToggle`). On a cold boot the sink never goes through that, so the DSC caps stayed empty and
+  every DSC-only mode failed validation. The patch reads the caps on every assessment.
+* `DeviceImpl::getDSCSupport()` reads DPCD 0x60 and treats a zero byte as "no DSC". This sink returns zero
+  on a cold boot until the link has been up once (the caps are fine after a re-assess: ver 1.1, slice mask
+  0xb, max slices 4, rc size 118). The patch forces `bDSCDecompressionSupported`/`bDSCSupported` when the
+  read fails or returns zero, and logs the parsed caps (`DP-DEV> DSC caps parsed=...`).
+
+`assessLink()` also gets three extra 150 ms retries at the max link configuration before accepting the
+fallback (the 900 ms retry idea from #1369), and `train()` no longer tries NO_LINK_TRAINING /
+FAST_LINK_TRAINING first.
+
+## 2. HBR3 trains but channel equalization fails; HBR2 + lower DSC bpp works
+
+Once the caps were read, the 152 Hz mode was validated and offered, but every attach failed link training:
+
+```
+DP_EVO> Link training failed: status=0xffff err=0x80000620 ltCounter=3 peakRate=810 lanes=1 fecRequested=1
+```
+
+`err=0x80000620` decodes with `NV0073_CTRL_DP_ERR_*` as LINK_TRAINING_ERR + CHANNEL_EQUALIZATION_ERR
+(CR_DONE_LANE partial, EQ_DONE_LANE 0): the HBR3 (810 x 4) equalization does not pass on this sink under
+the macOS port. HBR2 (540 x 4) trains reliably.
+
+So `assessLink()` caps the external (non-eDP) link configuration at HBR2. The DSC calculation then picks
+199 bpp (12.44 bpp) instead of 256 (16.06) for 3840x2160@152 and the mode trains and holds:
+
+```
+DPCONN> Notify Attach Begin (Head 0, pclk 1331520000 raster 4000 x 2190  199 bpp, DSC 1, FEC 1)
+DPCONN> DSC Mode = DUAL
+```
+
+With `nvmaxbpc=12` the link runs 12 bpc RGB at 152 Hz (`nvmaxbpc` was previously limited to 10, and 12 bpc
+was only reachable after the bpp dropped to 199). Measured: `metalfps2` 149.8-151.3 fps, a full-window
+Chrome canvas animation 151.1 fps, `vsynctest` 152.1 Hz, no `Link not alive` / `Link training failed`
+after the first attach.
+
+## 3. Turing has no RG-semaphore vblank interrupt: RM vblank fallback
+
+`nvApiHeadRegisterRgInterruptCallback()` returns NULL when `hal->SetupVBlankRgSemaphoreInterrupt == NULL`
+(`nvEvoC5` on Turing leaves it NULL; the Turing head class header has no RG semaphore methods). NVRMFB
+then falls back to a free-running software timer (`hTotal * vTotal / pclk`) as the vblank source for both
+heads, which is not locked to the panel's scan-out.
+
+`620-rm-vblank-fallback.patch` registers an RM-level vblank callback (`nvApiHeadRegisterVBlankCallback`,
+`listIndex 1`) when the HAL has no RG semaphore interrupt and walks `rgInterruptCallbackList[apiHead]`
+from it; unregister goes through `nvApiHeadUnregisterVBlankCallback`. Result:
+
+```
+NVKMS INFO: GPU:0: RG semaphore vblank interrupt not supported on this platform -- using the RM vblank callback
+NVRM-fb: hw vblank on head 0: REGISTERED after 0 latched flips, 60 mode ticks (try 1)
+NVRM-fb: hw vblank: first VBL from head 0's real vblank (period 16666588 abs)
+NVRM-fb: hw vblank on head 1: REGISTERED ...
+```
+
+With the fallback, on the external 4K@152 display: Chrome `about:blank` rAF mean interval 6.62 ms (sd 0.53,
+~151 fps), canvas animation 151.1 fps; before it, Chrome testufo sat at 76 fps (half of 152) and a
+Chrome rAF on the external display had p95 13.2 ms. Safari still showed 76 until its own Feature Flag
+"Prefer Page Rendering Updates near 60fps" was turned off (testufo documents this for Safari 17+); after
+that Safari testufo reads 152.
+
+## What did not work: internal HiDPI
+
+The internal panel's `DisplayProductID-1574` override was tried with all of the `scale-resolutions`
+variants, with `nvfbhidpi=1`:
+
+* 16-byte entries (width, height, 1, 0x00200000): modes carry the 0x2000000 IO flag and
+  `CGDisplayCopyAllDisplayModes` hides them (as in #354).
+* 12-byte entries with desktop sizes (1920x1080, 1680x944, ...): scaled timings appear but are 1x.
+* 12-byte entries with the 2560x1440 "backing" value: macOS creates a scaled timing with `desktop 0x0`
+  (dt 0x80001001) and selects it as the current mode, which leaves the internal panel black.
+* 12-byte entries with desktops <= 1280x720 (1280x720, 1152x648, ...): `validateDetailedTiming` reports
+  `desktop 1280x720` on a 2560x1440 raster and OK, and the mode is listed, but CG reports
+  `pixelWidth 1280` (1x) and `getPixelInformation ... bytesPerRow 5120` (1280 x 4).
+
+The override was reverted to the original (679 bytes, md5 f7cfc9c0...).
+
+## Related issues
+
+* #1405 / #1667: cold-boot DSC caps never read -> DSC-only modes pruned
+* #1369: link retrain / 900 ms retry
+* #354: HiDPI modes validate OK but never appear in the mode list (override format)
+* #196: WindowServer waits for GPU completion per composite
