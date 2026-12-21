@@ -175,7 +175,17 @@ static NVVidMemory *volatile gNvVmReg[kNvVmReg];
 static IOSimpleLock *gNvVmRegLock;
 static SInt64 gCntVmGrantSerial;
 static struct NVVmRefuseStat { unsigned int pid; char name[24]; unsigned long long bytes, count, lastAbs; } gNvVmRefuse[kNvVmRefKinds];
-static unsigned gNvVmRegLive, gNvVmRegDropped;
+static volatile SInt64 gNvVmRegLive, gNvVmRegDropped;
+// P0 diagnostics: registration failure used to increment dropped with no log or dedicated sysctl. Log the first eight
+// then every 256th drop so the 4096-entry registry silently ceasing to track objects is visible in the field.
+static volatile SInt32 gNvVmRegDropLogs;
+static void nvVmRegDropAlarm(const char *why, unsigned live, unsigned dropped)
+{
+    const SInt32 n = OSIncrementAtomic(&gNvVmRegDropLogs) + 1;
+    if (n <= 8 || (n & 255) == 0)
+        ALOG("NVVidMemory::register: registry %s (live %u/%u, dropped %u, #%d) — object is not tracked by vm_live or idle reclaim",
+             why, live, (unsigned)kNvVmReg, dropped, (int)n);
+}
 static IOSimpleLock *nvVmRegLock(void)
 {
     if (!gNvVmRegLock) {
@@ -187,19 +197,26 @@ static IOSimpleLock *nvVmRegLock(void)
 static void nvVmRegister(NVVidMemory *vm)
 {
     IOSimpleLock *l = nvVmRegLock();
-    if (!l || !vm) { gNvVmRegDropped++; return; }
+    if (!l || !vm) {
+        OSAddAtomic64(1, &gNvVmRegDropped);
+        nvVmRegDropAlarm("unavailable", (unsigned)gNvVmRegLive, (unsigned)gNvVmRegDropped);
+        return;
+    }
     bool placed = false;
     IOSimpleLockLock(l);
     for (unsigned i = 0; i < kNvVmReg; i++) if (!gNvVmReg[i]) { gNvVmReg[i] = vm; placed = true; break; }
-    if (placed) gNvVmRegLive++; else gNvVmRegDropped++;
+    if (placed) OSAddAtomic64(1, &gNvVmRegLive);
+    else OSAddAtomic64(1, &gNvVmRegDropped);
+    const unsigned live = (unsigned)gNvVmRegLive, dropped = (unsigned)gNvVmRegDropped;
     IOSimpleLockUnlock(l);
+    if (!placed) nvVmRegDropAlarm("FULL", live, dropped);
 }
 static void nvVmUnregister(NVVidMemory *vm)
 {
     IOSimpleLock *l = gNvVmRegLock;
     if (!l || !vm) return;
     IOSimpleLockLock(l);
-    for (unsigned i = 0; i < kNvVmReg; i++) if (gNvVmReg[i] == vm) { gNvVmReg[i] = nullptr; if (gNvVmRegLive) gNvVmRegLive--; break; }
+    for (unsigned i = 0; i < kNvVmReg; i++) if (gNvVmReg[i] == vm) { gNvVmReg[i] = nullptr; if (gNvVmRegLive > 0) OSAddAtomic64(-1, &gNvVmRegLive); break; }
     IOSimpleLockUnlock(l);
 }
 // Count a refused allocPhysical request by (pid, process name, rounded size). Small fixed table: the allocator's refusal
@@ -1632,13 +1649,27 @@ bool NVVidMemory::allocPhysical()
 
 void NVVidMemory::deallocPhysical()
 {
+    // Serialize deallocation with the idle-reclaim walk (gNvVmOpLock) and with on-demand remap/unmap (gNvVmMapLock).
+    // Lock order is op -> map, the same order nvVmReclaimIdleMappings -> nvVmUnmap uses; both are sleepable IOLocks,
+    // never held as spinlocks. Reclaim holds opLock across its walk, so without this a dealloc could clear fRmHandle /
+    // park or release the backing while reclaim read the object. free() already takes opLock; this closes the sibling.
+    IOLock *opLock = nvVmOpLock();
+    IOLock *mapLock = nvVmMapLock();
+    if (opLock) IOLockLock(opLock);
+    if (mapLock) IOLockLock(mapLock);
     if (fScanout) {
         ALOG("NVVidMemory::deallocPhysical(%p): SCANOUT -- not ours to free, only forgetting it", this);
         fPhys = 0; fBytes = 0; fScanout = false;
         *(volatile unsigned long long *)((unsigned char *)this + kNvVidMemPhysOff) = 0;
+        if (mapLock) IOLockUnlock(mapLock);
+        if (opLock) IOLockUnlock(opLock);
         return;
     }
-    if (!fRmHandle) return;
+    if (!fRmHandle) {
+        if (mapLock) IOLockUnlock(mapLock);
+        if (opLock) IOLockUnlock(opLock);
+        return;
+    }
     nvVmObserve(this, nullptr, kNvUseDealloc, 0);
     OSAddAtomic64(1, &gCntVmDealloc); OSAddAtomic64((SInt64)fBytes, &gCntVmDeallocBytes);
     // The family frees a surface's VRAM after copying it back for the CPU, and backs the surface with new VRAM when the
@@ -1656,6 +1687,8 @@ void NVVidMemory::deallocPhysical()
     }
     fRmHandle = nullptr; fKva = nullptr; fPhys = 0; fBytes = 0; fAllocationCookie = 0; fBar1Mapped = false; fSysmem = false;
     *(volatile unsigned long long *)((unsigned char *)this + kNvVidMemPhysOff) = 0;
+    if (mapLock) IOLockUnlock(mapLock);
+    if (opLock) IOLockUnlock(opLock);
 }
 
 void NVVidMemory::releaseVram(void *handle, void *kva, unsigned long long bytes, unsigned long long cookie)
@@ -1974,6 +2007,8 @@ NVACCEL_CNT(nvaccel_vm_alloc_bytes,   gCntVmAllocBytes,   "bytes of VRAM granted
 NVACCEL_CNT(nvaccel_vm_dealloc,       gCntVmDealloc,      "NVVidMemory::deallocPhysical calls with a handle");
 NVACCEL_CNT(nvaccel_vm_dealloc_bytes, gCntVmDeallocBytes, "bytes of VRAM given back by NVVidMemory");
 NVACCEL_CNT(nvaccel_vm_refused,       gCntVmRefused,      "allocPhysical refused by the framebuffer");
+NVACCEL_CNT(nvaccel_vm_reg_used,      gNvVmRegLive,       "NVVidMemory registry slots in use (of 4096)");
+NVACCEL_CNT(nvaccel_vm_reg_dropped,   gNvVmRegDropped,    "NVVidMemory registrations dropped because the registry was full/unavailable");
 SYSCTL_INT(_debug, OID_AUTO, nvaccel_vm_sticky, CTLFLAG_RW | CTLFLAG_LOCKED, &gVmSticky, 0, "1 = a surface keeps its VRAM across the family's dealloc/alloc (the memory the plugin draws into)");
 NVACCEL_CNT(nvaccel_vm_parked,        gCntVmParked,       "VRAM kept when the family freed a surface's VRAM");
 NVACCEL_CNT(nvaccel_vm_unparked,      gCntVmUnparked,     "allocations answered with the surface's kept VRAM");
@@ -2058,7 +2093,7 @@ static int nvaccel_vm_live_sysctl SYSCTL_HANDLER_ARGS
         for (unsigned k = 0; k < sizeof s->name; k++) s->name[k] = vm->fOwnerName[k];
         s->name[sizeof s->name - 1] = 0;
     }
-    reg = gNvVmRegLive; dropped = gNvVmRegDropped;
+    reg = (unsigned)gNvVmRegLive; dropped = (unsigned)gNvVmRegDropped;
     for (unsigned i = 0; i < kNvVmRefKinds; i++) if (gNvVmRefuse[i].count) ref[nref++] = gNvVmRefuse[i];
     if (l) IOSimpleLockUnlock(l);
     // biggest holder first; printed is small (hundreds) and this runs only when the dump is read
@@ -2303,6 +2338,7 @@ static void nvaccelInstallSysctl(void)
     sysctl_register_oid(&sysctl__debug_nvaccel_vm_alloc);       sysctl_register_oid(&sysctl__debug_nvaccel_vm_alloc_bytes);
     sysctl_register_oid(&sysctl__debug_nvaccel_vm_dealloc);     sysctl_register_oid(&sysctl__debug_nvaccel_vm_dealloc_bytes);
     sysctl_register_oid(&sysctl__debug_nvaccel_vm_refused);
+    sysctl_register_oid(&sysctl__debug_nvaccel_vm_reg_used);      sysctl_register_oid(&sysctl__debug_nvaccel_vm_reg_dropped);
     sysctl_register_oid(&sysctl__debug_nvaccel_vm_sticky);
     sysctl_register_oid(&sysctl__debug_nvaccel_vm_parked);      sysctl_register_oid(&sysctl__debug_nvaccel_vm_unparked);
     sysctl_register_oid(&sysctl__debug_nvaccel_vm_park_released);
