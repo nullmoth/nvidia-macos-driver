@@ -76,21 +76,32 @@ Chrome rAF on the external display had p95 13.2 ms. Safari still showed 76 until
 "Prefer Page Rendering Updates near 60fps" was turned off (testufo documents this for Safari 17+); after
 that Safari testufo reads 152.
 
-## What did not work: internal HiDPI
+## Internal HiDPI: the modes are in WindowServer's table, CG just hides them
 
-The internal panel's `DisplayProductID-1574` override was tried with all of the `scale-resolutions`
-variants, with `nvfbhidpi=1`:
+The override attempts below were misleading because CGDisplayCopyAllDisplayModes never returns the
+HiDPI modes WindowServer has: read the full mode table with the private SkyLight calls
+`CGSGetNumberOfDisplayModes` / `CGSGetDisplayModeDescriptionOfLength` (mode number @0, flags @4,
+width @8, height @12, refresh @0xBE, density @0xD0 in the 0xDC-byte description) and the density-2
+entries are there — flags 0x2000000 | 0x400000 ... (e.g. 1152x648 HiDPI 2304x1296 @165).
 
-* 16-byte entries (width, height, 1, 0x00200000): modes carry the 0x2000000 IO flag and
-  `CGDisplayCopyAllDisplayModes` hides them (as in #354).
-* 12-byte entries with desktop sizes (1920x1080, 1680x944, ...): scaled timings appear but are 1x.
-* 12-byte entries with the 2560x1440 "backing" value: macOS creates a scaled timing with `desktop 0x0`
-  (dt 0x80001001) and selects it as the current mode, which leaves the internal panel black.
-* 12-byte entries with desktops <= 1280x720 (1280x720, 1152x648, ...): `validateDetailedTiming` reports
-  `desktop 1280x720` on a 2560x1440 raster and OK, and the mode is listed, but CG reports
-  `pixelWidth 1280` (1x) and `getPixelInformation ... bytesPerRow 5120` (1280 x 4).
+With the 12-byte desktop-size override (1280x720, 1152x648, 1024x576, 840x472, 800x450, 640x360) and
+`nvfbhidpi=1` macOS builds seven hidden HiDPI modes at 165 Hz on this panel: 1152x648, 1504x846,
+1680x945, 1920x1080, 2048x1152, 2304x1296, 2560x1440 ("looks like WxH", 2x backing). Switching to them
+with `CGSConfigureDisplayMode` (e.g. the FineDisplay CLI: `finedisplay set 2 1152x648`) works:
+CG then reports `1152x648 pix 2304x1296 165` and the desktop renders at 2x.
 
-The override was reverted to the original (679 bytes, md5 f7cfc9c0...).
+Measured fps3 on the internal panel (quiet system): 1152x648 HiDPI 152, 1920x1080 HiDPI 146,
+2560x1440 HiDPI 135 (native 1x 2560x1440@165: ~174). The low numbers seen while Safari testufo was
+running were system load, not HiDPI.
+
+What did not work is only the *listed* HiDPI path: the 16-byte (0x00200000 flag) entries add scaled
+1x modes, the 12-byte desktop entries add 1x scaled modes in the CG list, the "2560x1440" entry
+makes macOS pick a timing with desktop 0x0 (dt 0x80001001) and blacks the panel, and CG mode flags
+never carry the 0x2000000 HiDPI bit for any of them. None of that matters once the hidden table is
+used.
+
+The 12-byte desktop-size override (md5 425f9fe2...) + nvfbhidpi=1 is what is installed now; with the
+stock 679-byte override WindowServer has only one hidden HiDPI mode (1152x648).
 
 ## Related issues
 
