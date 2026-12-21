@@ -4880,6 +4880,9 @@ static void nvrmRetireConsoleParked(struct NvKmsKapiFunctionsTable *kms, struct 
 }
 static volatile SInt64 gCntGrant, gCntGrantBytes, gCntRelease, gCntReleaseBytes;
 static volatile SInt64 gCntVramMap, gCntVramMapFail, gCntVramUnmap, gCntVramUnmapBytes;
+// P0 diagnostics: the grant allocation table has 4096 slots. Insert failure used to be silent (vramGrant/vramGrantSysmem
+// only unmapped/freed and failed); count it, report occupancy, and log the first eight then every 256th failure.
+static volatile SInt64 gCntVramInsertFail;
 // Refusals by kind (#399): the budget was spent; the kernel mapping failed with free bytes but no hole that fits
 // (fragmentation); the mapping failed although a recorded hole fits (RM's own mappings hold the rest).
 static volatile SInt64 gCntRefusedBudget, gCntRefusedFrag, gCntRefusedRm;
@@ -4898,6 +4901,14 @@ SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_vram_maps,          CTLFLAG_RD | CTLFLAG_LO
 SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_vram_map_fail,      CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gCntVramMapFail, "nvMapVram failures");
 SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_vram_unmaps,        CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gCntVramUnmap, "nvUnmapVram successes");
 SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_vram_unmap_bytes,   CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gCntVramUnmapBytes, "bytes unmapped by nvUnmapVram");
+SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_vram_insert_fail,  CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gCntVramInsertFail, "NVRMFB grant allocation table insert failures (full/duplicate/cookie exhausted)");
+static int nvrmfb_vram_table_used_sysctl SYSCTL_HANDLER_ARGS
+{
+    int v = (int)gAllocations.used();
+    return sysctl_handle_int(oidp, &v, 0, req);
+}
+SYSCTL_PROC(_debug, OID_AUTO, nvrmfb_vram_table_used, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0,
+            nvrmfb_vram_table_used_sysctl, "I", "NVRMFB grant allocation table slots in use (of 4096)");
 // Phase 3C: system-memory (NV01_MEMORY_SYSTEM) grants used when VIDMEM allocation/mapping fails. They do not count
 // against the BAR1 budget or holes and have phys 0 (only the kernel kva is usable). Limit is a live soft cap checked
 // by vramGrantSysmem; 0 or negative means no cap (default 128 MiB).
@@ -5032,6 +5043,7 @@ static void nvrmfbInstallSysctl(void)
     sysctl_register_oid(&sysctl__debug_nvrmfb_vram_unmapped_bytes);
     sysctl_register_oid(&sysctl__debug_nvrmfb_vram_maps); sysctl_register_oid(&sysctl__debug_nvrmfb_vram_map_fail);
     sysctl_register_oid(&sysctl__debug_nvrmfb_vram_unmaps); sysctl_register_oid(&sysctl__debug_nvrmfb_vram_unmap_bytes);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_vram_insert_fail); sysctl_register_oid(&sysctl__debug_nvrmfb_vram_table_used);
     sysctl_register_oid(&sysctl__debug_nvrmfb_vram_sysmem_bytes); sysctl_register_oid(&sysctl__debug_nvrmfb_vram_sysmem_limit_bytes);
     sysctl_register_oid(&sysctl__debug_nvrmfb_vram_sysmem_grants); sysctl_register_oid(&sysctl__debug_nvrmfb_vram_sysmem_grant_bytes);
     sysctl_register_oid(&sysctl__debug_nvrmfb_vram_sysmem_releases); sysctl_register_oid(&sysctl__debug_nvrmfb_vram_sysmem_release_bytes);
@@ -5256,6 +5268,10 @@ bool NVRMNVDAFramebuffer::vramGrant(struct NVRMVramRequest *r)
 
         const UInt64 allocationCookie = gAllocations.insert(mem, want);
         if (!allocationCookie) {
+            const SInt64 nFail = OSAddAtomic64(1, &gCntVramInsertFail) + 1;
+            if (nFail <= 8 || (nFail & 255) == 0)
+                FBLOG("nvAllocVram(%llu): allocation table insert FAILED (table_used=%u/4096, fail #%lld) — unmapping and freeing",
+                      (unsigned long long)want, gAllocations.used(), (long long)nFail);
             fKms->unmapMemory(fDev, mem, NVKMS_KAPI_MAPPING_TYPE_KERNEL, kva);
             fKms->freeMemory(fDev, mem); OSAddAtomic64(-(SInt64)want, &gVramMappedBytes);
             if (!finalPass) continue;
@@ -5353,6 +5369,12 @@ bool NVRMNVDAFramebuffer::vramGrantSysmem(struct NVRMVramRequest *r, NvU64 want)
         return false;
     }
     const UInt64 allocationCookie = gAllocations.insert(m, want);
+    if (!allocationCookie) {
+        const SInt64 nFail = OSAddAtomic64(1, &gCntVramInsertFail) + 1;
+        if (nFail <= 8 || (nFail & 255) == 0)
+            FBLOG("nvAllocVram(%llu): SYSMEM allocation table insert FAILED (table_used=%u/4096, fail #%lld)",
+                  (unsigned long long)want, gAllocations.used(), (long long)nFail);
+    }
     if (!allocationCookie || !gAllocations.markSysmem(m, allocationCookie, k)) {
         if (allocationCookie) gAllocations.remove(m, allocationCookie);
         fKms->unmapMemory(fDev, m, NVKMS_KAPI_MAPPING_TYPE_KERNEL, k);

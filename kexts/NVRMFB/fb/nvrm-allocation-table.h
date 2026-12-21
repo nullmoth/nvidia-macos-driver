@@ -20,6 +20,11 @@ public:
         }
         return 0;
     }
+    unsigned used() const {
+        unsigned n = 0;
+        for (unsigned i = 0; i < Capacity; ++i) if (entries[i].memory) ++n;
+        return n;
+    }
     unsigned long long size(Memory *memory, unsigned long long cookie) const {
         if (!memory || !cookie) return 0;
         for (unsigned i = 0; i < Capacity; ++i)
