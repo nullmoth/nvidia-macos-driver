@@ -14,4 +14,5 @@ check('the decoder reads the session\'s destination pixel buffer attributes', 'V
 check('it follows the client\'s pixel format when it is one it can produce', 'want == pf' in src)
 check('it makes its own pool from those attributes unless told not to', 'if (dst && !getenv("NVDEC_NOOWNPOOL"))' in src)
 check('the pool switch defaults on (no variable set means its own pool)', src.count('NVDEC_NOOWNPOOL') == 2 or 'NVDEC_NOOWNPOOL' in src)
+check('the H.264 decoder takes its picture from that pool too (output_buffer), not the session\'s pool', 'output_buffer(s, (unsigned)s->dec.cur_w, (unsigned)s->dec.cur_h, &pb)' in src)
 print(f'{fails} failed' if fails else 'all passed'); sys.exit(1 if fails else 0)
