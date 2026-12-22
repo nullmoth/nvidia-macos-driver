@@ -275,7 +275,7 @@ def acc_sysmem_problems(src, st):
          'semantic helpers identify sysmem and VIDMEM grants needing a BAR1 mapping')
     ens = func(src, 'static bool nvVmEnsureMapped(NVVidMemory *vm, const char *why)')
     unm = func(src, 'static bool nvVmUnmap(NVVidMemory *vm, const char *why)')
-    need(p, ens.count('nvVmIsSysmem(vm)') >= 2 and 'nvVmIsSysmem(vm) || !vm->fRmHandle) return false;' in ens,
+    need(p, ens.count('nvVmIsSysmem(vm)') >= 2 and 'nvVmIsSysmem(vm) || !vm->fRmHandle || vm->fNeedsPagein) return false;' in ens,
          'nvVmEnsureMapped refuses sysmem at entry and under the mapping lock')
     need(p, unm.count('nvVmIsSysmem(vm)') >= 2 and 'if (!vm || nvVmIsSysmem(vm) || vm->fScanout' in unm,
          'nvVmUnmap refuses sysmem at entry and under the mapping lock')
@@ -291,7 +291,7 @@ def acc_sysmem_problems(src, st):
     need(p, 'const int sysMode = gNvVmSysmemFallback;' in al and 'if (sysMode >= 2) {' in al and
          'r.requestFlags = NVRM_VRAM_REQ_FORCE_SYSMEM;' in al,
          'allocPhysical has off/auto/force modes; force skips VIDMEM')
-    loop = al[al.index('for (int pass = 0; pass < 2; pass++) {'):al.index('if (pass == 0 && gNvVmLazyBar1)')]
+    loop = al[al.index('for (int pass = 0; pass < 3; pass++) {'):al.index('if (pass == 0 && gNvVmLazyBar1)')]
     need(p, 'nvVramReqZero(&r);' in loop and 'r.size = want;' in loop and
          'r.requestFlags = NVRM_VRAM_REQ_DEFER_MAP;' in loop and
          'askFramebufferForVram(&r, true);' in loop and
@@ -343,8 +343,8 @@ def acc_sysmem_problems(src, st):
              svi < sv.index('NVRM_SS_FN_RM') and 'nvVmIsSysmem' not in sv[sv.index('NVRM_SS_FN_RM'):],
              'nvAccelSurfVram refuses the shared RM handle for sysmem so the plugin uses private image + copies')
     io = func(src, 'static bool nvAccelIopFlip(IOService *fb, unsigned head, IOSurface *s, void *pipe)')
-    need(p, 'kmem = (vm && !nvVmIsSysmem(vm) && vm->fRmHandle && vm->fBytes && !vm->fScanout) ? vm->fRmHandle : nullptr;' in io and
-         'if (!kmem || nvVmIsSysmem(vm)) return nvAccelIopFlipNo(4);' in io,
+    need(p, 'kmem = (vm && !nvVmIsSysmem(vm) && !vm->fNeedsPagein && vm->fRmHandle && vm->fBytes && !vm->fScanout) ? vm->fRmHandle : nullptr;' in io and
+         'if (!kmem || nvVmIsSysmem(vm) || vm->fNeedsPagein) return nvAccelIopFlipNo(4);' in io,
          'zero-copy IOP flip refuses sysmem and falls back to the copy path')
     ft = func(src, 'static bool nvAccelFlipTo(IOAccelResource2 *res)')
     need(p, 'if (nvVmIsSysmem(vm))' in ft and 'return false;' in ft[ft.index('if (nvVmIsSysmem(vm))'):ft.index('if (vm->fScanout)')] and

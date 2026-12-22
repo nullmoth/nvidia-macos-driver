@@ -105,24 +105,38 @@ check('NVRM surfshare page-in wrapper forwards pages to reverse CE copy and repo
       'p->status = nvrm_ce_copy_from_pages' in pagein_fn and 'p->usec = us' in pagein_fn)
 
 # ---- NVAccel fields, helpers and reclaim contract ------------------------------------------------------------------
-check('NVVidMemory carries fNeedsPagein and bool releaseVram',
-      'bool fNeedsPagein = false;' in stubs and 'bool releaseVram(void *handle' in stubs)
+check('NVVidMemory carries fNeedsPagein, fGpuVaMaps and bool releaseVram',
+      'bool fNeedsPagein = false;' in stubs and 'volatile SInt32 fGpuVaMaps = 0;' in stubs and
+      'bool releaseVram(void *handle' in stubs)
 rel = bounds(acc, 'bool NVVidMemory::releaseVram(')
 check('releaseVram returns the framebuffer release result (not void)',
       'askFramebufferForVram(&r, false) == kIOReturnSuccess' in rel and 'return false;' in rel)
 
+idle_helper = bounds(acc, 'static bool nvVmIdleFor(')
+check('idle helper requires a known last use older than the threshold',
+      'if (!vm->fLastUseAbs || now <= vm->fLastUseAbs) return false;' in idle_helper and
+      'return ns >= idleNs;' in idle_helper)
 reclaim = bounds(acc, 'static unsigned long long nvVmReclaimIdleBackings(')
 check('idle backing release is conservative: surface 0xc0/known id, VIDMEM, non-scanout/parked/pinned, not already page-in, 5 s idle',
       all(x in reclaim for x in ['vm->fScanout', 'nvVmIsSysmem(vm)', '!vm->fRmHandle', 'vm->fParkHandle', 'vm->fPinned',
                                  'vm->fNeedsPagein', 'vm->fResType != 0xc0', '!vm->fSurfaceID',
                                  'const unsigned long long idleNs = 5000ull * 1000000ull;',
-                                 'vm->fLastUseAbs != 0 && now > vm->fLastUseAbs']))
+                                 'nvVmIdleFor(vm, now, idleNs)']))
 check('both pending marks (plugin dirty/page-off and WindowServer GPU completion) block release',
       reclaim.count('nvSVPend(vm->fSurfaceID, 2, nullptr) || nvSurfIsPending(vm->fSurfaceID)') >= 2 and
       'gCntVmReleaseSkippedPending' in reclaim)
-check('release requires RM DupCount == 1 and RefCount == 1 from NVRM',
-      'nvVmKapiQueryRefs(owner, &h, vm->fRmHandle, &dupCount, &refCount)' in reclaim and
-      'dupCount != 1 || refCount != 1' in reclaim and 'gCntVmReleaseSkippedRefs' in reclaim)
+check('release skips the legacy flip scanout VM and GPU-page-table-mapped VMs',
+      'nvVmLegacyScanoutGet() == vm' in reclaim and 'nvVmLegacyScanoutGet() != vm' in reclaim and
+      'gCntVmReleaseSkippedLegacy' in reclaim and 'vm->fGpuVaMaps == 0' in reclaim and
+      'if (vm->fGpuVaMaps)' in reclaim and 'gCntVmReleaseSkippedMapped' in reclaim)
+check('release requires RM DupCount == 1 and RefCount == 1 from NVRM, separating query failures and logging counts',
+      'nvVmKapiQueryRefs(owner, &h, handle, &dupCount, &refCount)' in reclaim and
+      'dupCount != 1 || refCount != 1' in reclaim and 'gCntVmReleaseSkippedRefs' in reclaim and
+      'gCntVmReleaseSkippedQuery' in reclaim and 'RM dup=%u refs=%u' in reclaim and 'RM ref query FAILED' in reclaim)
+check('release re-checks state after the RM query and under the map lock before release',
+      'vm->fRmHandle == handle' in reclaim and reclaim.count('nvVmIdleFor(vm, now, idleNs)') >= 2 and
+      reclaim.index('nvVmKapiQueryRefs(') < reclaim.index('vm->fRmHandle == handle') <
+      reclaim.index('vm->releaseVram(handle, kva, bytes, cookie)'))
 check('release holds opLock and per-candidate mapLock, calls vm->releaseVram, clears fields and sets fNeedsPagein',
       'IOLockLock(opLock);' in reclaim and 'if (mapLock) IOLockLock(mapLock);' in reclaim and
       'vm->releaseVram(handle, kva, bytes, cookie)' in reclaim and
@@ -131,6 +145,28 @@ check('release holds opLock and per-candidate mapLock, calls vm->releaseVram, cl
       'gCntVmReleased' in reclaim and 'gCntVmReleasedBytes' in reclaim and 'IOLockUnlock(opLock)' in reclaim)
 check('release is refused while zero-copy flip/hybrid paths could still consume a VM handle',
       'if (gIopFlip || gNmHybrid)' in reclaim)
+
+ensure = bounds(acc, 'static bool nvVmEnsureMapped(')
+check('mapping/remap and every CPU/legacy/aperture/GPU path refuses a backing that needs page-in',
+      ensure.count('fNeedsPagein') >= 2 and
+      'if (!vm || vm->fNeedsPagein) return false;' in bounds(acc, 'bool nvAccelResHasContent(') and
+      'if (vm->fNeedsPagein) return false;' in bounds(acc, 'static bool nvAccelRestoreParkedForDirty(') and
+      'if (!vm || vm->fNeedsPagein)' in bounds(acc, 'static bool nvAccelCopyToScanout(') and
+      'if (vm->fNeedsPagein)' in bounds(acc, 'static bool nvAccelFlipTo(') and
+      'if (!s && vm && vm->fNeedsPagein)' in bounds(acc, 'IOReturn NVDisplayPipe::performTransaction(') and
+      'if (vm && vm->fNeedsPagein) {' in bounds(acc, 'bool NVMemoryMap::commitIntoGPUPageTable(') and
+      'if (m && m->fNeedsPagein)' in bounds(acc, 'bool NVResource::addToAperture()') and
+      'if (m && m->fNeedsPagein)' in bounds(acc, 'void *NVResource::getApertureMemoryDescriptor(') and
+      '!vm->fNeedsPagein' in bounds(acc, 'static bool nvAccelIopFlip(') and
+      'if (vram && vram->fNeedsPagein)' in bounds(acc, 'static bool nvAccelHybridImport(') and
+      '!x->vm->fNeedsPagein' in acc)
+check('legacy flip records the scanned-out VM and free/iop-home/iop-flip clear it',
+      'nvVmLegacyScanoutSet(vm);' in bounds(acc, 'static bool nvAccelFlipTo(') and
+      'nvVmLegacyScanoutClear(this);' in bounds(acc, 'void NVVidMemory::free()') and
+      'nvVmLegacyScanoutClear(nullptr);' in acc)
+check('GPU page-table mappings are counted on the VM and refused while page-in is pending',
+      'OSAddAtomic(1, &vm->fGpuVaMaps);' in acc and 'OSAddAtomic(-1, &vm->fGpuVaMaps);' in acc and
+      'if (vm && vm->fNeedsPagein) {' in acc)
 
 pagein = bounds(acc, 'static bool nvVmPageinFromSurface(')
 check('page-in builds page array, calls NVRM nvSurfPagein, clears fNeedsPagein only on success and counts',
@@ -174,22 +210,31 @@ check('free serializes with mapLock and clears fNeedsPagein; non-sticky dealloc 
       'fNeedsPagein = true;   // the family copied the surface back; its pages stay authoritative' in acc)
 
 # switches, counters, default-off, pressure path
-check('idle backing policy defaults off and pressure retries only after a VIDMEM grant refusal',
+alloc_fn = bounds(acc, 'bool NVVidMemory::allocPhysical()')
+check('idle backing policy defaults off and pressure retries after either lazy unmap or backing release',
       'static int gNvVmReclaimBacking = 0;' in acc and
       'SYSCTL_INT(_debug, OID_AUTO, nvaccel_vm_reclaim_backing, CTLFLAG_RW | CTLFLAG_LOCKED, &gNvVmReclaimBacking, 0,' in acc and
-      'if (pass == 0 && gNvVmReclaimBacking)' in acc and
-      'nvVmReclaimIdleBackings(this, "pressure")' in acc and
-      'if (!freed) break;' in bounds(acc, 'bool NVVidMemory::allocPhysical()') and
-      'retrying %llu bytes' in acc)
-check('manual trigger is a root-only RW proc, default read 0, write >0 runs one pass',
+      'for (int pass = 0; pass < 3; pass++) {' in alloc_fn and
+      'if (gNvVmReclaimBacking && !triedBacking)' in alloc_fn and 'triedBacking = true;' in alloc_fn and
+      'nvVmReclaimIdleBackings(this, "pressure")' in alloc_fn and
+      'if (!freed) break;' in alloc_fn and 'retrying %llu bytes' in acc)
+check('manual trigger is a root-only RW proc, default read 0, write >0 takes the family try-lock and runs one pass',
       re.search(r'SYSCTL_PROC\(_debug, OID_AUTO, nvaccel_vm_release_idle,\s*CTLTYPE_INT \| CTLFLAG_RW \| CTLFLAG_LOCKED,', acc) is not None and
-      'int v = (int)gLastReleaseCount;' in acc and 'nvVmReclaimIdleBackings(nullptr, "sysctl");' in acc)
-for name in ('nvaccel_vm_released', 'nvaccel_vm_released_bytes', 'nvaccel_vm_release_skipped_refs',
-             'nvaccel_vm_release_skipped_pending', 'nvaccel_vm_release_fail', 'nvaccel_vm_pagein',
+      'int v = (int)gLastReleaseCount;' in acc and
+      'if (!nvFamLock(a, true)) return EBUSY;' in acc and
+      'nvVmReclaimIdleBackings(nullptr, "sysctl");' in acc and 'nvFamUnlock(a);' in acc and
+      acc.index('if (!nvFamLock(a, true)) return EBUSY;') < acc.index('nvVmReclaimIdleBackings(nullptr, "sysctl");') <
+      acc.index('nvFamUnlock(a);'))
+for name in ('nvaccel_vm_released', 'nvaccel_vm_released_bytes', 'nvaccel_vm_release_idle_bytes',
+             'nvaccel_vm_release_skipped_refs', 'nvaccel_vm_release_skipped_query',
+             'nvaccel_vm_release_skipped_pending', 'nvaccel_vm_release_skipped_legacy',
+             'nvaccel_vm_release_skipped_mapped', 'nvaccel_vm_release_fail', 'nvaccel_vm_pagein',
              'nvaccel_vm_pagein_bytes', 'nvaccel_vm_pagein_fail'):
     check(f'{name} declared, registered and read-only counter',
           re.search(rf'NVACCEL_CNT\({name},\s*\w+,\s*".*"\);', acc) is not None and
           f'sysctl_register_oid(&sysctl__debug_{name})' in acc)
+check('released counter descriptions no longer carry the (hook) placeholder',
+      '(hook)' not in acc)
 check('both new writable switches are on the reviewed allowlist',
       '"nvaccel_vm_reclaim_backing", "nvaccel_vm_release_idle"' in allow)
 
@@ -200,12 +245,17 @@ def release_problems(src):
         return ['missing release function']
     r = bounds(src, 'static unsigned long long nvVmReclaimIdleBackings(')
     if 'dupCount != 1 || refCount != 1' not in r: p.append('duplicate/ref guard missing')
+    if 'gCntVmReleaseSkippedQuery' not in r or 'RM dup=%u refs=%u' not in r: p.append('skip diagnostics missing')
     if 'nvSVPend(vm->fSurfaceID, 2, nullptr) || nvSurfIsPending(vm->fSurfaceID)' not in r: p.append('pending guard missing')
-    if 'vm->fPinned' not in r or 'vm->fParkHandle' not in r or 'vm->fNeedsPagein' not in r: p.append('state guards missing')
-    if '5000ull * 1000000ull' not in r: p.append('idle threshold missing')
+    if 'vm->fPinned || vm->fNeedsPagein' not in r or '!vm->fParkHandle && !vm->fPinned &&' not in r:
+        p.append('state guards missing')
+    if '5000ull * 1000000ull' not in r or 'nvVmIdleFor(vm, now, idleNs)' not in r: p.append('idle threshold missing')
     if 'vm->fNeedsPagein = true;' not in r: p.append('page-in flag not set')
     if 'vm->fRmHandle = nullptr;' not in r: p.append('handle not cleared')
     if 'gIopFlip || gNmHybrid' not in r: p.append('flip/hybrid guard missing')
+    if 'nvVmLegacyScanoutGet() == vm' not in r or 'nvVmLegacyScanoutGet() != vm' not in r: p.append('legacy scanout guard missing')
+    if 'vm->fGpuVaMaps == 0' not in r or 'if (vm->fGpuVaMaps)' not in r: p.append('GPU map guard missing')
+    if 'vm->fRmHandle == handle' not in r: p.append('post-query recheck missing')
     return p
 
 
@@ -215,10 +265,13 @@ for label, mut in [
     ('release without pending guard', acc.replace('nvSVPend(vm->fSurfaceID, 2, nullptr) || nvSurfIsPending(vm->fSurfaceID)', 'false')),
     ('release without idle threshold', acc.replace('const unsigned long long idleNs = 5000ull * 1000000ull;',
                                                    'const unsigned long long idleNs = 0;', 1)),
-    ('release without pin gate', acc.replace('vm->fPinned || vm->fNeedsPagein', 'vm->fNeedsPagein').replace('!vm->fParkHandle && !vm->fPinned &&', '!vm->fParkHandle &&', 1)),
+    ('release without pin gate', acc.replace('vm->fPinned || vm->fNeedsPagein', 'vm->fNeedsPagein').replace('!vm->fParkHandle && !vm->fPinned &&', '!vm->fParkHandle &&')),
     ('release forgetting page-in flag', acc.replace('vm->fSysmem = false; vm->fNeedsPagein = true;',
                                                     'vm->fSysmem = false;', 1)),
     ('release active during zero-copy flip', acc.replace('if (gIopFlip || gNmHybrid) {', 'if (false) {', 1)),
+    ('release without legacy scanout guard', acc.replace('nvVmLegacyScanoutGet() == vm', 'false').replace('nvVmLegacyScanoutGet() != vm', 'true')),
+    ('release without GPU map guard', acc.replace('vm->fGpuVaMaps == 0', 'true').replace('if (vm->fGpuVaMaps)', 'if (false)')),
+    ('release without post-query handle recheck', acc.replace('vm->fRmHandle == handle', 'true', 1)),
 ]:
     check(f'control: {label} is rejected', release_problems(mut) != [])
 
@@ -245,16 +298,22 @@ check('control: recursive guard in allocPhysical is rejected',
                                            'bool NVVidMemory::allocPhysical()'))
 check('control: turning backing release on by default is rejected',
       'static int gNvVmReclaimBacking = 1;' in acc.replace('static int gNvVmReclaimBacking = 0;', 'static int gNvVmReclaimBacking = 1;', 1))
+check('control: manual release without the family try-lock is rejected',
+      'if (!nvFamLock(a, true)) return EBUSY;' not in acc.replace('if (!nvFamLock(a, true)) return EBUSY;', '', 1))
+check('control: page-in pending no longer blocking legacy copy is rejected',
+      'if (vm->fNeedsPagein) { NVFLIPWHY("nvAccelFlipTo: backing released, page-in pending"); return false; }'
+      not in acc.replace('if (vm->fNeedsPagein) { NVFLIPWHY("nvAccelFlipTo: backing released, page-in pending"); return false; }', '', 1))
 
 # ---- model: eligibility, page-in status and byte accounting ---------------------------------------------------------
-def eligible(v, now_ns, dup=1, refs=1, dirty_pending=False, gpu_pending=False, idle_ns=5000 * 1000000):
+def eligible(v, now_ns, dup=1, refs=1, dirty_pending=False, gpu_pending=False, legacy=False, gpu_mapped=False,
+             idle_ns=5000 * 1000000):
     if v['scanout'] or v['sysmem'] or not v['handle'] or v['parked'] or v['pinned'] or v['needs_pagein']:
         return False
     if v['rt'] != 0xc0 or not v['sid']:
         return False
     if not v['last_use'] or now_ns <= v['last_use'] or now_ns - v['last_use'] < idle_ns:
         return False
-    if dirty_pending or gpu_pending:
+    if dirty_pending or gpu_pending or legacy or gpu_mapped:
         return False
     return dup == 1 and refs == 1
 
@@ -263,9 +322,10 @@ base = {'scanout': False, 'sysmem': False, 'handle': True, 'parked': False, 'pin
         'rt': 0xc0, 'sid': 5, 'last_use': 1_000_000_000}
 now = 8_000_000_000
 check('model: idle surface with no pending mark and no RM duplicate is eligible', eligible(base, now))
-check('model: duplicate import, extra RM reference, pending marks, pin, park, recent use and sysmem/scanout are excluded',
+check('model: duplicate import, extra RM reference, pending marks, pin, park, recent use, legacy scanout, GPU mapping and sysmem/scanout are excluded',
       not eligible(base, now, dup=2) and not eligible(base, now, refs=2) and
       not eligible(base, now, dirty_pending=True) and not eligible(base, now, gpu_pending=True) and
+      not eligible(base, now, legacy=True) and not eligible(base, now, gpu_mapped=True) and
       not eligible({**base, 'pinned': True}, now) and not eligible({**base, 'parked': True}, now) and
       not eligible({**base, 'last_use': now - 2_000_000_000}, now) and
       not eligible({**base, 'sysmem': True}, now) and not eligible({**base, 'scanout': True}, now))

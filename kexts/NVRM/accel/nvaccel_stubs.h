@@ -122,6 +122,9 @@ public:
     // Phase 3B-2: an idle surface backing was released without freeing the NVVidMemory. Its pixels stay authoritative
     // in the IOSurface pages; the next import/use must restore backing and page the surface's pages into it first.
     bool fNeedsPagein = false;
+    // Active GPU page-table mappings of this VM's KAPI memory (NVMemoryMap::commitIntoGPUPageTable). RM's MAP_MEMORY_DMA
+    // does not increment DupCount/RefCount, so idle backing release must also wait for this count to return to zero.
+    volatile SInt32 fGpuVaMaps = 0;
     bool releaseVram(void *handle, void *kva, unsigned long long bytes, unsigned long long cookie);
     void releaseParked();
 

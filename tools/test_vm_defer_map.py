@@ -70,7 +70,7 @@ check('nvVramResponseIsVidmem accepts mapped or unmapped VIDMEM and rejects sysm
       '(r->flags & NVRM_VRAM_GRANT_MAPPED) ? (r->kva != nullptr && r->phys != 0)' in helper and
       ': (r->kva == nullptr && r->phys == 0)' in helper and 'r->handle' in helper)
 alloc = bounds(acc, 'bool NVVidMemory::allocPhysical()', '\n}\n')
-loop = alloc[alloc.index('for (int pass = 0; pass < 2; pass++) {'):alloc.index('if (pass == 0 && gNvVmLazyBar1)')]
+loop = alloc[alloc.index('for (int pass = 0; pass < 3; pass++) {'):alloc.index('if (pass == 0 && gNvVmLazyBar1)')]
 check('stage 1 requests DEFER_MAP and never ALLOW/FORCE_SYSMEM',
       'r.requestFlags = NVRM_VRAM_REQ_DEFER_MAP;' in loop and 'ALLOW_SYSMEM' not in loop and 'FORCE_SYSMEM' not in loop)
 check('allocPhysical accepts VIDMEM via the helper in both retry and final paths',
