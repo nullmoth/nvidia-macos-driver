@@ -69,7 +69,7 @@ check('NVRM platform call validates the request, resolves KAPI handles and retur
 check('NVRM dispatches NVRMKapiZero under the RM runtime power guard',
       '#include "nvrm_kapi_zero_abi.h"' in nvrm and 'extern "C" int nvrm_kapi_zero(struct NVRMKapiZeroRequest *, void *nv);' in nvrm and
       'fn->isEqualTo(NVRM_KAPI_ZERO_FN)' in nvrm and
-      '|| fn->isEqualTo(NVRM_KAPI_ZERO_FN);' in nvrm and
+      '|| fn->isEqualTo(NVRM_KAPI_ZERO_FN)' in nvrm and
       'nvrm_kapi_zero((struct NVRMKapiZeroRequest *)p1, &fNv)' in nvrm)
 
 # NVRMFB wiring, switch, counters and probe
@@ -180,7 +180,7 @@ def ce_problems(fsrc, nsrc, psrc):
     if 'while (ceutilsUpdateProgress(pMemoryManager->pCeUtils) < p.submittedWorkId) {' not in mf: p.append('NVRM helper does not wait')
     if 'NV0050_CTRL_MEMSET_FLAGS_ASYNC' not in mf: p.append('NVRM helper not async')
     if 'mapMemory' in mf: p.append('NVRM helper maps BAR1')
-    if 'fn->isEqualTo(NVRM_KAPI_ZERO_FN);' not in nsrc or 'nvrm_kapi_zero((struct NVRMKapiZeroRequest *)p1, &fNv)' not in nsrc:
+    if 'if (fn->isEqualTo(NVRM_KAPI_ZERO_FN))' not in nsrc or 'nvrm_kapi_zero((struct NVRMKapiZeroRequest *)p1, &fNv)' not in nsrc:
         p.append('NVRM dispatch missing')
     return p
 
@@ -210,7 +210,7 @@ check('control: NVRM helper mapping BAR1 is rejected',
       ce_problems(fb, nvrm, pageoff.replace('ceutilsMemset(pMemoryManager->pCeUtils, &p);',
                                             'mapMemory(0, 0, 0, 0); ceutilsMemset(pMemoryManager->pCeUtils, &p);', 1)) != [])
 check('control: NVRM dispatch removing the power-guard rmCall entry is rejected',
-      ce_problems(fb, nvrm.replace(' || fn->isEqualTo(NVRM_KAPI_ZERO_FN);', ';', 1), pageoff) != [])
+      ce_problems(fb, nvrm.replace('if (fn->isEqualTo(NVRM_KAPI_ZERO_FN))\n            return nvrm_kapi_zero((struct NVRMKapiZeroRequest *)p1, &fNv) ? kIOReturnIOError : kIOReturnSuccess;', '', 1), pageoff) != [])
 
 print('PASS' if not fails else 'FAILED')
 sys.exit(1 if fails else 0)

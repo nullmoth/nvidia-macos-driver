@@ -119,7 +119,10 @@ public:
     unsigned short fResType = 0, fResW = 0, fResH = 0;
     unsigned char fPluginWrote = 0;
     char fOwnerName[24] = {};
-    void releaseVram(void *handle, void *kva, unsigned long long bytes, unsigned long long cookie);
+    // Phase 3B-2: an idle surface backing was released without freeing the NVVidMemory. Its pixels stay authoritative
+    // in the IOSurface pages; the next import/use must restore backing and page the surface's pages into it first.
+    bool fNeedsPagein = false;
+    bool releaseVram(void *handle, void *kva, unsigned long long bytes, unsigned long long cookie);
     void releaseParked();
 
     bool allocPhysical() APPLE_KEXT_OVERRIDE;
