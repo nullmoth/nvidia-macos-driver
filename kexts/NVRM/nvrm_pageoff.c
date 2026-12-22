@@ -26,6 +26,11 @@
 #include "resserv/rs_client.h"
 #pragma clang diagnostic pop
 
+#include "nvrm_kapi_zero_abi.h"
+extern unsigned int nvrm_kapi_mem_handle(const void *mem);
+extern int nvrm_kapi_dev_handles(const void *dev, unsigned int *hClient,
+                                 unsigned int *hDevice, unsigned int *hSubDevice);
+
 NV_STATUS nvrm_ce_copy_to_pages(nv_state_t *nv, NvU32 hClient, NvU32 hMemory, const NvU64 *pages, NvU64 pageCount,
                                 NvU64 length, NvU64 *pUsec);
 
@@ -139,4 +144,97 @@ NV_STATUS nvrm_ce_copy_to_pages(nv_state_t *nv, NvU32 hClient, NvU32 hMemory, co
     threadStateFree(&threadState, THREAD_STATE_FLAGS_NONE);
     NV_EXIT_RM_RUNTIME(sp, fp);
     return st;
+}
+
+// Zero a VIDMEM allocation through the copy engine. Like the page-off copy above this uses the RM memory handle
+// directly, so the caller needs no kernel BAR1 mapping of the object (the mapping, budget and holes stay untouched).
+// Runs under the RM API lock and GPU locks because ceutilsMemset submits work on the GPU's copy-engine channel.
+static NV_STATUS _nvrmMemsetLocked(OBJGPU *pGpu, NvU32 hClient, NvU32 hMemory, NvU64 length)
+{
+    MemoryManager *pMemoryManager = GPU_GET_MEMORY_MANAGER(pGpu);
+    RsClient *pClient = NULL;
+    Memory *pMemory = NULL;
+    NV_STATUS st;
+
+    if (pMemoryManager == NULL) return NV_ERR_INVALID_STATE;
+    if (pMemoryManager->pCeUtils == NULL) {
+        st = memmgrInitCeUtils(pMemoryManager, NV_FALSE, NV_TRUE);
+        if (st != NV_OK) return st;
+    }
+    st = serverGetClientUnderLock(&g_resServ, hClient, &pClient);
+    if (st != NV_OK) return st;
+    st = memGetByHandle(pClient, hMemory, &pMemory);
+    if (st != NV_OK) return st;
+    if (pMemory == NULL || pMemory->pMemDesc == NULL) return NV_ERR_INVALID_ARGUMENT;
+    if (length == 0 || length > memdescGetSize(pMemory->pMemDesc)) return NV_ERR_INVALID_ARGUMENT;
+
+    CEUTILS_MEMSET_PARAMS p = {0};
+    p.pMemDesc = pMemory->pMemDesc;
+    p.offset = 0;
+    p.length = length;
+    p.pattern = 0;
+    p.flags = NV0050_CTRL_MEMSET_FLAGS_ASYNC;
+    st = ceutilsMemset(pMemoryManager->pCeUtils, &p);
+    if (st == NV_OK) {
+        NvU32 spins = 0;
+        while (ceutilsUpdateProgress(pMemoryManager->pCeUtils) < p.submittedWorkId) {
+            if (++spins > 200000) { st = NV_ERR_TIMEOUT; break; }
+            osDelayUs(10);
+        }
+    }
+    return st;
+}
+
+NV_STATUS nvrm_ce_memset(nv_state_t *nv, NvU32 hClient, NvU32 hMemory, NvU64 length, NvU64 *pUsec)
+{
+    THREAD_STATE_NODE threadState;
+    NV_STATUS st;
+    void *fp;
+    nvidia_stack_t *sp = NULL;
+    NvU64 t0 = 0, t1 = 0;
+    OBJGPU *pGpu = NV_GET_NV_PRIV_PGPU(nv);
+
+    if (pGpu == NULL || length == 0) return NV_ERR_INVALID_ARGUMENT;
+    NV_ENTER_RM_RUNTIME(sp, fp);
+    threadStateInit(&threadState, THREAD_STATE_FLAGS_NONE);
+    t0 = osGetMonotonicTimeNs();
+    if ((st = rmapiLockAcquire(API_LOCK_FLAGS_NONE, RM_LOCK_MODULES_OSAPI)) == NV_OK) {
+        if ((st = rmDeviceGpuLocksAcquire(pGpu, GPUS_LOCK_FLAGS_NONE, RM_LOCK_MODULES_OSAPI)) == NV_OK) {
+            st = _nvrmMemsetLocked(pGpu, hClient, hMemory, length);
+            rmDeviceGpuLocksRelease(pGpu, GPUS_LOCK_FLAGS_NONE, NULL);
+        }
+        rmapiLockRelease();
+    }
+    t1 = osGetMonotonicTimeNs();
+    if (pUsec) *pUsec = (t1 - t0) / 1000;
+    threadStateFree(&threadState, THREAD_STATE_FLAGS_NONE);
+    NV_EXIT_RM_RUNTIME(sp, fp);
+    return st;
+}
+
+// NVRMFB platform call: zero the KAPI memory object referenced by r through the copy engine. Returns non-zero only
+// for a malformed request; r->status carries the NV_STATUS of the RM/CE operation.
+int nvrm_kapi_zero(struct NVRMKapiZeroRequest *r, void *nv)
+{
+    if (!r || r->version != NVRM_KAPI_ZERO_ABI_VERSION) {
+        if (r) r->status = (unsigned int)NV_ERR_INVALID_ARGUMENT;
+        return 1;
+    }
+    r->status = (unsigned int)NV_ERR_INVALID_ARGUMENT;
+    r->usec = 0;
+    if (!nv || !r->kapiDevice || !r->kapiMemory || !r->length) return 1;
+    unsigned int c = 0, d = 0, s = 0;
+    if (!nvrm_kapi_dev_handles(r->kapiDevice, &c, &d, &s) || !c) {
+        r->status = (unsigned int)NV_ERR_INVALID_STATE;
+        return 1;
+    }
+    unsigned int m = nvrm_kapi_mem_handle(r->kapiMemory);
+    if (!m) {
+        r->status = (unsigned int)NV_ERR_INVALID_ARGUMENT;
+        return 1;
+    }
+    NvU64 us = 0;
+    r->status = (unsigned int)nvrm_ce_memset((nv_state_t *)nv, c, m, (NvU64)r->length, &us);
+    r->usec = us;
+    return 0;
 }

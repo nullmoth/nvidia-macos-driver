@@ -103,6 +103,7 @@ extern "C" {
 #pragma clang diagnostic pop
 #include <libkern/OSAtomic.h>
 #include "nvrm_vram_abi.h"
+#include "nvrm_kapi_zero_abi.h"
 
 // Surfaces may use half of a resizable BAR1 (>= 4 GB) and three quarters of a smaller one. WAS: a fixed 192 MB below
 // 4 GB, which is 3/4 of the 256 MB firmware window but left a 512 MB or 1 GB BAR1 no better off (issue #27).
@@ -912,6 +913,8 @@ public:
     bool     vramUnmap(struct NVRMVramRequest *r);
     bool     vramProbe3d0(unsigned mode);
     bool     vramProbe3c0(unsigned mode);
+    bool     vramProbeCe();
+    bool     vramCeZero(unsigned long long bytes, struct NvKmsKapiDevice *dev, struct NvKmsKapiMemory *mem);
     uint32_t fVramGrantLogged = 0;
     uint32_t fVramGrants = 0;
     IOReturn getAttribute(IOSelect attribute, uintptr_t *value) override;
@@ -4888,6 +4891,11 @@ static volatile SInt64 gCntVramDeferred;
 // Refusals by kind (#399): the budget was spent; the kernel mapping failed with free bytes but no hole that fits
 // (fragmentation); the mapping failed although a recorded hole fits (RM's own mappings hold the rest).
 static volatile SInt64 gCntRefusedBudget, gCntRefusedFrag, gCntRefusedRm;
+// Phase 3P2 (CE zeroing of initially-unmapped VIDMEM grants): default 0 = keep the 3C8 temporary-KERNEL-map zeroing; 1 =
+// zero through NVRM's copy engine before inserting the table entry, so the grant never enters BAR1 even temporarily.
+// A failed CE request falls back to the temporary mapping path and is counted/logged.
+static int gVramCeZero = 0;
+static volatile SInt64 gCntVramCeZero, gCntVramCeZeroBytes, gCntVramCeZeroFail;
 SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_vram_grants,        CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gCntGrant,        "vramGrant successes");
 SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_vram_grant_bytes,   CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gCntGrantBytes,   "bytes granted");
 SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_vram_releases,      CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gCntRelease,      "vramRelease calls");
@@ -4912,6 +4920,11 @@ static int nvrmfb_vram_table_used_sysctl SYSCTL_HANDLER_ARGS
 SYSCTL_PROC(_debug, OID_AUTO, nvrmfb_vram_table_used, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0,
             nvrmfb_vram_table_used_sysctl, "I", "NVRMFB grant allocation table slots in use (of 4096)");
 SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_vram_deferred_grants, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gCntVramDeferred, "vramGrant successes returned without a kernel BAR1 mapping (zeroed via temporary map; handle/cookie kept)");
+SYSCTL_INT(_debug, OID_AUTO, nvrmfb_vram_ce_zero, CTLFLAG_RW | CTLFLAG_LOCKED, &gVramCeZero, 0,
+           "1 = zero initially-unmapped VIDMEM grants through the copy engine (no temporary KERNEL BAR1 mapping); 0 = temporary KERNEL map (default)");
+SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_vram_ce_zero_grants, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gCntVramCeZero, "grants zeroed through the copy engine without a temporary KERNEL BAR1 mapping");
+SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_vram_ce_zero_bytes,  CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gCntVramCeZeroBytes, "bytes zeroed through the copy engine without a temporary KERNEL BAR1 mapping");
+SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_vram_ce_zero_fail,   CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gCntVramCeZeroFail, "CE-zero requests that failed and fell back to the temporary KERNEL mapping path");
 // Phase 3C: system-memory (NV01_MEMORY_SYSTEM) grants used when VIDMEM allocation/mapping fails. They do not count
 // against the BAR1 budget or holes and have phys 0 (only the kernel kva is usable). Limit is a live soft cap checked
 // by vramGrantSysmem; 0 or negative means no cap (default 128 MiB).
@@ -4990,6 +5003,23 @@ static int nvrmfb_vram_probe3c0_sysctl SYSCTL_HANDLER_ARGS
 SYSCTL_PROC(_debug, OID_AUTO, nvrmfb_vram_probe3c0, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0,
             nvrmfb_vram_probe3c0_sysctl, "I",
             "Phase 3C-0 probe: write 1 = 16 MiB sysmem map/write/read/unmap/free, 2 = two concurrent 16 MiB sysmem objects; read = last result (0 none, +/-mode)");
+// Phase 3P2 probe: one 1 MiB deferred grant through the CE-zero path (requires debug.nvrmfb_vram_ce_zero=1), returned
+// with no mapping, remapped on demand, checked for zeros at start/middle/end, then released. Touches no live grant.
+static volatile SInt32 gProbeCeLast = 0;
+static int nvrmfb_vram_ce_probe_sysctl SYSCTL_HANDLER_ARGS
+{
+    int v = gProbeCeLast;
+    int err = sysctl_handle_int(oidp, &v, 0, req);
+    if (err || req->newptr == 0) return err;
+    if (v != 1) return EINVAL;
+    if (!gFB) return ENXIO;
+    const bool ok = gFB->vramProbeCe();
+    gProbeCeLast = ok ? 1 : -1;
+    return ok ? 0 : EIO;
+}
+SYSCTL_PROC(_debug, OID_AUTO, nvrmfb_vram_ce_probe, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0,
+            nvrmfb_vram_ce_probe_sysctl, "I",
+            "Phase 3P2 CE-zero probe (requires debug.nvrmfb_vram_ce_zero=1): write 1 = 1 MiB deferred grant, CE zero, remap, verify zeros, release; read = last result (0 none, +1 pass, -1 fail)");
 static int gFlipInterval = 1;
 // gFlipLatch and the counters are defined above submitConfig, where the completion wait drives them.
 SYSCTL_INT(_debug, OID_AUTO, nvrmfb_flip_latch, CTLFLAG_RW | CTLFLAG_LOCKED, &gFlipLatch, 0, "1 = a committed flip waits for its completion before a surface retires (0 = debug bypass, 2 = deferred: the next submit verifies it)");
@@ -5048,6 +5078,8 @@ static void nvrmfbInstallSysctl(void)
     sysctl_register_oid(&sysctl__debug_nvrmfb_vram_unmaps); sysctl_register_oid(&sysctl__debug_nvrmfb_vram_unmap_bytes);
     sysctl_register_oid(&sysctl__debug_nvrmfb_vram_insert_fail); sysctl_register_oid(&sysctl__debug_nvrmfb_vram_table_used);
     sysctl_register_oid(&sysctl__debug_nvrmfb_vram_deferred_grants);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_vram_ce_zero); sysctl_register_oid(&sysctl__debug_nvrmfb_vram_ce_zero_grants);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_vram_ce_zero_bytes); sysctl_register_oid(&sysctl__debug_nvrmfb_vram_ce_zero_fail);
     sysctl_register_oid(&sysctl__debug_nvrmfb_vram_sysmem_bytes); sysctl_register_oid(&sysctl__debug_nvrmfb_vram_sysmem_limit_bytes);
     sysctl_register_oid(&sysctl__debug_nvrmfb_vram_sysmem_grants); sysctl_register_oid(&sysctl__debug_nvrmfb_vram_sysmem_grant_bytes);
     sysctl_register_oid(&sysctl__debug_nvrmfb_vram_sysmem_releases); sysctl_register_oid(&sysctl__debug_nvrmfb_vram_sysmem_release_bytes);
@@ -5057,6 +5089,7 @@ static void nvrmfbInstallSysctl(void)
     sysctl_register_oid(&sysctl__debug_nvrmfb_vram_display_bytes); sysctl_register_oid(&sysctl__debug_nvrmfb_vram_display_aware);
     sysctl_register_oid(&sysctl__debug_nvrmfb_vramtest); sysctl_register_oid(&sysctl__debug_nvrmfb_vramtest_mode);
     sysctl_register_oid(&sysctl__debug_nvrmfb_vram_probe3d0);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_vram_ce_probe);
     sysctl_register_oid(&sysctl__debug_nvrmfb_flip_interval); sysctl_register_oid(&sysctl__debug_nvrmfb_flip_us_sum);
     sysctl_register_oid(&sysctl__debug_nvrmfb_flip_n); sysctl_register_oid(&sysctl__debug_nvrmfb_flip_us_max);
     sysctl_register_oid(&sysctl__debug_nvrmfb_flip_lean);
@@ -5065,6 +5098,44 @@ static void nvrmfbInstallSysctl(void)
     sysctl_register_oid(&sysctl__debug_nvrmfb_flip_latch_late); sysctl_register_oid(&sysctl__debug_nvrmfb_flip_latch_deferred); sysctl_register_oid(&sysctl__debug_nvrmfb_flip_latch_auto);
     sysctl_register_oid(&sysctl__debug_nvrmfb_color_bpc); sysctl_register_oid(&sysctl__debug_nvrmfb_color_format);
     sysctl_register_oid(&sysctl__debug_nvrmfb_color_range); sysctl_register_oid(&sysctl__debug_nvrmfb_color_vibrance);
+}
+
+// Phase 3P2: zero a fresh VIDMEM allocation through NVRM's copy engine (nvKapiZero), leaving no kernel BAR1 mapping
+// and therefore no BAR1 budget/hole/RM-VA footprint. Only called for NVRM_VRAM_REQ_DEFER_MAP requests with
+// debug.nvrmfb_vram_ce_zero=1; any failure is counted/logged and the normal temporary-KERNEL-map path runs instead.
+bool NVRMNVDAFramebuffer::vramCeZero(unsigned long long bytes, struct NvKmsKapiDevice *dev, struct NvKmsKapiMemory *mem)
+{
+    IOService *rm = getProvider();
+    while (rm && strcmp(rm->getMetaClass()->getClassName(), "NVRM") != 0) rm = rm->getProvider();
+    if (!rm || !dev || !mem || !bytes) {
+        OSAddAtomic64(1, &gCntVramCeZeroFail);
+        static unsigned nNoRm;
+        if (nNoRm++ < 8 || (nNoRm & 255) == 0)
+            FBLOG("nvAllocVram(%llu): CE zero unavailable (rm %d dev %d mem %d) — falling back to temporary KERNEL map",
+                  bytes, rm ? 1 : 0, dev ? 1 : 0, mem ? 1 : 0);
+        return false;
+    }
+    struct NVRMKapiZeroRequest z; nvu_zero(&z, sizeof z);
+    z.version = NVRM_KAPI_ZERO_ABI_VERSION;
+    z.kapiDevice = dev; z.kapiMemory = mem; z.length = bytes;
+    const OSSymbol *fn = OSSymbol::withCStringNoCopy(NVRM_KAPI_ZERO_FN);
+    IOReturn ret = kIOReturnNoMemory;
+    if (fn) { ret = rm->callPlatformFunction(fn, false, &z, NULL, NULL, NULL); fn->release(); }
+    if (ret == kIOReturnSuccess && z.status == 0) {
+        OSAddAtomic64(1, &gCntVramCeZero);
+        OSAddAtomic64((SInt64)bytes, &gCntVramCeZeroBytes);
+        static unsigned nOk;
+        if (nOk++ < 8 || (nOk & 255) == 0)
+            FBLOG("nvAllocVram(%llu): CE zero ok (%llu us; %lld grants, %lld bytes) — no KERNEL BAR1 mapping",
+                  bytes, z.usec, (long long)gCntVramCeZero, (long long)gCntVramCeZeroBytes);
+        return true;
+    }
+    OSAddAtomic64(1, &gCntVramCeZeroFail);
+    static unsigned nFail;
+    if (nFail++ < 8 || (nFail & 255) == 0)
+        FBLOG("nvAllocVram(%llu): CE zero FAILED (ret 0x%x, RM status 0x%x, %llu us, #%u) — falling back to temporary KERNEL map",
+              bytes, (unsigned)ret, z.status, z.usec, nFail);
+    return false;
 }
 
 bool NVRMNVDAFramebuffer::vramGrant(struct NVRMVramRequest *r)
@@ -5150,6 +5221,35 @@ bool NVRMNVDAFramebuffer::vramGrant(struct NVRMVramRequest *r)
                           (unsigned long long)want, (long long)gVramMappedBytes, (long long)gVramParkedBytes, (long long)budget,
                           (unsigned long long)fBarLen);
                 break;
+            }
+            if ((reqFlags & NVRM_VRAM_REQ_DEFER_MAP) != 0 && gVramCeZero) {
+                if (vramCeZero(want, fDev, m)) {
+                    const UInt64 allocationCookie = gAllocations.insert(m, want);
+                    if (!allocationCookie) {
+                        const SInt64 nFail = OSAddAtomic64(1, &gCntVramInsertFail) + 1;
+                        if (nFail <= 8 || (nFail & 255) == 0)
+                            FBLOG("nvAllocVram(%llu): allocation table insert FAILED after CE zero (table_used=%u/4096, fail #%lld) — freeing",
+                                  (unsigned long long)want, gAllocations.used(), (long long)nFail);
+                        fKms->freeMemory(fDev, m);
+                        break;   // mem stays null: the pass subtracts its reservation once
+                    }
+                    OSAddAtomic64(-(SInt64)want, &gVramMappedBytes);
+                    OSAddAtomic64((SInt64)want, &gVramUnmappedBytes);
+                    OSAddAtomic64(1, &gCntVramDeferred);
+                    r->flags = 0;
+                    r->allocationCookie = allocationCookie;
+                    advanceFlipEpoch();
+                    r->handle = m; r->kva = nullptr; r->phys = 0;
+                    r->actualSize = (unsigned long long)want;
+                    r->mappedTotal = 0;
+                    fVramGrants++;
+                    OSAddAtomic64(1, &gCntGrant); OSAddAtomic64((SInt64)want, &gCntGrantBytes);
+                    if (fVramGrantLogged < 16) { fVramGrantLogged++;
+                        FBLOGV("nvAllocVram #%u: %llu bytes REAL VRAM — CE-zeroed, returned UNMAPPED [unmapped %lld bytes]",
+                              fVramGrants, (unsigned long long)want, (long long)gVramUnmappedBytes);
+                    }
+                    return true;
+                }
             }
             void *k = nullptr;
             if (!fKms->mapMemory(fDev, m, NVKMS_KAPI_MAPPING_TYPE_KERNEL, &k) || !k) {
@@ -5736,6 +5836,58 @@ bool NVRMNVDAFramebuffer::vramProbe3c0(unsigned mode)
     }
     OSCompareAndSwap(1, 0, &busy);
     FBLOG("probe3c0: mode %u -> %s", mode, ok ? "OK" : "FAILED");
+    return ok;
+}
+
+// Phase 3P2 probe: exercise the CE-zero deferred-grant path end to end and verify the bytes are zero after the
+// on-demand remap. Requires debug.nvrmfb_vram_ce_zero=1 (the probe refuses otherwise rather than secretly forcing it).
+bool NVRMNVDAFramebuffer::vramProbeCe()
+{
+    NVRMDisplayGate gate; if (!gate.valid()) { FBLOG("probeCe: display gate closed"); return false; }
+    if (!gVramCeZero) { FBLOG("probeCe: debug.nvrmfb_vram_ce_zero is 0 -- enable it first"); return false; }
+    if (!fKms || !fDev || !fKms->allocateMemory || !fKms->mapMemory || !fKms->unmapMemory || !fKms->freeMemory) {
+        FBLOG("probeCe: NVKMS KAPI missing"); return false;
+    }
+    static volatile SInt32 busy = 0;
+    if (!OSCompareAndSwap(0, 1, &busy)) { FBLOG("probeCe: busy"); return false; }
+    struct NVRMVramRequest r; nvu_zero(&r, sizeof r);
+    r.version = NVRM_VRAM_ABI_VERSION;
+    r.size = 1ull << 20;
+    r.requestFlags = NVRM_VRAM_REQ_DEFER_MAP;
+    const SInt64 ceBefore = OSAddAtomic64(0, &gCntVramCeZero);
+    const SInt64 failBefore = OSAddAtomic64(0, &gCntVramCeZeroFail);
+    bool ok = vramGrant(&r);
+    if (!ok || r.flags != 0 || r.kva != nullptr || r.phys != 0 || !r.handle || !r.allocationCookie) {
+        FBLOG("probeCe: deferred CE grant malformed (ok=%d flags=0x%x kva=%s phys=%llu handle=%s cookie=%llu)",
+              ok ? 1 : 0, r.flags, r.kva ? "set" : "null", r.phys, r.handle ? "set" : "null", r.allocationCookie);
+        ok = false;
+    }
+    const SInt64 ceDelta = OSAddAtomic64(0, &gCntVramCeZero) - ceBefore;
+    const SInt64 failDelta = OSAddAtomic64(0, &gCntVramCeZeroFail) - failBefore;
+    if (ceDelta != 1) {
+        FBLOG("probeCe: grant did not take the CE-zero path (ce_zero_grants +%lld, failures +%lld)",
+              (long long)ceDelta, (long long)failDelta);
+        ok = false;
+    } else if (failDelta != 0) {
+        FBLOG("probeCe: CE zero had a fallback failure (+%lld)", (long long)failDelta);
+        ok = false;
+    }
+    if (ok) {
+        if (!vramMap(&r) || !r.kva) { FBLOG("probeCe: nvMapVram on CE-zeroed grant FAILED"); ok = false; }
+        else {
+            volatile NvU64 *q = (volatile NvU64 *)r.kva;
+            const NvU64 words = r.actualSize / sizeof(NvU64);
+            const unsigned pick[3] = { 0u, (unsigned)(words / 2), (unsigned)(words - 1) };
+            bool zeros = true;
+            for (int i = 0; i < 3; i++) if (q[pick[i]] != 0) zeros = false;
+            FBLOG("probeCe: remapped CE-zeroed %llu bytes; start/mid/end zero=%d",
+                  r.actualSize, zeros ? 1 : 0);
+            if (!zeros) ok = false;
+        }
+    }
+    if (r.handle) vramRelease(&r);
+    OSCompareAndSwap(1, 0, &busy);
+    FBLOG("probeCe: %s", ok ? "PASS" : "FAIL");
     return ok;
 }
 

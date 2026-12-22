@@ -41,7 +41,11 @@ WRITABLE = {"nvrmfb_backlight_restore", "nvaccel_igpu", "nvaccel_iop", "nvaccelf
             # Reviewed for Phase 3C sysmem fallback (default off): root-only soft cap on live system-memory fallback
             # bytes (default 128 MiB, 0/negative = no cap), closed 16 MiB sysmem KAPI probe (write 1/2), and the
             # NVAccel fallback mode switch (0 off, 1 auto after VIDMEM/lazy failure, 2 force for non-scanout testing).
-            "nvrmfb_vram_sysmem_limit_bytes", "nvrmfb_vram_probe3c0", "nvaccel_vm_sysmem_fallback"}
+            "nvrmfb_vram_sysmem_limit_bytes", "nvrmfb_vram_probe3c0", "nvaccel_vm_sysmem_fallback",
+            # Reviewed for Phase 3P2 CE zeroing of initially-unmapped grants (default off): root-only switch to zero
+            # deferred grants through NVRM's copy engine instead of a temporary KERNEL BAR1 map, and its closed 1 MiB
+            # self-test probe (write 1; refuses unless ce_zero=1, touches no live surface).
+            "nvrmfb_vram_ce_zero", "nvrmfb_vram_ce_probe"}
 # Read-only diagnostics that print physical addresses or memory: registered only with boot-arg nvrmdiag=1, root only.
 PHYSICAL = {"nvrm_watchpage", "nvrm_physmap", "nvrm_pvsentinel", "nvrm_winwhy", "nvrm_pvchain", "nvrm_winraw"}
 DECL = re.compile(r"SYSCTL_(?:INT|UINT|QUAD|PROC|STRING|OPAQUE|LONG|ULONG)\s*\(\s*_debug\s*,\s*OID_AUTO\s*,\s*(\w+)\s*,(.*?)\)\s*;", re.S)

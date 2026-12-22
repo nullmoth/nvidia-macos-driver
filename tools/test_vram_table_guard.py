@@ -45,8 +45,8 @@ check('vramGrant counts and logs insert failure with table occupancy',
 check('vramGrantSysmem counts and logs insert failure with table occupancy',
       'OSAddAtomic64(1, &gCntVramInsertFail)' in sysg and 'gAllocations.used()' in sysg and
       'SYSMEM allocation table insert FAILED' in sysg and 'table_used=%u/4096' in sysg)
-check('insert-failure logging is throttled (first 8 then every 256th)',
-      grant.count('(nFail & 255) == 0') == 1 and sysg.count('(nFail & 255) == 0') == 1)
+check('insert-failure logging is throttled (first 8 then every 256th; CE and temporary-map insert sites)',
+      grant.count('(nFail & 255) == 0') == 2 and sysg.count('(nFail & 255) == 0') == 1)
 check('table_used handler returns gAllocations.used() read-only',
       'int v = (int)gAllocations.used();' in fb and 'sysctl_handle_int(oidp, &v, 0, req)' in fb and
       'nvrmfb_vram_table_used_sysctl, "I", "NVRMFB grant allocation table slots in use' in fb)
