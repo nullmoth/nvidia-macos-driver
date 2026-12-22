@@ -130,6 +130,23 @@ static inline uint64_t nvrmSurfaceBudget(uint64_t barLen, SInt64 displayBytes)
     return barLen - reserve;
 }
 
+// Optional runtime BAR1 ceiling override for resizable BAR (>= 4 GiB) only. 0 keeps the exact default budget.
+// Clamped to [barLen/2, barLen - 1 GiB] so RM's own mappings and display scanout always keep at least 1 GiB headroom.
+// Applies to subsequent grants only; lowering the limit never evicts or reclaims existing mapped/parked blocks.
+static int gBar1BudgetMb = 0;
+static volatile uint64_t gBar1LenSeen = 0;
+static inline uint64_t nvrmSurfaceBudgetEffective(uint64_t barLen, SInt64 displayBytes, int budgetMb)
+{
+    const uint64_t base = nvrmSurfaceBudget(barLen, displayBytes);
+    if (budgetMb <= 0 || barLen < (4ull << 30)) return base;
+    const uint64_t minB = barLen / 2;
+    const uint64_t maxB = barLen - (1ull << 30);
+    uint64_t req = (uint64_t)budgetMb << 20;
+    if (req < minB) req = minB;
+    if (req > maxB) req = maxB;
+    return req;
+}
+
 // EDID base block bytes 21 and 22 hold the panel's physical size in centimetres. macOS wants it in
 // millimetres, per mode, through IODisplayModeInformation.imageWidth/imageHeight -- IOGraphicsTypes.h
 // calls them "physical width/height of active image if known, in millimeters, otherwise zero", and
@@ -3354,6 +3371,7 @@ bool NVRMNVDAFramebuffer::start(IOService *provider)
     fConnectNotify = nvrmfbCall(connectNotifyFire, this);
     if (!fConnectNotify) { FBLOG("fb%u: connect notification allocation failed -- refusing to start", fIndex); return false; }
     nvrmDiscoverBar1(provider, &fBarLen, &fBar1Base);
+    if (fBarLen) __atomic_store_n(&gBar1LenSeen, fBarLen, __ATOMIC_RELEASE);
     FBLOG("BAR1 metadata: %llu MB at 0x%llx; normal surface budget %llu MB",
           (unsigned long long)(fBarLen >> 20), (unsigned long long)fBar1Base,
           (unsigned long long)(nvrmVramBudget(fBarLen) >> 20));
@@ -4852,6 +4870,27 @@ SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_vram_budget_bytes, CTLFLAG_RD | CTLFLAG_LOC
 SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_vram_mapped_bytes,  CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gVramMappedBytes,  "the BAR1 budget counter, live");
 SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_vram_display_bytes, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gVramDisplayBytes, "scanout+cursor the framebuffer itself maps into BAR1");
 SYSCTL_INT(_debug, OID_AUTO, nvrmfb_vram_display_aware, CTLFLAG_RW | CTLFLAG_LOCKED, &gVramDisplayAware, 0, "1 = the accel budget reserves the BAR1 the display holds; 0 = the old fixed fraction");
+static int nvrmfbBar1BudgetSysctl SYSCTL_HANDLER_ARGS
+{
+    int v = __atomic_load_n(&gBar1BudgetMb, __ATOMIC_ACQUIRE);
+    int err = sysctl_handle_int(oidp, &v, 0, req);
+    if (err || req->newptr == 0) return err;
+    if (v != 0 && (v < 2048 || v > 65536)) return EINVAL;
+    __atomic_store_n(&gBar1BudgetMb, v, __ATOMIC_RELEASE);
+    return 0;
+}
+static int nvrmfbBar1BudgetEffectiveSysctl SYSCTL_HANDLER_ARGS
+{
+    const uint64_t barLen = __atomic_load_n(&gBar1LenSeen, __ATOMIC_ACQUIRE);
+    const SInt64 disp = __atomic_load_n(&gVramDisplayBytes, __ATOMIC_ACQUIRE);
+    const int reqMb = __atomic_load_n(&gBar1BudgetMb, __ATOMIC_ACQUIRE);
+    SInt64 eff = barLen ? (SInt64)nvrmSurfaceBudgetEffective(barLen, disp, reqMb) : 0;
+    return sysctl_handle_quad(oidp, &eff, 0, req);
+}
+SYSCTL_PROC(_debug, OID_AUTO, nvrmfb_bar1_budget_mb, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0, nvrmfbBar1BudgetSysctl, "I",
+            "BAR1 grant budget override in MiB for >=4 GiB BAR1 (0 = default; clamped to [BAR1/2, BAR1-1GiB]; next grants only)");
+SYSCTL_PROC(_debug, OID_AUTO, nvrmfb_bar1_budget_effective_bytes, CTLTYPE_QUAD | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, nvrmfbBar1BudgetEffectiveSysctl, "Q",
+            "effective BAR1 grant budget in bytes from discovered BAR1 length and nvrmfb_bar1_budget_mb");
 static struct NVRMVramRequest gVramTest[256]; static int gVramTestN; static int gVramTestMode;
 static int nvrmfb_vramtest_sysctl SYSCTL_HANDLER_ARGS
 {
@@ -4930,6 +4969,7 @@ static void nvrmfbInstallSysctl(void)
     sysctl_register_oid(&sysctl__debug_nvrmfb_vram_refused_rm);
     sysctl_register_oid(&sysctl__debug_nvrmfb_vram_mapped_bytes); sysctl_register_oid(&sysctl__debug_nvrmfb_vram_budget_bytes);
     sysctl_register_oid(&sysctl__debug_nvrmfb_vram_display_bytes); sysctl_register_oid(&sysctl__debug_nvrmfb_vram_display_aware);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_bar1_budget_mb); sysctl_register_oid(&sysctl__debug_nvrmfb_bar1_budget_effective_bytes);
     sysctl_register_oid(&sysctl__debug_nvrmfb_vramtest); sysctl_register_oid(&sysctl__debug_nvrmfb_vramtest_mode);
     sysctl_register_oid(&sysctl__debug_nvrmfb_flip_interval); sysctl_register_oid(&sysctl__debug_nvrmfb_flip_us_sum);
     sysctl_register_oid(&sysctl__debug_nvrmfb_flip_n); sysctl_register_oid(&sysctl__debug_nvrmfb_flip_us_max);
@@ -4951,7 +4991,8 @@ bool NVRMNVDAFramebuffer::vramGrant(struct NVRMVramRequest *r)
     if (!want) return false;
     if (fBarLen && fBarLen <= (512ull << 20)) want = nvrmVramSizeClass(want);   // few hole sizes in a small window (see nvrm-vram-class.h)
 
-    const SInt64 budget = (SInt64)nvrmSurfaceBudget(fBarLen, gVramDisplayBytes);
+    if (fBarLen) __atomic_store_n(&gBar1LenSeen, fBarLen, __ATOMIC_RELEASE);
+    const SInt64 budget = (SInt64)nvrmSurfaceBudgetEffective(fBarLen, gVramDisplayBytes, __atomic_load_n(&gBar1BudgetMb, __ATOMIC_ACQUIRE));
     gVramBudgetBytes = budget;
     // Parked blocks keep their BAR1 mapping (see below), so they count against the budget. On a 256 MB BAR1 (every
     // GTX 16, boards without Resizable BAR) the park ceiling is the smaller one, so surfaces keep most of the budget.
