@@ -4890,7 +4890,7 @@ static volatile SInt64 gCntVramMap, gCntVramMapFail, gCntVramUnmap, gCntVramUnma
 // P0 diagnostics: the grant allocation table has kNvrmVramTableCapacity (16384) slots. Insert failure used to be silent
 // (vramGrant/vramGrantSysmem only unmapped/freed and failed); count it, report occupancy, and log the first eight then
 // every 256th failure. A single-shot 75% high-water alarm exposes long-running growth before the table fills.
-static volatile SInt64 gCntVramInsertFail, gCntVramTableHigh;
+static volatile SInt64 gCntVramInsertFail, gCntVramTableHigh, gCntVramTablePeak;
 // Phase 3P: grants returned fully unmapped after their one-time zeroing self-test (defer-map request flag).
 static volatile SInt64 gCntVramDeferred;
 // Refusals by kind (#399): the budget was spent; the kernel mapping failed with free bytes but no hole that fits
@@ -4918,6 +4918,7 @@ SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_vram_unmaps,        CTLFLAG_RD | CTLFLAG_LO
 SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_vram_unmap_bytes,   CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gCntVramUnmapBytes, "bytes unmapped by nvUnmapVram");
 SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_vram_insert_fail,  CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gCntVramInsertFail, "NVRMFB grant allocation table insert failures (full/duplicate/cookie exhausted)");
 SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_vram_table_highwater, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gCntVramTableHigh, "NVRMFB grant allocation table reached its 75% high-water mark (single-shot alarm)");
+SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_vram_table_peak, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gCntVramTablePeak, "highest observed NVRMFB grant allocation table occupancy (slots, of 16384)");
 static int nvrmfb_vram_table_used_sysctl SYSCTL_HANDLER_ARGS
 {
     int v = (int)gAllocations.used();
@@ -5084,6 +5085,7 @@ static void nvrmfbInstallSysctl(void)
     sysctl_register_oid(&sysctl__debug_nvrmfb_vram_unmaps); sysctl_register_oid(&sysctl__debug_nvrmfb_vram_unmap_bytes);
     sysctl_register_oid(&sysctl__debug_nvrmfb_vram_insert_fail); sysctl_register_oid(&sysctl__debug_nvrmfb_vram_table_used);
     sysctl_register_oid(&sysctl__debug_nvrmfb_vram_table_highwater);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_vram_table_peak);
     sysctl_register_oid(&sysctl__debug_nvrmfb_vram_deferred_grants);
     sysctl_register_oid(&sysctl__debug_nvrmfb_vram_ce_zero); sysctl_register_oid(&sysctl__debug_nvrmfb_vram_ce_zero_grants);
     sysctl_register_oid(&sysctl__debug_nvrmfb_vram_ce_zero_bytes); sysctl_register_oid(&sysctl__debug_nvrmfb_vram_ce_zero_fail);
@@ -5112,10 +5114,16 @@ static void nvrmfbInstallSysctl(void)
 void NVRMNVDAFramebuffer::vramTableWatch()
 {
     static volatile SInt32 armed = 1;
-    if (gAllocations.used() >= (unsigned)kNvrmVramTableHighWater && OSCompareAndSwap(1, 0, &armed)) {
+    const unsigned used = gAllocations.used();
+    // Peak occupancy is a real high-water value (CAS max), separate from the single-shot 75% alarm below.
+    SInt64 peak = OSAddAtomic64(0, &gCntVramTablePeak);
+    while ((SInt64)used > peak &&
+           !OSCompareAndSwap64((UInt64)peak, (UInt64)used, (volatile UInt64 *)&gCntVramTablePeak))
+        peak = OSAddAtomic64(0, &gCntVramTablePeak);
+    if (used >= (unsigned)kNvrmVramTableHighWater && OSCompareAndSwap(1, 0, &armed)) {
         OSAddAtomic64(1, &gCntVramTableHigh);
         FBLOG("nvAllocVram: grant table high-water mark reached (%u/%u slots) — 75%% of the grant table is live",
-              gAllocations.used(), (unsigned)kNvrmVramTableCapacity);
+              used, (unsigned)kNvrmVramTableCapacity);
     }
 }
 

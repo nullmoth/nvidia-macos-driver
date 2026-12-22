@@ -149,7 +149,7 @@ static int gNvVmLazyBar1 = 0;
 // authoritative; a later import restores a new backing and copies the pages into it through the copy engine.
 static volatile SInt64 gCntVmReleased, gCntVmReleasedBytes, gCntVmReleaseSkippedRefs, gCntVmReleaseSkippedQuery,
                        gCntVmReleaseSkippedPending, gCntVmReleaseSkippedLegacy, gCntVmReleaseSkippedMapped,
-                       gCntVmReleaseFail, gCntVmPagein, gCntVmPageinBytes, gCntVmPageinFail;
+                       gCntVmReleaseSkippedBusy, gCntVmReleaseFail, gCntVmPagein, gCntVmPageinBytes, gCntVmPageinFail;
 static volatile SInt32 gLastReleaseCount;
 static volatile SInt64 gLastReleaseBytes;
 static int gNvVmReclaimBacking = 0;
@@ -173,7 +173,7 @@ static inline void nvVmLegacyScanoutClear(NVVidMemory *vm)
 // enabled) ask NVRMFB for a system-memory fallback, 2 = forced system-memory backing for non-scanout grants (testing).
 static int gNvVmSysmemFallback = 0;
 static unsigned long long nvVmReclaimIdleMappings(NVVidMemory *except, const char *why);
-static unsigned long long nvVmReclaimIdleBackings(NVVidMemory *except, const char *why);
+static unsigned long long nvVmReclaimIdleBackings(NVVidMemory *except, const char *why, bool familyLocked);
 static IOLock *gNvVmMapLock;
 static IOLock *nvVmMapLock(void)
 {
@@ -1669,7 +1669,7 @@ bool NVVidMemory::allocPhysical()
             }
             if (gNvVmReclaimBacking && !triedBacking) {
                 triedBacking = true;
-                const unsigned long long freed = nvVmReclaimIdleBackings(this, "pressure");
+                const unsigned long long freed = nvVmReclaimIdleBackings(this, "pressure", true);
                 if (!freed) break;
                 static unsigned nBackingReclaims;
                 if (nBackingReclaims++ < 8 || (nBackingReclaims & 63) == 0)
@@ -2120,6 +2120,7 @@ NVACCEL_CNT(nvaccel_vm_release_skipped_query, gCntVmReleaseSkippedQuery, "idle b
 NVACCEL_CNT(nvaccel_vm_release_skipped_pending, gCntVmReleaseSkippedPending, "idle backing candidates skipped because a GPU/dirty/page-off mark is pending");
 NVACCEL_CNT(nvaccel_vm_release_skipped_legacy, gCntVmReleaseSkippedLegacy, "idle backing candidates skipped because legacy submitSwapCopy is scanning them out");
 NVACCEL_CNT(nvaccel_vm_release_skipped_mapped, gCntVmReleaseSkippedMapped, "idle backing candidates skipped because a GPU page-table mapping is active");
+NVACCEL_CNT(nvaccel_vm_release_skipped_busy, gCntVmReleaseSkippedBusy, "idle backing candidates skipped because the accelerator family lock was busy");
 NVACCEL_CNT(nvaccel_vm_release_fail,   gCntVmReleaseFail,   "idle backing releases refused by the framebuffer");
 NVACCEL_CNT(nvaccel_vm_pagein,         gCntVmPagein,       "released surface backings restored from IOSurface pages through the copy engine");
 NVACCEL_CNT(nvaccel_vm_pagein_bytes,   gCntVmPageinBytes,  "bytes restored from IOSurface pages into new VRAM backings");
@@ -2154,11 +2155,9 @@ static int nvaccel_vm_release_idle_sysctl SYSCTL_HANDLER_ARGS
     if (v <= 0) return 0;
     NVAccel *a = NVAccel::forDisplay();
     if (!a) return ENXIO;
-    // Family lock first: lockless fKva readers (resource-plane copy, legacy flip/copy, aperture) run under the family
-    // lock, so taking it here closes the query/release race with them. Try-lock only: a busy family means retry later.
-    if (!nvFamLock(a, true)) return EBUSY;
-    nvVmReclaimIdleBackings(nullptr, "sysctl");
-    nvFamUnlock(a);
+    // No whole-pass family lock here: reclaim takes the family lock try-only per candidate (the lockless fKva readers
+    // still run under it, so query/release stays safe) and skips busy candidates instead of holding up display work.
+    nvVmReclaimIdleBackings(nullptr, "sysctl", false);
     return 0;
 }
 SYSCTL_PROC(_debug, OID_AUTO, nvaccel_vm_release_idle, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0,
@@ -2480,6 +2479,7 @@ static void nvaccelInstallSysctl(void)
     sysctl_register_oid(&sysctl__debug_nvaccel_vm_release_skipped_pending);
     sysctl_register_oid(&sysctl__debug_nvaccel_vm_release_skipped_legacy);
     sysctl_register_oid(&sysctl__debug_nvaccel_vm_release_skipped_mapped);
+    sysctl_register_oid(&sysctl__debug_nvaccel_vm_release_skipped_busy);
     sysctl_register_oid(&sysctl__debug_nvaccel_vm_release_fail);
     sysctl_register_oid(&sysctl__debug_nvaccel_vm_pagein);        sysctl_register_oid(&sysctl__debug_nvaccel_vm_pagein_bytes);
     sysctl_register_oid(&sysctl__debug_nvaccel_vm_pagein_fail);
@@ -2868,12 +2868,14 @@ static long long nvVmLegacyScanoutAgeMs(uint64_t now)
 // parked, not already awaiting page-in, idle for at least 5 s, not currently scanned out by the legacy flip path, not
 // GPU-page-table mapped, and have neither a WindowServer GPU completion mark nor a plugin dirty/page-off mark pending.
 // NVRM's RM query must also report DupCount == 1 and RefCount == 1: no RM client (plugin/NVK/NVKMS) owns a duplicated
-// reference to the memory. Callers must hold the accelerator family lock (allocPhysical is reached under it, and the
-// sysctl trigger try-locks it) so lockless fKva readers cannot observe a backing being released. Under the operation
-// lock and per-candidate map lock, releaseVram frees the KAPI memory through NVRMFB; the NVVidMemory/NVResource
-// identity stays alive, fields clear, and fNeedsPagein records that the IOSurface pages are authoritative until the
-// next import copies them back.
-static unsigned long long nvVmReclaimIdleBackings(NVVidMemory *except, const char *why)
+// reference to the memory. The operation lock is held across the walk to keep registry pointers alive; the accelerator
+// family lock (which lockless fKva readers hold) is held by the caller when familyLocked is true (allocPhysical is
+// reached under it) and try-locked per candidate otherwise (the sysctl trigger), so a busy family never blocks the
+// whole pass and the family lock is not held across the scan or a busy candidate. Under the operation lock and
+// per-candidate map lock, releaseVram frees the KAPI memory through NVRMFB; the NVVidMemory/NVResource identity stays
+// alive, fields clear, and fNeedsPagein records that the IOSurface pages are authoritative until the next import copies
+// them back.
+static unsigned long long nvVmReclaimIdleBackings(NVVidMemory *except, const char *why, bool familyLocked)
 {
     IOSimpleLock *regLock = nvVmRegLock();
     IOLock *opLock = nvVmOpLock();
@@ -2888,7 +2890,7 @@ static unsigned long long nvVmReclaimIdleBackings(NVVidMemory *except, const cha
     const uint64_t now = mach_absolute_time();
     const unsigned long long idleNs = 5000ull * 1000000ull;
     unsigned long long freedBytes = 0;
-    unsigned freedCount = 0, skippedRefs = 0, skippedQuery = 0, skippedPending = 0, skippedLegacy = 0, skippedMapped = 0, failed = 0;
+    unsigned freedCount = 0, skippedRefs = 0, skippedQuery = 0, skippedPending = 0, skippedLegacy = 0, skippedMapped = 0, skippedBusy = 0, failed = 0;
     for (unsigned i = 0; i < kNvVmReg; i++) {
         IOSimpleLockLock(regLock);
         NVVidMemory *vm = (NVVidMemory *)gNvVmReg[i];
@@ -2906,9 +2908,23 @@ static unsigned long long nvVmReclaimIdleBackings(NVVidMemory *except, const cha
             OSAddAtomic64(1, &gCntVmReleaseSkippedPending); skippedPending++; continue;
         }
         NVAccel *owner = NVAccel::resolve(vm->fAccel);
+        if (!owner) continue;
+        // Callers that already hold the family lock (pressure reclaim from wire/allocPhysical) keep it; the manual
+        // sysctl does not hold it across the whole pass, so take it try-only per candidate. Try-lock never blocks, so
+        // holding opLock while acquiring family cannot deadlock with family->op callers (share/wire); a busy candidate
+        // is simply skipped and counted.
+        if (!familyLocked && !nvFamLock(owner, true)) {
+            OSAddAtomic64(1, &gCntVmReleaseSkippedBusy);
+            skippedBusy++;
+            continue;
+        }
+        struct NvReclaimCandUnlock {
+            IOLock *map; NVAccel *fam;
+            ~NvReclaimCandUnlock() { if (map) IOLockUnlock(map); if (fam) nvFamUnlock(fam); }
+        } candUnlock{nullptr, familyLocked ? nullptr : owner};
         struct NVRMRmHandles h;
-        if (!owner || !nvAccelRmHandles(owner, &h)) continue;
-        if (mapLock) IOLockLock(mapLock);
+        if (!nvAccelRmHandles(owner, &h)) continue;
+        if (mapLock) { IOLockLock(mapLock); candUnlock.map = mapLock; }
         bool ok = vm->fRmHandle && !vm->fScanout && !nvVmIsSysmem(vm) && !vm->fParkHandle && !vm->fPinned &&
                   !vm->fNeedsPagein && vm->fResType == 0xc0 && vm->fSurfaceID != 0 && vm->fGpuVaMaps == 0 &&
                   nvVmLegacyScanoutGet() != vm && nvVmIdleFor(vm, now, idleNs);
@@ -2921,7 +2937,7 @@ static unsigned long long nvVmReclaimIdleBackings(NVVidMemory *except, const cha
         if (ok && vm->fGpuVaMaps) {
             OSAddAtomic64(1, &gCntVmReleaseSkippedMapped); skippedMapped++; ok = false;
         }
-        if (!ok) { if (mapLock) IOLockUnlock(mapLock); continue; }
+        if (!ok) continue;
         void *const handle = vm->fRmHandle;
         unsigned int dupCount = 0, refCount = 0;
         const bool queryOk = nvVmKapiQueryRefs(owner, &h, handle, &dupCount, &refCount);
@@ -2931,7 +2947,6 @@ static unsigned long long nvVmReclaimIdleBackings(NVVidMemory *except, const cha
             if (nQuery++ < 8 || (nQuery & 255) == 0)
                 ALOG("idle backing: RM ref query FAILED for surface %u (%s) %llu bytes handle %p (query skips %u)",
                      vm->fSurfaceID, why ? why : "?", vm->fBytes, handle, skippedQuery);
-            if (mapLock) IOLockUnlock(mapLock);
             continue;
         }
         if (dupCount != 1 || refCount != 1) {
@@ -2941,7 +2956,6 @@ static unsigned long long nvVmReclaimIdleBackings(NVVidMemory *except, const cha
             if (nRefLog++ < 8 || (nRefLog & 255) == 0)
                 ALOG("idle backing: skipped surface %u (%s) %llu bytes: RM dup=%u refs=%u (need 1/1; ref skips %u)",
                      vm->fSurfaceID, why ? why : "?", vm->fBytes, dupCount, refCount, skippedRefs);
-            if (mapLock) IOLockUnlock(mapLock);
             continue;
         }
         // Re-check after the RM query (the query drops the RM lock before returning): the surface may have become active
@@ -2952,7 +2966,7 @@ static unsigned long long nvVmReclaimIdleBackings(NVVidMemory *except, const cha
         if (still && (nvSVPend(vm->fSurfaceID, 2, nullptr) || nvSurfIsPending(vm->fSurfaceID))) {
             OSAddAtomic64(1, &gCntVmReleaseSkippedPending); skippedPending++; still = false;
         }
-        if (!still) { if (mapLock) IOLockUnlock(mapLock); continue; }
+        if (!still) continue;
         void *const kva = vm->fKva;
         const unsigned long long bytes = vm->fBytes, cookie = vm->fAllocationCookie;
         const unsigned int sid = vm->fSurfaceID;
@@ -2973,14 +2987,13 @@ static unsigned long long nvVmReclaimIdleBackings(NVVidMemory *except, const cha
                 ALOG("idle backing: release FAILED for surface %u (%s) %llu bytes handle %p (%u failures)",
                      sid, why ? why : "?", bytes, handle, nFail);
         }
-        if (mapLock) IOLockUnlock(mapLock);
     }
     IOLockUnlock(opLock);
     gLastReleaseCount = (SInt32)freedCount; gLastReleaseBytes = (SInt64)freedBytes;
-    if (freedCount || failed || skippedRefs || skippedQuery || skippedLegacy || skippedMapped || (why && why[0] == 's'))
-        ALOG("idle backing: released %u idle surface backing(s), %llu bytes (%s); skipped %u with RM refs, %u RM query failed, %u pending, %u legacy scanout (age %lld ms), %u GPU-mapped, %u failed; page-in restores on demand",
+    if (freedCount || failed || skippedRefs || skippedQuery || skippedLegacy || skippedMapped || skippedBusy || (why && why[0] == 's'))
+        ALOG("idle backing: released %u idle surface backing(s), %llu bytes (%s); skipped %u with RM refs, %u RM query failed, %u pending, %u legacy scanout (age %lld ms), %u GPU-mapped, %u family busy, %u failed; page-in restores on demand",
              freedCount, freedBytes, why ? why : "?", skippedRefs, skippedQuery, skippedPending, skippedLegacy,
-             nvVmLegacyScanoutAgeMs(now), skippedMapped, failed);
+             nvVmLegacyScanoutAgeMs(now), skippedMapped, skippedBusy, failed);
     return freedBytes;
 }
 
@@ -4034,6 +4047,12 @@ static void nvAccelGpuVaFree(IOAccelMemoryMap *map)
 
 bool NVMemoryMap::commitIntoGPUPageTable()
 {
+    // Serialize with idle backing release (opLock -> mapLock): MAP_MEMORY_DMA does not bump RM DupCount/RefCount, so
+    // the map lock makes the fGpuVaMaps increment and the fNeedsPagein/handle check atomic with reclaim's checks even
+    // if a caller is not inside the accelerator family lock.
+    IOLock *mapLock = nvVmMapLock();
+    if (mapLock) IOLockLock(mapLock);
+    struct NvGpuMapUnlock { IOLock *l; ~NvGpuMapUnlock() { if (l) IOLockUnlock(l); } } unlock{mapLock};
     if (fMapped) return true;
     NVVidMemory *vm = OSDynamicCast(NVVidMemory, fMem);
     if (vm && vm->fNeedsPagein) {
@@ -4075,6 +4094,9 @@ bool NVMemoryMap::commitIntoGPUPageTable()
 
 void NVMemoryMap::releaseFromGPUPageTable()
 {
+    IOLock *mapLock = nvVmMapLock();
+    if (mapLock) IOLockLock(mapLock);
+    struct NvGpuMapUnlock { IOLock *l; ~NvGpuMapUnlock() { if (l) IOLockUnlock(l); } } unlock{mapLock};
     if (!fMapped || !fHVirt) return;
     NVVidMemory *vm = OSDynamicCast(NVVidMemory, fMem);
     struct NVRMRmHandles h;

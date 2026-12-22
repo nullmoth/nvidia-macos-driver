@@ -80,8 +80,33 @@ copy_from = bounds(pageoff, 'static NV_STATUS _nvrmCopyFromPagesLocked(')
 check('reverse copy handles contiguous runs and page-array fill, waits for completion, never allocates/maps BAR1',
       all(x in copy_from for x in ['_nvrmCopyRunFromPages', 'memdescFillPages(pSrc', 'ceutilsMemcopy(pMemoryManager->pCeUtils, &p)',
                                    'while (ceutilsUpdateProgress(pMemoryManager->pCeUtils) < p.submittedWorkId)',
+                                   'NvBool submitted = NV_FALSE;', 'submitted = NV_TRUE;', 'if (submitted) {',
                                    'if (length > memdescGetSize(pMemory->pMemDesc) || length > pageCount * RM_PAGE_SIZE)']) and
+      copy_from.index('if (submitted) {') < copy_from.index('while (ceutilsUpdateProgress(pMemoryManager->pCeUtils) < workId)') and
       not any(x in copy_from for x in ['mapMemory', 'allocateMemory', 'memdescCreate(&pDst', 'NAMESPACE']))
+copy_to = bounds(pageoff, 'static NV_STATUS _nvrmCopyLocked(')
+def run_wait_problems(src, start, label):
+    b = bounds(src, start)
+    p = []
+    if 'NvBool submitted = NV_FALSE;' not in b or 'submitted = NV_TRUE;' not in b:
+        p.append(label + ': submitted flag missing')
+    if 'if (submitted) {' not in b:
+        p.append(label + ': wait is not guarded by submitted')
+    elif 'while (ceutilsUpdateProgress(pMemoryManager->pCeUtils) < workId)' not in b or \
+            b.index('if (submitted) {') > b.index('while (ceutilsUpdateProgress(pMemoryManager->pCeUtils) < workId)'):
+        p.append(label + ': wait does not follow submitted guard')
+    if 'if (st == NV_OK) {\n            NvU32 spins' in b:
+        p.append(label + ': wait still only runs when all submits succeeded')
+    return p
+check('page-off copy also waits for already-submitted runs when a later run fails to submit',
+      run_wait_problems(pageoff, 'static NV_STATUS _nvrmCopyLocked(', 'pageoff') == [] and
+      run_wait_problems(pageoff, 'static NV_STATUS _nvrmCopyFromPagesLocked(', 'pagein') == [])
+for label, mut in [
+    ('pagein wait only on all-success', pageoff.replace('if (submitted) {', 'if (st == NV_OK) {')),
+    ('pagein wait removed', pageoff.replace('if (submitted) {', 'if (false) {')),
+]:
+    check(f'control: partial async submit bug ({label}) is rejected',
+          run_wait_problems(mut, 'static NV_STATUS _nvrmCopyFromPagesLocked(', 'pagein') != [])
 wrapper = bounds(pageoff, 'NV_STATUS nvrm_ce_copy_from_pages(')
 check('reverse CE wrapper uses RM runtime, API+GPU locks and returns usec',
       all(x in wrapper for x in ['NV_ENTER_RM_RUNTIME(sp, fp)', 'rmapiLockAcquire(API_LOCK_FLAGS_NONE, RM_LOCK_MODULES_OSAPI)',
@@ -138,7 +163,8 @@ check('release re-checks state after the RM query and under the map lock before 
       reclaim.index('nvVmKapiQueryRefs(') < reclaim.index('vm->fRmHandle == handle') <
       reclaim.index('vm->releaseVram(handle, kva, bytes, cookie)'))
 check('release holds opLock and per-candidate mapLock, calls vm->releaseVram, clears fields and sets fNeedsPagein',
-      'IOLockLock(opLock);' in reclaim and 'if (mapLock) IOLockLock(mapLock);' in reclaim and
+      'IOLockLock(opLock);' in reclaim and 'IOLockLock(mapLock);' in reclaim and
+      '~NvReclaimCandUnlock()' in reclaim and
       'vm->releaseVram(handle, kva, bytes, cookie)' in reclaim and
       'vm->fRmHandle = nullptr; vm->fKva = nullptr; vm->fPhys = 0; vm->fBytes = 0;' in reclaim and
       'vm->fAllocationCookie = 0; vm->fBar1Mapped = false; vm->fSysmem = false; vm->fNeedsPagein = true;' in reclaim and
@@ -167,6 +193,13 @@ check('legacy flip records the scanned-out VM and free/iop-home/iop-flip clear i
 check('GPU page-table mappings are counted on the VM and refused while page-in is pending',
       'OSAddAtomic(1, &vm->fGpuVaMaps);' in acc and 'OSAddAtomic(-1, &vm->fGpuVaMaps);' in acc and
       'if (vm && vm->fNeedsPagein) {' in acc)
+gpu_commit = bounds(acc, 'bool NVMemoryMap::commitIntoGPUPageTable(')
+gpu_release = bounds(acc, 'void NVMemoryMap::releaseFromGPUPageTable(')
+check('GPU page-table commit/release serialize with reclaim under mapLock',
+      'IOLock *mapLock = nvVmMapLock();' in gpu_commit and 'if (mapLock) IOLockLock(mapLock);' in gpu_commit and
+      'IOLockUnlock(l)' in gpu_commit and
+      'IOLock *mapLock = nvVmMapLock();' in gpu_release and 'if (mapLock) IOLockLock(mapLock);' in gpu_release and
+      'IOLockUnlock(l)' in gpu_release)
 
 pagein = bounds(acc, 'static bool nvVmPageinFromSurface(')
 check('page-in builds page array, calls NVRM nvSurfPagein, clears fNeedsPagein only on success and counts',
@@ -216,20 +249,20 @@ check('idle backing policy defaults off and pressure retries after either lazy u
       'SYSCTL_INT(_debug, OID_AUTO, nvaccel_vm_reclaim_backing, CTLFLAG_RW | CTLFLAG_LOCKED, &gNvVmReclaimBacking, 0,' in acc and
       'for (int pass = 0; pass < 3; pass++) {' in alloc_fn and
       'if (gNvVmReclaimBacking && !triedBacking)' in alloc_fn and 'triedBacking = true;' in alloc_fn and
-      'nvVmReclaimIdleBackings(this, "pressure")' in alloc_fn and
+      'nvVmReclaimIdleBackings(this, "pressure", true)' in alloc_fn and
       'if (!freed) break;' in alloc_fn and 'retrying %llu bytes' in acc)
-check('manual trigger is a root-only RW proc, default read 0, write >0 takes the family try-lock and runs one pass',
+check('manual trigger is a root-only RW proc and runs one pass without a whole-pass family lock',
       re.search(r'SYSCTL_PROC\(_debug, OID_AUTO, nvaccel_vm_release_idle,\s*CTLTYPE_INT \| CTLFLAG_RW \| CTLFLAG_LOCKED,', acc) is not None and
       'int v = (int)gLastReleaseCount;' in acc and
-      'if (!nvFamLock(a, true)) return EBUSY;' in acc and
-      'nvVmReclaimIdleBackings(nullptr, "sysctl");' in acc and 'nvFamUnlock(a);' in acc and
-      acc.index('if (!nvFamLock(a, true)) return EBUSY;') < acc.index('nvVmReclaimIdleBackings(nullptr, "sysctl");') <
-      acc.index('nvFamUnlock(a);'))
+      'nvVmReclaimIdleBackings(nullptr, "sysctl", false);' in acc and
+      'if (!familyLocked && !nvFamLock(owner, true))' in reclaim and
+      'gCntVmReleaseSkippedBusy' in reclaim and 'nvFamUnlock(fam)' in reclaim and
+      'nvFamUnlock(a);' not in bounds(acc, 'static int nvaccel_vm_release_idle_sysctl SYSCTL_HANDLER_ARGS'))
 for name in ('nvaccel_vm_released', 'nvaccel_vm_released_bytes', 'nvaccel_vm_release_idle_bytes',
              'nvaccel_vm_release_skipped_refs', 'nvaccel_vm_release_skipped_query',
              'nvaccel_vm_release_skipped_pending', 'nvaccel_vm_release_skipped_legacy',
-             'nvaccel_vm_release_skipped_mapped', 'nvaccel_vm_release_fail', 'nvaccel_vm_pagein',
-             'nvaccel_vm_pagein_bytes', 'nvaccel_vm_pagein_fail'):
+             'nvaccel_vm_release_skipped_mapped', 'nvaccel_vm_release_skipped_busy', 'nvaccel_vm_release_fail',
+             'nvaccel_vm_pagein', 'nvaccel_vm_pagein_bytes', 'nvaccel_vm_pagein_fail'):
     check(f'{name} declared, registered and read-only counter',
           re.search(rf'NVACCEL_CNT\({name},\s*\w+,\s*".*"\);', acc) is not None and
           f'sysctl_register_oid(&sysctl__debug_{name})' in acc)
@@ -256,6 +289,8 @@ def release_problems(src):
     if 'nvVmLegacyScanoutGet() == vm' not in r or 'nvVmLegacyScanoutGet() != vm' not in r: p.append('legacy scanout guard missing')
     if 'vm->fGpuVaMaps == 0' not in r or 'if (vm->fGpuVaMaps)' not in r: p.append('GPU map guard missing')
     if 'vm->fRmHandle == handle' not in r: p.append('post-query recheck missing')
+    if 'if (!familyLocked && !nvFamLock(owner, true))' not in r or 'nvFamUnlock(fam)' not in r:
+        p.append('per-candidate family try-lock missing')
     return p
 
 
@@ -272,6 +307,8 @@ for label, mut in [
     ('release without legacy scanout guard', acc.replace('nvVmLegacyScanoutGet() == vm', 'false').replace('nvVmLegacyScanoutGet() != vm', 'true')),
     ('release without GPU map guard', acc.replace('vm->fGpuVaMaps == 0', 'true').replace('if (vm->fGpuVaMaps)', 'if (false)')),
     ('release without post-query handle recheck', acc.replace('vm->fRmHandle == handle', 'true', 1)),
+    ('release without per-candidate family try-lock',
+     acc.replace('if (!familyLocked && !nvFamLock(owner, true))', 'if (false)')),
 ]:
     check(f'control: {label} is rejected', release_problems(mut) != [])
 
@@ -298,8 +335,8 @@ check('control: recursive guard in allocPhysical is rejected',
                                            'bool NVVidMemory::allocPhysical()'))
 check('control: turning backing release on by default is rejected',
       'static int gNvVmReclaimBacking = 1;' in acc.replace('static int gNvVmReclaimBacking = 0;', 'static int gNvVmReclaimBacking = 1;', 1))
-check('control: manual release without the family try-lock is rejected',
-      'if (!nvFamLock(a, true)) return EBUSY;' not in acc.replace('if (!nvFamLock(a, true)) return EBUSY;', '', 1))
+check('control: manual release without a family try-lock is rejected',
+      release_problems(acc.replace('if (!familyLocked && !nvFamLock(owner, true))', 'if (false)')) != [])
 check('control: page-in pending no longer blocking legacy copy is rejected',
       'if (vm->fNeedsPagein) { NVFLIPWHY("nvAccelFlipTo: backing released, page-in pending"); return false; }'
       not in acc.replace('if (vm->fNeedsPagein) { NVFLIPWHY("nvAccelFlipTo: backing released, page-in pending"); return false; }', '', 1))

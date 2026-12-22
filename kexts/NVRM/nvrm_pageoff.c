@@ -79,6 +79,7 @@ static NV_STATUS _nvrmCopyLocked(OBJGPU *pGpu, NvU32 hClient, NvU32 hMemory, con
     nvrm_pageoff_last_runs = runs; nvrm_pageoff_last_pages = pageCount;
     if (runs * 2 <= pageCount) {
         NvU64 off = 0, workId = 0, n;
+        NvBool submitted = NV_FALSE;
         nvrm_pageoff_coalesced++;
         for (i = 0; off < length && i < pageCount; i += n) {
             for (n = 1; i + n < pageCount && pages[i + n] == pages[i] + n * RM_PAGE_SIZE; n++) {}
@@ -86,9 +87,12 @@ static NV_STATUS _nvrmCopyLocked(OBJGPU *pGpu, NvU32 hClient, NvU32 hMemory, con
             if (bytes > length - off) bytes = length - off;
             st = _nvrmCopyRun(pGpu, pMemoryManager->pCeUtils, pMemory->pMemDesc, off, pages[i], bytes, &workId);
             if (st != NV_OK) break;
+            submitted = NV_TRUE;
             off += bytes;
         }
-        if (st == NV_OK) {
+        // Wait for any run that was already submitted even if a later run failed to submit: returning early would let
+        // the caller unwire/free the IOSurface pages while the copy engine still writes into them.
+        if (submitted) {
             NvU32 spins = 0;
             while (ceutilsUpdateProgress(pMemoryManager->pCeUtils) < workId) {
                 if (++spins > 200000) { st = NV_ERR_TIMEOUT; break; }
@@ -259,15 +263,19 @@ static NV_STATUS _nvrmCopyFromPagesLocked(OBJGPU *pGpu, NvU32 hClient, NvU32 hMe
     for (i = 1; i < pageCount; i++) if (pages[i] != pages[i - 1] + RM_PAGE_SIZE) runs++;
     if (runs * 2 <= pageCount) {
         NvU64 off = 0, workId = 0, n;
+        NvBool submitted = NV_FALSE;
         for (i = 0; off < length && i < pageCount; i += n) {
             for (n = 1; i + n < pageCount && pages[i + n] == pages[i] + n * RM_PAGE_SIZE; n++) {}
             NvU64 bytes = n * RM_PAGE_SIZE;
             if (bytes > length - off) bytes = length - off;
             st = _nvrmCopyRunFromPages(pGpu, pMemoryManager->pCeUtils, pMemory->pMemDesc, off, pages[i], bytes, &workId);
             if (st != NV_OK) break;
+            submitted = NV_TRUE;
             off += bytes;
         }
-        if (st == NV_OK) {
+        // Wait for any run that was already submitted even if a later run failed to submit: the caller completes the
+        // IOSurface memory descriptor (unwiring its pages) as soon as this returns, so a submitted CE DMA must finish.
+        if (submitted) {
             NvU32 spins = 0;
             while (ceutilsUpdateProgress(pMemoryManager->pCeUtils) < workId) {
                 if (++spins > 200000) { st = NV_ERR_TIMEOUT; break; }

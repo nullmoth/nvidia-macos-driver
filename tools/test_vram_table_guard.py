@@ -33,12 +33,14 @@ def bounds(src, start, end):
 check('NVRMAllocationTable exposes O(1) used() and hash chains',
       'unsigned used() const' in tab and 'return usedCount;' in tab and 'heads[Capacity]' in tab and
       'entries[p - 1].memory' in tab and 'freeHead' in tab)
-check('NVRMFB has insert-failure counter and occupancy sysctl',
-      'static volatile SInt64 gCntVramInsertFail, gCntVramTableHigh;' in fb and
+check('NVRMFB has insert-failure counter and occupancy sysctls',
+      'static volatile SInt64 gCntVramInsertFail, gCntVramTableHigh, gCntVramTablePeak;' in fb and
       re.search(r'SYSCTL_QUAD\(_debug, OID_AUTO, nvrmfb_vram_insert_fail,\s*CTLFLAG_RD \| CTLFLAG_LOCKED,', fb) is not None and
       re.search(r'SYSCTL_PROC\(_debug, OID_AUTO, nvrmfb_vram_table_used,\s*CTLTYPE_INT \| CTLFLAG_RD \| CTLFLAG_LOCKED,', fb) is not None and
       'sysctl_register_oid(&sysctl__debug_nvrmfb_vram_insert_fail)' in fb and
-      'sysctl_register_oid(&sysctl__debug_nvrmfb_vram_table_used)' in fb)
+      'sysctl_register_oid(&sysctl__debug_nvrmfb_vram_table_used)' in fb and
+      re.search(r'SYSCTL_QUAD\(_debug, OID_AUTO, nvrmfb_vram_table_peak,\s*CTLFLAG_RD \| CTLFLAG_LOCKED,', fb) is not None and
+      'sysctl_register_oid(&sysctl__debug_nvrmfb_vram_table_peak)' in fb)
 grant = bounds(fb, 'bool NVRMNVDAFramebuffer::vramGrant(', '\n}\n')
 sysg = bounds(fb, 'bool NVRMNVDAFramebuffer::vramGrantSysmem(', '\n}\n')
 check('vramGrant counts and logs insert failure with table occupancy',
@@ -52,12 +54,14 @@ check('insert-failure logging is throttled (first 8 then every 256th; CE and tem
 check('table_used handler returns gAllocations.used() read-only',
       'int v = (int)gAllocations.used();' in fb and 'sysctl_handle_int(oidp, &v, 0, req)' in fb and
       'nvrmfb_vram_table_used_sysctl, "I", "NVRMFB grant allocation table slots in use (of 16384)' in fb)
-check('grant table capacity is 16384 with a one-shot 75% high-water alarm',
+check('grant table capacity is 16384 with a one-shot 75% high-water alarm and a real peak counter',
       'kNvrmVramTableCapacity = 16384' in fb and 'kNvrmVramTableHighWater = (kNvrmVramTableCapacity * 3) / 4' in fb and
       'NVRMAllocationTable<struct NvKmsKapiMemory, kNvrmVramTableCapacity> gAllocations' in fb and
       grant.count('vramTableWatch();') >= 2 and 'vramTableWatch();' in sysg and
       re.search(r'SYSCTL_QUAD\(_debug, OID_AUTO, nvrmfb_vram_table_highwater,\s*CTLFLAG_RD \| CTLFLAG_LOCKED,', fb) is not None and
-      'sysctl_register_oid(&sysctl__debug_nvrmfb_vram_table_highwater)' in fb)
+      'sysctl_register_oid(&sysctl__debug_nvrmfb_vram_table_highwater)' in fb and
+      'OSCompareAndSwap64((UInt64)peak, (UInt64)used, (volatile UInt64 *)&gCntVramTablePeak)' in fb and
+      'peak = OSAddAtomic64(0, &gCntVramTablePeak);' in fb)
 
 # compiled behavioural test: used() follows insert/remove/take, full insert returns 0 and leaves occupancy full
 cxx = '/usr/bin/clang++' if pathlib.Path('/usr/bin/clang++').exists() else (shutil.which('clang++') or shutil.which('c++'))
@@ -137,6 +141,7 @@ def table_problems(src, header):
     if 'unsigned used() const' not in header or 'usedCount' not in header: p.append('no used()')
     if 'kNvrmVramTableCapacity = 16384' not in src or 'kNvrmVramTableHighWater' not in src: p.append('no 16384 capacity/high-water guard')
     if 'gCntVramInsertFail' not in src: p.append('no insert failure counter')
+    if 'gCntVramTablePeak' not in src or 'nvrmfb_vram_table_peak' not in src: p.append('no table peak counter')
     g = bounds(src, 'bool NVRMNVDAFramebuffer::vramGrant(', '\n}\n')
     s = bounds(src, 'bool NVRMNVDAFramebuffer::vramGrantSysmem(', '\n}\n')
     if 'OSAddAtomic64(1, &gCntVramInsertFail)' not in g: p.append('no grant counter')
@@ -156,5 +161,7 @@ old_cap = fb.replace('kNvrmVramTableCapacity = 16384', 'kNvrmVramTableCapacity =
 check('control: falling back to the 4096-slot table is rejected', table_problems(old_cap, tab) != [])
 old_watch = fb.replace('vramTableWatch();', '/* no watch */')
 check('control: dropping the high-water watch calls is rejected', table_problems(old_watch, tab) != [])
+old_peak = fb.replace('gCntVramTablePeak', 'gNoPeak')
+check('control: removing the peak occupancy counter is rejected', table_problems(old_peak, tab) != [])
 print('PASS' if not fails else 'FAILED')
 sys.exit(1 if fails else 0)
