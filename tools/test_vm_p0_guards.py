@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """P0 guards for the NVAccel VM registry and deallocPhysical locking.
 
-Registry: gNvVmReg has 4096 slots; when full/unavailable nvVmRegister increments dropped. It had no log and no
+Registry: gNvVmReg has 16384 slots (was 4096); when full/unavailable nvVmRegister increments dropped. It had no log and no
 dedicated sysctl. This test checks dedicated read-only counters (nvaccel_vm_reg_used/dropped), a throttled full/
 unavailable log, and that deallocPhysical now takes gNvVmOpLock -> gNvVmMapLock in the same order as the idle-reclaim
 walk -> nvVmUnmap, releasing both on every return path. Negative controls remove the locks or swap the order.
@@ -26,6 +26,9 @@ def bounds(src, start, end):
     return src[i:src.index(end, i)]
 
 
+check('NVAccel registry capacity is 16384 slots',
+      'enum { kNvVmReg = 16384, kNvVmRefKinds = 32 };' in acc and
+      '"NVVidMemory registry slots in use (of 16384)"' in acc)
 check('NVAccel declares atomic registry live/dropped counters',
       'static volatile SInt64 gNvVmRegLive, gNvVmRegDropped;' in acc)
 reg = bounds(acc, 'static void nvVmRegister(NVVidMemory *vm)', '\n}\n')

@@ -91,7 +91,10 @@ public:
     bool held() const { return got; }
 };
 static const unsigned kModeChangeGateMs = 20000;
-static NVRMAllocationTable<struct NvKmsKapiMemory, 4096> gAllocations;
+// Phase 3B-2 capacity guard: 16384 grant slots (formerly 4096; ~660 live after a short desktop/video session and
+// 1310+ in longer sessions) plus the hash-indexed table header keep lookups O(1) instead of scanning every slot.
+enum { kNvrmVramTableCapacity = 16384, kNvrmVramTableHighWater = (kNvrmVramTableCapacity * 3) / 4 };
+static NVRMAllocationTable<struct NvKmsKapiMemory, kNvrmVramTableCapacity> gAllocations;
 // The bundled NVKMS headers emit conversion warnings; keep them scoped to these external declarations.
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wsign-conversion"
@@ -915,6 +918,7 @@ public:
     bool     vramProbe3c0(unsigned mode);
     bool     vramProbeCe();
     bool     vramCeZero(unsigned long long bytes, struct NvKmsKapiDevice *dev, struct NvKmsKapiMemory *mem);
+    void     vramTableWatch();
     uint32_t fVramGrantLogged = 0;
     uint32_t fVramGrants = 0;
     IOReturn getAttribute(IOSelect attribute, uintptr_t *value) override;
@@ -4883,9 +4887,10 @@ static void nvrmRetireConsoleParked(struct NvKmsKapiFunctionsTable *kms, struct 
 }
 static volatile SInt64 gCntGrant, gCntGrantBytes, gCntRelease, gCntReleaseBytes;
 static volatile SInt64 gCntVramMap, gCntVramMapFail, gCntVramUnmap, gCntVramUnmapBytes;
-// P0 diagnostics: the grant allocation table has 4096 slots. Insert failure used to be silent (vramGrant/vramGrantSysmem
-// only unmapped/freed and failed); count it, report occupancy, and log the first eight then every 256th failure.
-static volatile SInt64 gCntVramInsertFail;
+// P0 diagnostics: the grant allocation table has kNvrmVramTableCapacity (16384) slots. Insert failure used to be silent
+// (vramGrant/vramGrantSysmem only unmapped/freed and failed); count it, report occupancy, and log the first eight then
+// every 256th failure. A single-shot 75% high-water alarm exposes long-running growth before the table fills.
+static volatile SInt64 gCntVramInsertFail, gCntVramTableHigh;
 // Phase 3P: grants returned fully unmapped after their one-time zeroing self-test (defer-map request flag).
 static volatile SInt64 gCntVramDeferred;
 // Refusals by kind (#399): the budget was spent; the kernel mapping failed with free bytes but no hole that fits
@@ -4912,13 +4917,14 @@ SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_vram_map_fail,      CTLFLAG_RD | CTLFLAG_LO
 SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_vram_unmaps,        CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gCntVramUnmap, "nvUnmapVram successes");
 SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_vram_unmap_bytes,   CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gCntVramUnmapBytes, "bytes unmapped by nvUnmapVram");
 SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_vram_insert_fail,  CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gCntVramInsertFail, "NVRMFB grant allocation table insert failures (full/duplicate/cookie exhausted)");
+SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_vram_table_highwater, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gCntVramTableHigh, "NVRMFB grant allocation table reached its 75% high-water mark (single-shot alarm)");
 static int nvrmfb_vram_table_used_sysctl SYSCTL_HANDLER_ARGS
 {
     int v = (int)gAllocations.used();
     return sysctl_handle_int(oidp, &v, 0, req);
 }
 SYSCTL_PROC(_debug, OID_AUTO, nvrmfb_vram_table_used, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0,
-            nvrmfb_vram_table_used_sysctl, "I", "NVRMFB grant allocation table slots in use (of 4096)");
+            nvrmfb_vram_table_used_sysctl, "I", "NVRMFB grant allocation table slots in use (of 16384)");
 SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_vram_deferred_grants, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gCntVramDeferred, "vramGrant successes returned without a kernel BAR1 mapping (zeroed via temporary map; handle/cookie kept)");
 SYSCTL_INT(_debug, OID_AUTO, nvrmfb_vram_ce_zero, CTLFLAG_RW | CTLFLAG_LOCKED, &gVramCeZero, 0,
            "1 = zero initially-unmapped VIDMEM grants through the copy engine (no temporary KERNEL BAR1 mapping); 0 = temporary KERNEL map (default)");
@@ -5077,6 +5083,7 @@ static void nvrmfbInstallSysctl(void)
     sysctl_register_oid(&sysctl__debug_nvrmfb_vram_maps); sysctl_register_oid(&sysctl__debug_nvrmfb_vram_map_fail);
     sysctl_register_oid(&sysctl__debug_nvrmfb_vram_unmaps); sysctl_register_oid(&sysctl__debug_nvrmfb_vram_unmap_bytes);
     sysctl_register_oid(&sysctl__debug_nvrmfb_vram_insert_fail); sysctl_register_oid(&sysctl__debug_nvrmfb_vram_table_used);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_vram_table_highwater);
     sysctl_register_oid(&sysctl__debug_nvrmfb_vram_deferred_grants);
     sysctl_register_oid(&sysctl__debug_nvrmfb_vram_ce_zero); sysctl_register_oid(&sysctl__debug_nvrmfb_vram_ce_zero_grants);
     sysctl_register_oid(&sysctl__debug_nvrmfb_vram_ce_zero_bytes); sysctl_register_oid(&sysctl__debug_nvrmfb_vram_ce_zero_fail);
@@ -5098,6 +5105,18 @@ static void nvrmfbInstallSysctl(void)
     sysctl_register_oid(&sysctl__debug_nvrmfb_flip_latch_late); sysctl_register_oid(&sysctl__debug_nvrmfb_flip_latch_deferred); sysctl_register_oid(&sysctl__debug_nvrmfb_flip_latch_auto);
     sysctl_register_oid(&sysctl__debug_nvrmfb_color_bpc); sysctl_register_oid(&sysctl__debug_nvrmfb_color_format);
     sysctl_register_oid(&sysctl__debug_nvrmfb_color_range); sysctl_register_oid(&sysctl__debug_nvrmfb_color_vibrance);
+}
+
+// Phase 3B-2 capacity guard: one alarm when occupancy crosses 75% of the grant table (12288 of 16384 slots).
+// Kept as a single-shot counter/log so long-running checks can see growth without log spam; no allocation is refused.
+void NVRMNVDAFramebuffer::vramTableWatch()
+{
+    static volatile SInt32 armed = 1;
+    if (gAllocations.used() >= (unsigned)kNvrmVramTableHighWater && OSCompareAndSwap(1, 0, &armed)) {
+        OSAddAtomic64(1, &gCntVramTableHigh);
+        FBLOG("nvAllocVram: grant table high-water mark reached (%u/%u slots) — 75%% of the grant table is live",
+              gAllocations.used(), (unsigned)kNvrmVramTableCapacity);
+    }
 }
 
 // Phase 3P2: zero a fresh VIDMEM allocation through NVRM's copy engine (nvKapiZero), leaving no kernel BAR1 mapping
@@ -5228,11 +5247,12 @@ bool NVRMNVDAFramebuffer::vramGrant(struct NVRMVramRequest *r)
                     if (!allocationCookie) {
                         const SInt64 nFail = OSAddAtomic64(1, &gCntVramInsertFail) + 1;
                         if (nFail <= 8 || (nFail & 255) == 0)
-                            FBLOG("nvAllocVram(%llu): allocation table insert FAILED after CE zero (table_used=%u/4096, fail #%lld) — freeing",
+                            FBLOG("nvAllocVram(%llu): allocation table insert FAILED after CE zero (table_used=%u/16384, fail #%lld) — freeing",
                                   (unsigned long long)want, gAllocations.used(), (long long)nFail);
                         fKms->freeMemory(fDev, m);
                         break;   // mem stays null: the pass subtracts its reservation once
                     }
+                    vramTableWatch();
                     OSAddAtomic64(-(SInt64)want, &gVramMappedBytes);
                     OSAddAtomic64((SInt64)want, &gVramUnmappedBytes);
                     OSAddAtomic64(1, &gCntVramDeferred);
@@ -5374,13 +5394,14 @@ bool NVRMNVDAFramebuffer::vramGrant(struct NVRMVramRequest *r)
         if (!allocationCookie) {
             const SInt64 nFail = OSAddAtomic64(1, &gCntVramInsertFail) + 1;
             if (nFail <= 8 || (nFail & 255) == 0)
-                FBLOG("nvAllocVram(%llu): allocation table insert FAILED (table_used=%u/4096, fail #%lld) — unmapping and freeing",
+                FBLOG("nvAllocVram(%llu): allocation table insert FAILED (table_used=%u/16384, fail #%lld) — unmapping and freeing",
                       (unsigned long long)want, gAllocations.used(), (long long)nFail);
             fKms->unmapMemory(fDev, mem, NVKMS_KAPI_MAPPING_TYPE_KERNEL, kva);
             fKms->freeMemory(fDev, mem); OSAddAtomic64(-(SInt64)want, &gVramMappedBytes);
             if (!finalPass) continue;
             break;
         }
+        vramTableWatch();
         if (reqFlags & NVRM_VRAM_REQ_DEFER_MAP) {
             // Phase 3P initial-unmapped grant: the temporary KERNEL map above carried the zeroing/self-test (and the
             // overlap checks); drop it before returning so the grant occupies no BAR1 budget, hole or RM VA. The
@@ -5499,7 +5520,7 @@ bool NVRMNVDAFramebuffer::vramGrantSysmem(struct NVRMVramRequest *r, NvU64 want)
     if (!allocationCookie) {
         const SInt64 nFail = OSAddAtomic64(1, &gCntVramInsertFail) + 1;
         if (nFail <= 8 || (nFail & 255) == 0)
-            FBLOG("nvAllocVram(%llu): SYSMEM allocation table insert FAILED (table_used=%u/4096, fail #%lld)",
+            FBLOG("nvAllocVram(%llu): SYSMEM allocation table insert FAILED (table_used=%u/16384, fail #%lld)",
                   (unsigned long long)want, gAllocations.used(), (long long)nFail);
     }
     if (!allocationCookie || !gAllocations.markSysmem(m, allocationCookie, k)) {
@@ -5510,6 +5531,7 @@ bool NVRMNVDAFramebuffer::vramGrantSysmem(struct NVRMVramRequest *r, NvU64 want)
         FBLOG("nvAllocVram(%llu): SYSMEM fallback allocation table full", (unsigned long long)want);
         return false;
     }
+    vramTableWatch();
     const bool isVid = fKms->isVidmem ? fKms->isVidmem(m) : NV_FALSE;
     r->flags = NVRM_VRAM_GRANT_SYSMEM;
     r->allocationCookie = allocationCookie;

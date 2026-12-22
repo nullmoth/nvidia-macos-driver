@@ -168,16 +168,17 @@ static IOLock *nvVmOpLock(void)
 // small table of refused allocations by asker and size. Both are read-only diagnostics for debug.nvaccel_vm_live; they
 // change no allocation behaviour. The registry holds raw pointers only while the object is alive: free() removes the
 // entry under the same lock the snapshot takes, so a snapshot never touches a freed object.
-// 4096: a 20-minute desktop already held 692 live NVVidMemory objects (mostly unbacked), so 1024 would fill and hide
-// later grants from the dump; 4096 is 32 KB of pointers and covers several times the measured peak.
-enum { kNvVmReg = 4096, kNvVmRefKinds = 32 };
+// Phase 3B-2 capacity guard: 16384 slots (was 4096). A 20-minute desktop already held 692 live NVVidMemory objects,
+// short desktop/video runs reached 665/4096, and longer sessions 1310+; 16384 leaves headroom past the 8 GiB VRAM
+// working range so vm_live's diagnostic registry does not silently stop tracking objects during long runs.
+enum { kNvVmReg = 16384, kNvVmRefKinds = 32 };
 static NVVidMemory *volatile gNvVmReg[kNvVmReg];
 static IOSimpleLock *gNvVmRegLock;
 static SInt64 gCntVmGrantSerial;
 static struct NVVmRefuseStat { unsigned int pid; char name[24]; unsigned long long bytes, count, lastAbs; } gNvVmRefuse[kNvVmRefKinds];
 static volatile SInt64 gNvVmRegLive, gNvVmRegDropped;
 // P0 diagnostics: registration failure used to increment dropped with no log or dedicated sysctl. Log the first eight
-// then every 256th drop so the 4096-entry registry silently ceasing to track objects is visible in the field.
+// then every 256th drop so the 16384-entry registry silently ceasing to track objects is visible in the field.
 static volatile SInt32 gNvVmRegDropLogs;
 static void nvVmRegDropAlarm(const char *why, unsigned live, unsigned dropped)
 {
@@ -2017,7 +2018,7 @@ NVACCEL_CNT(nvaccel_vm_alloc_bytes,   gCntVmAllocBytes,   "bytes of VRAM granted
 NVACCEL_CNT(nvaccel_vm_dealloc,       gCntVmDealloc,      "NVVidMemory::deallocPhysical calls with a handle");
 NVACCEL_CNT(nvaccel_vm_dealloc_bytes, gCntVmDeallocBytes, "bytes of VRAM given back by NVVidMemory");
 NVACCEL_CNT(nvaccel_vm_refused,       gCntVmRefused,      "allocPhysical refused by the framebuffer");
-NVACCEL_CNT(nvaccel_vm_reg_used,      gNvVmRegLive,       "NVVidMemory registry slots in use (of 4096)");
+NVACCEL_CNT(nvaccel_vm_reg_used,      gNvVmRegLive,       "NVVidMemory registry slots in use (of 16384)");
 NVACCEL_CNT(nvaccel_vm_reg_dropped,   gNvVmRegDropped,    "NVVidMemory registrations dropped because the registry was full/unavailable");
 SYSCTL_INT(_debug, OID_AUTO, nvaccel_vm_sticky, CTLFLAG_RW | CTLFLAG_LOCKED, &gVmSticky, 0, "1 = a surface keeps its VRAM across the family's dealloc/alloc (the memory the plugin draws into)");
 NVACCEL_CNT(nvaccel_vm_parked,        gCntVmParked,       "VRAM kept when the family freed a surface's VRAM");
