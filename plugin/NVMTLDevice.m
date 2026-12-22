@@ -1672,6 +1672,94 @@ static int nvmtl_ic_put(nvk_buffer *b)
     if (r) memset(b, 0, sizeof *b);
     return r != 0;
 }
+// Phase 3C12 plugin-side surface VRAM lease: while debug.nvaccel_vm_surface_lease=1, idle surface VRAM wrappers drop
+// their imported family-VRAM buffer (the RM duplicate) and become private images; NVAccel can then release the idle
+// backing, and the next import re-wires a backing and page-ins the authoritative surface pages.
+// Detach a wrapper's import from the shared import cache if the cache is on. Returns -1 when another wrapper shares it
+// (do not drop), 0 when it is safe to destroy the wrapper's buffer (cache off or sole entry removed).
+static int nvmtl_surface_vram_detach(nvk_buffer *b)
+{
+    if (!b || !b->buf || !nvmtl_ic_on()) return 0;
+    int shared = 0;
+    os_unfair_lock_lock(&g_ic_lock);
+    for (int i = 0; i < NVMTL_IC_SLOTS; i++) {
+        nvmtl_ic_slot *e = &g_ic.s[i];
+        if (e->id != (uintptr_t)b->buf) continue;
+        if (e->refs > 1) shared = 1;
+        else memset(e, 0, sizeof *e);
+        break;
+    }
+    os_unfair_lock_unlock(&g_ic_lock);
+    return shared ? -1 : 0;
+}
+static int nvmtl_surface_lease_on(void)
+{
+    int v = 0; size_t n = sizeof v;
+    if (sysctlbyname("debug.nvaccel_vm_surface_lease", &v, &n, NULL, 0) != 0) return 0;
+    return v != 0;
+}
+static uint64_t nvmtl_surface_vram_idle_ns(void)
+{
+    static uint64_t v; static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        const char *e = getenv("NVMTL_SURF_VRAM_IDLE_MS");
+        uint64_t ms = (e && *e) ? strtoull(e, NULL, 10) : 4000ull;
+        v = ms * 1000000ull;
+    });
+    return v;
+}
+static NSHashTable *gSurfVramReg;
+static os_unfair_lock gSurfVramLock = OS_UNFAIR_LOCK_INIT;
+static _Atomic int gSurfVramTimer;
+static dispatch_queue_t nvmtl_sv_queue(void)
+{
+    static dispatch_queue_t q; static dispatch_once_t once;
+    dispatch_once(&once, ^{ q = dispatch_queue_create("nvmtl.surface-vram-lease", DISPATCH_QUEUE_SERIAL); });
+    return q;
+}
+static void nvmtl_sv_tick(void);
+static void nvmtl_sv_arm(void)
+{
+    if (atomic_exchange(&gSurfVramTimer, 1)) return;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 1000000000ll), nvmtl_sv_queue(), ^{
+        @autoreleasepool { nvmtl_sv_tick(); }
+    });
+}
+static void nvmtl_sv_tick(void)
+{
+    atomic_store(&gSurfVramTimer, 0);
+    NSArray *all = nil;
+    os_unfair_lock_lock(&gSurfVramLock);
+    if (gSurfVramReg.count) all = gSurfVramReg.allObjects;
+    os_unfair_lock_unlock(&gSurfVramLock);
+    if (!all.count) return;
+    const int lease = nvmtl_surface_lease_on();
+    const uint64_t idle = nvmtl_surface_vram_idle_ns();
+    const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    for (id o in all) {
+        if (![o isKindOfClass:[NVMTLTexture class]]) continue;
+        NVMTLTexture *t = o;
+        if (!t->_vramOn || !lease) continue;
+        const uint64_t last = __atomic_load_n(&t->_vramLastUseNs, __ATOMIC_ACQUIRE);
+        if (!last || now < last || now - last < idle) continue;
+        [t nvmtlRevokeSurfaceVramIfIdle];
+    }
+    int more = 0;
+    os_unfair_lock_lock(&gSurfVramLock);
+    for (id o in gSurfVramReg)
+        if ([o isKindOfClass:[NVMTLTexture class]] && ((NVMTLTexture *)o)->_vramOn) { more = 1; break; }
+    os_unfair_lock_unlock(&gSurfVramLock);
+    if (more) nvmtl_sv_arm();
+}
+static void nvmtl_surface_vram_watch(NVMTLTexture *t)
+{
+    if (!t) return;
+    os_unfair_lock_lock(&gSurfVramLock);
+    if (!gSurfVramReg) gSurfVramReg = [NSHashTable weakObjectsHashTable];
+    [gSurfVramReg addObject:t];
+    os_unfair_lock_unlock(&gSurfVramLock);
+    nvmtl_sv_arm();
+}
 static int nvmtl_surface_image_create(NVMTLTexture *t, IOSurfaceRef surf, NSUInteger plane, uint32_t w, uint32_t h,
                                       uint32_t vkf, uint32_t bpp, int a8, int stex)
 {
@@ -1682,6 +1770,8 @@ static int nvmtl_surface_image_create(NVMTLTexture *t, IOSurfaceRef surf, NSUInt
             if (!nvmtl_ic_get(surf, row * h, &vb)) {
                 if (!nvmtl_vk_image_create_buffer_alias(w, h, vkf, bpp, a8, stex, 1, &vb, 0, row, &t->_i)) {
                     t->_vramBuf = vb; t->_vramOn = YES; g_surf_vram++;
+                    t->_vramLastUseNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+                    nvmtl_surface_vram_watch(t);
                     uint32_t seed = IOSurfaceGetSeed(surf);
                     int current = nvmtl_vram_tag_current(surf, 0, seed);
                     if (current) { t->_surfSeed = seed; t->_surfSynced = YES; }

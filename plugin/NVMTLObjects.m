@@ -308,7 +308,8 @@ static inline void nvmtl_resref(id o, int d) {
     }
     NVMTLTexture *t = o; if (t->_parent) t = t->_parent;
     const int v = __atomic_add_fetch(&t->_resRefs, d, __ATOMIC_ACQ_REL);
-    if (d > 0) { __atomic_store_n(&t->_useEp, nvmtl_ep_now(), __ATOMIC_RELEASE); nvmtl_res3_wait_move(&t->_rstate);
+    if (d > 0) { if (t->_vramOn) __atomic_store_n(&t->_vramLastUseNs, clock_gettime_nsec_np(CLOCK_UPTIME_RAW), __ATOMIC_RELEASE);
+                 __atomic_store_n(&t->_useEp, nvmtl_ep_now(), __ATOMIC_RELEASE); nvmtl_res3_wait_move(&t->_rstate);
                  nvmtl_res2_note_use(t); }
     else if (v == 0 && __atomic_load_n(&t->_wantOn, __ATOMIC_ACQUIRE)) nvmtl_res2_kick(1);
 }
@@ -1686,6 +1687,7 @@ static uint64_t nvmtl_host_pages_cookie(IOSurfaceRef s)
     if (_y422Surf) { [self nvmtlY422SurfaceIn]; return; }
     NVMTLTexture *r = _parent ? _parent : self;
     if (!r->_surf) return;
+    if (r->_vramOn) __atomic_store_n(&r->_vramLastUseNs, clock_gettime_nsec_np(CLOCK_UPTIME_RAW), __ATOMIC_RELEASE);
     @synchronized (nvmtl_surface_sync(r)) {
     if (r->_clientWritten) nvmtl_busy_wait(r->_surf, r->_plane);
     const uint32_t vgen = r->_vramOn ? 0 : nvmtl_vram_gen(r->_surf, r->_plane);
@@ -1763,6 +1765,7 @@ static void nvmtl_surface_remark_later(NVMTLTexture *r, uint32_t seed) {
 - (BOOL)nvmtlSurfaceOutDirtied:(BOOL)dirtied {
     NVMTLTexture *r = _parent ? _parent : self;
     if (!r->_surf) return YES;
+    if (r->_vramOn) __atomic_store_n(&r->_vramLastUseNs, clock_gettime_nsec_np(CLOCK_UPTIME_RAW), __ATOMIC_RELEASE);
     @synchronized (nvmtl_surface_sync(r)) {
     if (![r nvmtlSurfaceCopyable]) { nvtrace("SURFOUT surf %u %ux%u NOT copyable", (unsigned)IOSurfaceGetID(r->_surf), r->_i.w, r->_i.h); return NO; }
     nvtrace("SURFOUT surf %u %ux%u vramOn %d t=%llu", (unsigned)IOSurfaceGetID(r->_surf), r->_i.w, r->_i.h, (int)r->_vramOn,
@@ -1808,7 +1811,54 @@ static void nvmtl_surface_remark_later(NVMTLTexture *r, uint32_t seed) {
     return YES;
     }
 }
+// Phase 3C12 plugin-side lease: drop this wrapper's family-VRAM import once it is idle and safe to convert to a
+// private image. The caller has verified no command buffer holds it (_resRefs==0) and the idle timeout passed.
 - (NSUInteger)width  { return MAX(1u, [self nvi]->w >> _baseLevel); }
+- (BOOL)nvmtlRevokeSurfaceVramIfIdle {
+    if (!_vramOn || _parent || _viewParent || !_surf || !_i.img) return NO;
+    if (__atomic_load_n(&_nviews, __ATOMIC_ACQUIRE) || _swzView || _sampledDepthView || _tbView || _ownView) return NO;
+    int z = 0;
+    if (!__atomic_compare_exchange_n(&_rstate, &z, 2, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return NO;
+    BOOL done = NO;
+    @synchronized (self) {
+        if (_vramOn && !__atomic_load_n(&_resRefs, __ATOMIC_ACQUIRE) && !_parent && !_viewParent && _surf && _i.img && _i.placed
+            && !__atomic_load_n(&_nviews, __ATOMIC_ACQUIRE) && !_swzView && !_sampledDepthView && !_tbView && !_ownView) {
+            @synchronized (nvmtl_surface_sync(self)) {
+                uint32_t seed = 0;
+                if (IOSurfaceLock(_surf, kIOSurfaceLockReadOnly, &seed) == kIOReturnSuccess) {
+                    IOSurfaceUnlock(_surf, kIOSurfaceLockReadOnly, NULL);
+                    uint32_t vkf = 0, bpp = 0; int a8 = 0;
+                    extern int nvmtl_pixfmt_public(MTLPixelFormat f, uint32_t *vk, uint32_t *bpp, int *a8);
+                    nvk_image ni; memset(&ni, 0, sizeof ni);
+                    if (!nvmtl_pixfmt_public(_fmt, &vkf, &bpp, &a8) &&
+                        nvmtl_vk_image_create_typed(_i.w, _i.h, vkf, bpp, a8, 1, _stex ? 1 : 0, 2, 1, &ni) == 0) {
+                        if (nvmtl_surface_vram_detach(&_vramBuf) >= 0) {
+                            nvk_image old = _i;
+                            _i = ni;
+                            nvmtl_vk_image_destroy_immediate(&old);
+                            nvk_buffer vb = _vramBuf; memset(&_vramBuf, 0, sizeof _vramBuf);
+                            nvmtl_vk_buffer_destroy_immediate(&vb);
+                            _vramOn = NO; _surfSynced = NO; _surfGen = 0; _surfSeed = 0;
+                            if (_resid & (1ull << 62)) {
+                                const uint32_t slot = (uint32_t)(_resid & 0xffffffffu);
+                                nvmtl_vk_bindless_rewrite(slot, _i.view);
+                                nvmtl_vk_bindless_put_storage(slot, _stex ? [self nvview] : NULL);
+                            }
+                            done = YES;
+                            static unsigned said; if (said++ < 16 || said % 256 == 0)
+                                nvlog("surfvram lease: surface %u plane %lu dropped its family VRAM import (%ux%u, now private; #%u)",
+                                      (unsigned)IOSurfaceGetID(_surf), (unsigned long)_plane, _i.w, _i.h, said);
+                        } else {
+                            nvmtl_vk_image_destroy_immediate(&ni);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    __atomic_store_n(&_rstate, 0, __ATOMIC_RELEASE);
+    return done;
+}
 - (NSUInteger)height { return MAX(1u, [self nvi]->h >> _baseLevel); }
 - (NSUInteger)depth  { nvk_image *i = [self nvi]; return i->mtl_type == 7 ? MAX(1u, i->layers >> _baseLevel) : 1; }
 - (NSUInteger)mipmapLevelCount { if (_parent) return _mips ? _mips : 1; uint32_t m = [self nvi]->mips; return m ? m : 1; }

@@ -86,7 +86,7 @@ static int nvmtl_vk_image_read(void *q, Image *i, void *base, size_t row) {
 }
 @interface NVMTLTexture : NSObject {
 @public NVMTLTexture *_parent; IOSurfaceRef _surf; BOOL _vramOn, _surfSynced, _clientWritten; void *_hostPages;
-    uint32_t _surfSeed, _surfGen; NSUInteger _plane; Image _i; void *_q;
+    uint64_t _vramLastUseNs; uint32_t _surfSeed, _surfGen; NSUInteger _plane; Image _i; void *_q;
     IOSurfaceRef _y422Surf;   // NULL: not a 4:2:2 texture
 }
 - (void)nvmtlY422SurfaceIn;

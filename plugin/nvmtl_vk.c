@@ -8736,6 +8736,10 @@ void nvmtl_vk_buffer_retire(nvk_buffer *b)
     nvmtl_perf_note(NVP_BUFDEL, t0, n);
 }
 
+void nvmtl_vk_buffer_destroy_immediate(nvk_buffer *b)
+{
+    if (b) nvmtl_vk_buffer_destroy_body(b);
+}
 void nvmtl_vk_image_destroy(nvk_image *i)
 {
     if (g_state != 1 || !i || !i->img) return;
@@ -8757,6 +8761,19 @@ void nvmtl_vk_image_destroy(nvk_image *i)
             return;
         }
     }
+    nvmtl_vk_image_destroy_now(i);
+}
+// Destroy an image immediately (no grace): only for a caller that has proved no command buffer or submit still holds it,
+// such as the plugin's idle surface-VRAM lease drop before its imported buffer is freed.
+void nvmtl_vk_image_destroy_immediate(nvk_image *i)
+{
+    if (g_state != 1 || !i || !i->img) return;
+    g_img_gone++;
+    pthread_mutex_lock(&g_sl_lock); nvmtl_im_died(&g_im, i->img, g_cmd_submitted); pthread_mutex_unlock(&g_sl_lock);
+    pthread_mutex_lock(&g_fx_lock);
+    nvmtl_fx_image_gone(&g_fx, g_cmd_submitted, i->view, i->w, i->h, i->fmt, i->storage, (i->pool ? NVMTL_FX_POOLED : 0) | (i->placed ? NVMTL_FX_PLACED : 0), t_fx_dying);
+    pthread_mutex_unlock(&g_fx_lock);
+    t_fx_dying = NULL;
     nvmtl_vk_image_destroy_now(i);
 }
 static void nvmtl_vk_image_destroy_now(nvk_image *i)

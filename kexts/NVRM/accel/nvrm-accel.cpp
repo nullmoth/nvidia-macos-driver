@@ -153,6 +153,9 @@ static volatile SInt64 gCntVmReleased, gCntVmReleasedBytes, gCntVmReleaseSkipped
 static volatile SInt32 gLastReleaseCount;
 static volatile SInt64 gLastReleaseBytes;
 static int gNvVmReclaimBacking = 0;
+// Phase 3C12: root-only opt-in for the Metal plugin's idle surface-VRAM import release (the plugin polls this sysctl
+// and, while 1, drops idle surface imports back to private images so NVAccel can release the backing). Default 0 = off.
+static int gNvVmSurfaceLease = 0;
 // Legacy submitSwapCopy flips hand a VM's KAPI memory directly to KMS (nvAccelFlipTo) without the display-pipe
 // zero-copy path (gIopFlip). Track the VM currently scanned out that way so idle backing release skips it; the pointer
 // is only compared (never dereferenced) by reclaim, and is cleared when another flip takes over, on display home, or in
@@ -2147,6 +2150,8 @@ SYSCTL_PROC(_debug, OID_AUTO, nvaccel_vm_unmap_idle, CTLTYPE_INT | CTLFLAG_RW | 
             "write 1 = unmap idle surface BAR1 mappings now (keeps handles/VRAM); read = grants unmapped by the last pass");
 SYSCTL_INT(_debug, OID_AUTO, nvaccel_vm_reclaim_backing, CTLFLAG_RW | CTLFLAG_LOCKED, &gNvVmReclaimBacking, 0,
            "Phase 3B-2: 1 = when a new VIDMEM grant is refused, release idle surface backings (no RM refs/pending) and retry (default 0 = off)");
+SYSCTL_INT(_debug, OID_AUTO, nvaccel_vm_surface_lease, CTLFLAG_RW | CTLFLAG_LOCKED, &gNvVmSurfaceLease, 0,
+           "Phase 3C12: 1 = allow the Metal plugin to drop idle surface VRAM imports so idle backings can be released (default 0 = off)");
 static int nvaccel_vm_release_idle_sysctl SYSCTL_HANDLER_ARGS
 {
     int v = (int)gLastReleaseCount;
@@ -2472,6 +2477,7 @@ static void nvaccelInstallSysctl(void)
     sysctl_register_oid(&sysctl__debug_nvaccel_vm_unmap_idle_bytes);
     sysctl_register_oid(&sysctl__debug_nvaccel_vm_lazy_bar1);  sysctl_register_oid(&sysctl__debug_nvaccel_vm_unmap_idle);
     sysctl_register_oid(&sysctl__debug_nvaccel_vm_reclaim_backing); sysctl_register_oid(&sysctl__debug_nvaccel_vm_release_idle);
+    sysctl_register_oid(&sysctl__debug_nvaccel_vm_surface_lease);
     sysctl_register_oid(&sysctl__debug_nvaccel_vm_released);      sysctl_register_oid(&sysctl__debug_nvaccel_vm_released_bytes);
     sysctl_register_oid(&sysctl__debug_nvaccel_vm_release_idle_bytes);
     sysctl_register_oid(&sysctl__debug_nvaccel_vm_release_skipped_refs);
