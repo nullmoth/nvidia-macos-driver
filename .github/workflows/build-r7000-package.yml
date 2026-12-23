@@ -18,7 +18,7 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Ensure Rosetta 2 (x86_64 cross-build tools)
-        if: runner.arch == ARM64
+        if: runner.arch == 'ARM64'
         run: sudo softwareupdate --install-rosetta --agree-to-license || true
 
       - name: Restore build caches
