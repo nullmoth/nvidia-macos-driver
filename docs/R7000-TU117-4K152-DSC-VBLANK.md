@@ -11,6 +11,14 @@ out of this machine:
 * `620-rm-vblank-fallback.patch` — NVKMS: drive the RG interrupt callback list from the RM vblank callback
   when the HAL has no `SetupVBlankRgSemaphoreInterrupt` (Turing `nvEvoC5`).
 
+**Other R7000-series models (4600H, R7000P 2020)**: both patches are Turing-generic rather than
+TU117-only. The installer's `SUPPORTED_IDS` already lists the R7000P 2020's RTX 2060 (`10de:1f11`,
+TU106) and the GTX 1650Ti (`10de:1f95`), and Turing's `nvEvoC5` HAL is the same, so the vblank
+fallback applies to them too. The HBR2 cap and the cold-boot retries were measured only on the R7000
+2020 with the HKC G28XR, and `nvmaxbpc=12` / the HiDPI override are specific to that panel and
+external display; on a R7000P 2020 (stock 1080p panel) leave them out until re-measured. 4600H and
+R7000P 2020 are platform-compatible but untested.
+
 ## 1. Cold-boot DSC: the caps read is skipped and the read can return zero
 
 Two things kept the 3840x2160@152 mode list at 0 on cold boots:
