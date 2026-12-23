@@ -8650,27 +8650,44 @@ int nvmtl_vk_submit_finish(nvmtl_inflight *f)
 
 static void nvmtl_vk_buffer_destroy_body(nvk_buffer *b);
 static __thread int t_grace_reaping;   /* set while the grace reap destroys: the death was recorded at the app's free */
+static int nvmtl_vk_buffer_grace_push(nvk_buffer *b, uint64_t seq)
+{
+    if (!b || !b->buf || g_state != 1 || b->bind_lost) return 0;
+    nvmtl_bgrace *g = calloc(1, sizeof *g);
+    if (!g) return 0;
+    nvmtl_fx_note_buffer_gone(b, (b->pool ? NVMTL_FX_POOLED : 0) | (b->placed ? NVMTL_FX_PLACED : 0));
+    nvmtl_live_relabel(b, NVMTL_LV_DYING);
+    g->b = *b; memset(b, 0, sizeof *b);
+    nvmtl_pl_stamp(&g->life, seq);
+    pthread_mutex_lock(&g_bg_lock); nvmtl_pl_made(&g_bg);
+    const int now = nvmtl_pl_release(&g_bg, &g->life, __atomic_load_n(&g_cmd_finished_seq, __ATOMIC_ACQUIRE), 0);
+    pthread_mutex_unlock(&g_bg_lock);
+    if (now) { t_grace_reaping = 1; nvmtl_vk_buffer_destroy_body(&g->b); t_grace_reaping = 0; free(g); }
+    return 1;
+}
 void nvmtl_vk_buffer_destroy(nvk_buffer *b)
 {
     const uint64_t t0 = nvmtl_perf_now();
     const size_t n = b ? b->size : 0;
-    if (b && b->buf && g_state == 1 && !b->bind_lost && nvmtl_buffer_grace_on()) {
-        nvmtl_bgrace *g = calloc(1, sizeof *g);
-        if (g) {
-            nvmtl_fx_note_buffer_gone(b, (b->pool ? NVMTL_FX_POOLED : 0) | (b->placed ? NVMTL_FX_PLACED : 0));
-            nvmtl_live_relabel(b, NVMTL_LV_DYING);
-            g->b = *b; memset(b, 0, sizeof *b);
-            nvmtl_pl_stamp(&g->life, g_cmd_submitted);
-            pthread_mutex_lock(&g_bg_lock); nvmtl_pl_made(&g_bg);
-            const int now = nvmtl_pl_release(&g_bg, &g->life, __atomic_load_n(&g_cmd_finished_seq, __ATOMIC_ACQUIRE), 0);
-            pthread_mutex_unlock(&g_bg_lock);
-            if (now) { t_grace_reaping = 1; nvmtl_vk_buffer_destroy_body(&g->b); t_grace_reaping = 0; free(g); }
-            nvmtl_perf_note(NVP_BUFDEL, t0, n);
-            return;
-        }
+    if (b && b->buf && g_state == 1 && !b->bind_lost && nvmtl_buffer_grace_on() &&
+        nvmtl_vk_buffer_grace_push(b, g_cmd_submitted)) {
+        nvmtl_perf_note(NVP_BUFDEL, t0, n);
+        return;
     }
     nvmtl_vk_buffer_destroy_body(b);
     nvmtl_perf_note(NVP_BUFDEL, t0, n);
+}
+// Lease retirement: always wait for every submit in flight or command buffer already begun at this point. The lease
+// path cannot destroy an imported placed alias or its buffer while a GPU submission may still name them.
+int nvmtl_vk_buffer_destroy_leased(nvk_buffer *b)
+{
+    if (!b || !b->buf) return 1;
+    if (g_state != 1 || b->bind_lost) return 0;
+    uint64_t seq = 0;
+    pthread_mutex_lock(&g_grace_lock); seq = nvmtl_grace_seq_locked(); pthread_mutex_unlock(&g_grace_lock);
+    const int ok = nvmtl_vk_buffer_grace_push(b, seq);
+    if (ok) { nvmtl_image_grace_reap(); nvmtl_buffer_grace_reap(); }
+    return ok;
 }
 // Graced buffers whose last possible reader has completed are destroyed now (called where the completed sequence advances).
 static void nvmtl_buffer_grace_reap(void)
@@ -8775,6 +8792,29 @@ void nvmtl_vk_image_destroy_immediate(nvk_image *i)
     pthread_mutex_unlock(&g_fx_lock);
     t_fx_dying = NULL;
     nvmtl_vk_image_destroy_now(i);
+}
+// Lease retirement: queue the dead placed alias until every submit in flight or command buffer already begun at its
+// death has completed. Unlike the env-gated grace path this is always on; the caller then drops the imported buffer
+// through nvmtl_vk_buffer_destroy_leased with the same horizon. Returns 0 without touching *i if allocation failed.
+int nvmtl_vk_image_destroy_leased(nvk_image *i)
+{
+    if (g_state != 1 || !i || !i->img) return 0;
+    nvmtl_grace_img *e = calloc(1, sizeof *e);
+    if (!e) return 0;
+    g_img_gone++;
+    pthread_mutex_lock(&g_sl_lock); nvmtl_im_died(&g_im, i->img, g_cmd_submitted); pthread_mutex_unlock(&g_sl_lock);
+    pthread_mutex_lock(&g_fx_lock);
+    nvmtl_fx_image_gone(&g_fx, g_cmd_submitted, i->view, i->w, i->h, i->fmt, i->storage,
+                        (i->pool ? NVMTL_FX_POOLED : 0) | (i->placed ? NVMTL_FX_PLACED : 0), t_fx_dying);
+    pthread_mutex_unlock(&g_fx_lock);
+    t_fx_dying = NULL;
+    e->img = *i; memset(i, 0, sizeof *i);
+    pthread_mutex_lock(&g_grace_lock);
+    e->seq = nvmtl_grace_seq_locked();
+    if (g_grace_tail) g_grace_tail->next = e; else g_grace_head = e;
+    g_grace_tail = e; g_grace_n++;
+    pthread_mutex_unlock(&g_grace_lock);
+    return 1;
 }
 static void nvmtl_vk_image_destroy_now(nvk_image *i)
 {

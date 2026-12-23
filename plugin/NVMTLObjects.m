@@ -301,17 +301,31 @@ static inline void nvmtl_resref(id o, int d) {
         static Class BC; if (!BC) BC = [NVMTLBuffer class];
         if (object_getClass(o) != BC) return;
         NVMTLBuffer *b = o;
-        const int v = __atomic_add_fetch(&b->_resRefs, d, __ATOMIC_ACQ_REL);
-        if (d > 0) { __atomic_store_n(&b->_useEp, nvmtl_ep_now(), __ATOMIC_RELEASE); nvmtl_res3_wait_move(&b->_rstate); nvmtl_res3_note_use(b); }
-        else if (v == 0 && __atomic_load_n(&b->_wantOn, __ATOMIC_ACQUIRE)) nvmtl_res2_kick(1);
+        if (d > 0) {
+            while (__atomic_load_n(&b->_rstate, __ATOMIC_ACQUIRE) == 2) sched_yield();
+            __atomic_add_fetch(&b->_resRefs, d, __ATOMIC_ACQ_REL);
+            __atomic_store_n(&b->_useEp, nvmtl_ep_now(), __ATOMIC_RELEASE);
+            nvmtl_res3_wait_move(&b->_rstate);
+            nvmtl_res3_note_use(b);
+        } else {
+            const int v = __atomic_add_fetch(&b->_resRefs, d, __ATOMIC_ACQ_REL);
+            if (v == 0 && __atomic_load_n(&b->_wantOn, __ATOMIC_ACQUIRE)) nvmtl_res2_kick(1);
+        }
         return;
     }
     NVMTLTexture *t = o; if (t->_parent) t = t->_parent;
-    const int v = __atomic_add_fetch(&t->_resRefs, d, __ATOMIC_ACQ_REL);
-    if (d > 0) { if (t->_vramOn) __atomic_store_n(&t->_vramLastUseNs, clock_gettime_nsec_np(CLOCK_UPTIME_RAW), __ATOMIC_RELEASE);
-                 __atomic_store_n(&t->_useEp, nvmtl_ep_now(), __ATOMIC_RELEASE); nvmtl_res3_wait_move(&t->_rstate);
-                 nvmtl_res2_note_use(t); }
-    else if (v == 0 && __atomic_load_n(&t->_wantOn, __ATOMIC_ACQUIRE)) nvmtl_res2_kick(1);
+    if (d > 0) {
+        while (__atomic_load_n(&t->_rstate, __ATOMIC_ACQUIRE) == 2) sched_yield();
+        __atomic_add_fetch(&t->_resRefs, d, __ATOMIC_ACQ_REL);
+        if (__atomic_load_n(&t->_vramOn, __ATOMIC_ACQUIRE))
+            __atomic_store_n(&t->_vramLastUseNs, clock_gettime_nsec_np(CLOCK_UPTIME_RAW), __ATOMIC_RELEASE);
+        __atomic_store_n(&t->_useEp, nvmtl_ep_now(), __ATOMIC_RELEASE);
+        nvmtl_res3_wait_move(&t->_rstate);
+        nvmtl_res2_note_use(t);
+    } else {
+        const int v = __atomic_add_fetch(&t->_resRefs, d, __ATOMIC_ACQ_REL);
+        if (v == 0 && __atomic_load_n(&t->_wantOn, __ATOMIC_ACQUIRE)) nvmtl_res2_kick(1);
+    }
 }
 // RESSET-GUARD-BEGIN
 // Field diagnostic for the -[NVMTLResSet addObject:] crash (objc_msgSend under -[__NSSetM member:], 31 batches): the set
@@ -1548,6 +1562,9 @@ void nvmtl_texture_desc_swizzle(NVMTLTexture *t, MTLTextureDescriptor *d) {
 - (id<MTLHeap>)heap { return _heap ?: _subHeap; }
 - (NSUInteger)heapOffset { return _heapOffset; }
 - (void)dealloc {
+    // a texture view holds its root in _parent and counted itself in the root's _nviews; return that count or the
+    // lease's eligibility check would refuse its root for the rest of the process after a single view was released
+    if (_parent) __atomic_sub_fetch(&_parent->_nviews, 1, __ATOMIC_ACQ_REL);
     // the heap slot goes back to the dummies BEFORE any view or buffer view it names is destroyed, so no slot ever
     // holds the index of a dead view (NVK reissues a destroyed view's descriptor index to the next view created)
     if (_resid) nvmtl_resid_texture_gone(_resid);
@@ -1815,14 +1832,18 @@ static void nvmtl_surface_remark_later(NVMTLTexture *r, uint32_t seed) {
 // private image. The caller has verified no command buffer holds it (_resRefs==0) and the idle timeout passed.
 - (NSUInteger)width  { return MAX(1u, [self nvi]->w >> _baseLevel); }
 - (BOOL)nvmtlRevokeSurfaceVramIfIdle {
-    if (!_vramOn || _parent || _viewParent || !_surf || !_i.img) return NO;
+    // Only a root IOSurface wrapper whose import is a placed alias can be swapped. A view or any extra view, swizzle
+    // or ownership wrapper must keep using the shared image; reject those before touching _rstate.
+    if (!_vramOn || _parent || _viewParent || !_surf || !_i.img || _hasSwz) return NO;
     if (__atomic_load_n(&_nviews, __ATOMIC_ACQUIRE) || _swzView || _sampledDepthView || _tbView || _ownView) return NO;
+    if (_i.vfl || _i.samples > 1 || _i.mtl_type == 4 || _i.mtl_type > 7 || (_i.usage & 0x20u) || _i.sysmem) return NO;
     int z = 0;
     if (!__atomic_compare_exchange_n(&_rstate, &z, 2, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return NO;
     BOOL done = NO;
     @synchronized (self) {
         if (_vramOn && !__atomic_load_n(&_resRefs, __ATOMIC_ACQUIRE) && !_parent && !_viewParent && _surf && _i.img && _i.placed
-            && !__atomic_load_n(&_nviews, __ATOMIC_ACQUIRE) && !_swzView && !_sampledDepthView && !_tbView && !_ownView) {
+            && !__atomic_load_n(&_nviews, __ATOMIC_ACQUIRE) && !_swzView && !_sampledDepthView && !_tbView && !_ownView && !_hasSwz
+            && !_i.vfl && _i.samples <= 1 && _i.mtl_type != 4 && _i.mtl_type <= 7 && !(_i.usage & 0x20u) && !_i.sysmem) {
             @synchronized (nvmtl_surface_sync(self)) {
                 uint32_t seed = 0;
                 if (IOSurfaceLock(_surf, kIOSurfaceLockReadOnly, &seed) == kIOReturnSuccess) {
@@ -1830,19 +1851,32 @@ static void nvmtl_surface_remark_later(NVMTLTexture *r, uint32_t seed) {
                     uint32_t vkf = 0, bpp = 0; int a8 = 0;
                     extern int nvmtl_pixfmt_public(MTLPixelFormat f, uint32_t *vk, uint32_t *bpp, int *a8);
                     nvk_image ni; memset(&ni, 0, sizeof ni);
+                    const uint32_t mips = _i.mips ? _i.mips : 1;
+                    const uint32_t layers = _i.layers ? _i.layers : 1;
                     if (!nvmtl_pixfmt_public(_fmt, &vkf, &bpp, &a8) &&
-                        nvmtl_vk_image_create_typed(_i.w, _i.h, vkf, bpp, a8, 1, _stex ? 1 : 0, 2, 1, &ni) == 0) {
+                        nvmtl_vk_image_create_typed(_i.w, _i.h, vkf, bpp, a8, mips, _stex ? 1 : 0, _i.mtl_type, layers, &ni) == 0) {
                         if (nvmtl_surface_vram_detach(&_vramBuf) >= 0) {
+                            // Swap to the private image, point every bindless slot at its view, then retire the old
+                            // placed alias and imported buffer through NVK's deferred queue. They stay allocated until
+                            // every submit in flight or command buffer already begun at this point has completed.
                             nvk_image old = _i;
+                            nvk_buffer vb = _vramBuf;
+                            const BOOL slot_ok = (_resid & (1ull << 62)) != 0;
+                            const uint32_t slot = (uint32_t)(_resid & 0xffffffffu);
                             _i = ni;
-                            nvmtl_vk_image_destroy_immediate(&old);
-                            nvk_buffer vb = _vramBuf; memset(&_vramBuf, 0, sizeof _vramBuf);
-                            nvmtl_vk_buffer_destroy_immediate(&vb);
+                            memset(&_vramBuf, 0, sizeof _vramBuf);
                             _vramOn = NO; _surfSynced = NO; _surfGen = 0; _surfSeed = 0;
-                            if (_resid & (1ull << 62)) {
-                                const uint32_t slot = (uint32_t)(_resid & 0xffffffffu);
-                                nvmtl_vk_bindless_rewrite(slot, _i.view);
-                                nvmtl_vk_bindless_put_storage(slot, _stex ? [self nvview] : NULL);
+                            if (slot_ok) {
+                                nvmtl_vk_bindless_rewrite(slot, ni.view);
+                                nvmtl_vk_bindless_put_storage(slot, _stex ? ni.view : NULL);
+                            }
+                            if (!nvmtl_vk_image_destroy_leased(&old)) {
+                                static unsigned leakImg; if (leakImg++ < 4)
+                                    nvlog("surfvram lease: OOM retiring the old image; leaking %ux%u instead of freeing early", old.w, old.h);
+                            }
+                            if (!nvmtl_vk_buffer_destroy_leased(&vb)) {
+                                static unsigned leakBuf; if (leakBuf++ < 4)
+                                    nvlog("surfvram lease: OOM retiring the imported buffer; leaking it instead of freeing early");
                             }
                             done = YES;
                             static unsigned said; if (said++ < 16 || said % 256 == 0)
@@ -1852,6 +1886,7 @@ static void nvmtl_surface_remark_later(NVMTLTexture *r, uint32_t seed) {
                             nvmtl_vk_image_destroy_immediate(&ni);
                         }
                     }
+                    if (!done) __atomic_store_n(&_vramLastUseNs, clock_gettime_nsec_np(CLOCK_UPTIME_RAW), __ATOMIC_RELEASE);
                 }
             }
         }

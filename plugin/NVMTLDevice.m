@@ -1739,7 +1739,7 @@ static void nvmtl_sv_tick(void)
     for (id o in all) {
         if (![o isKindOfClass:[NVMTLTexture class]]) continue;
         NVMTLTexture *t = o;
-        if (!t->_vramOn || !lease) continue;
+        if (!__atomic_load_n(&t->_vramOn, __ATOMIC_ACQUIRE) || !lease) continue;
         const uint64_t last = __atomic_load_n(&t->_vramLastUseNs, __ATOMIC_ACQUIRE);
         if (!last || now < last || now - last < idle) continue;
         [t nvmtlRevokeSurfaceVramIfIdle];
@@ -1747,7 +1747,7 @@ static void nvmtl_sv_tick(void)
     int more = 0;
     os_unfair_lock_lock(&gSurfVramLock);
     for (id o in gSurfVramReg)
-        if ([o isKindOfClass:[NVMTLTexture class]] && ((NVMTLTexture *)o)->_vramOn) { more = 1; break; }
+        if ([o isKindOfClass:[NVMTLTexture class]] && __atomic_load_n(&((NVMTLTexture *)o)->_vramOn, __ATOMIC_ACQUIRE)) { more = 1; break; }
     os_unfair_lock_unlock(&gSurfVramLock);
     if (more) nvmtl_sv_arm();
 }
