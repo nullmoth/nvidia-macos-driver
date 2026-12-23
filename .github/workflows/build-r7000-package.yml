@@ -11,11 +11,15 @@ permissions:
 
 jobs:
   package:
-    runs-on: macos-15-intel
+    runs-on: macos-15
     timeout-minutes: 360
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+
+      - name: Ensure Rosetta 2 (x86_64 cross-build tools)
+        if: runner.arch == ARM64
+        run: sudo softwareupdate --install-rosetta --agree-to-license || true
 
       - name: Restore build caches
         uses: actions/cache@v4
@@ -38,7 +42,7 @@ jobs:
 
       - name: Build installer package
         env:
-          JOBS: 4
+          JOBS: 3
           OGKM_CACHE_DIR: ${{ github.workspace }}/.ci-cache
         run: bash build/ci_build_r7000_package.sh .ci-work dist
 
