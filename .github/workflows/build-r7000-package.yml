@@ -1,0 +1,61 @@
+name: Build R7000 driver package
+
+on:
+  push:
+    branches: [feat/r7000-vram-mode6]
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  package:
+    runs-on: macos-15-intel
+    timeout-minutes: 360
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Restore build caches
+        uses: actions/cache@v4
+        with:
+          path: .ci-cache
+          key: r7000-cache-${{ hashFiles('kexts/NVRM/patches/*.patch', 'build/build_rm620.sh', 'build/build_kms620.sh', 'build/build_air_runtime.sh', 'build/air_runtime.exports', 'build/check_air_runtime.py', 'build/ci_build_r7000_package.sh') }}
+
+      - name: Install build tools
+        run: brew install cmake ninja zstd
+
+      - name: Resolve zstd paths
+        run: |
+          ZP="$(brew --prefix zstd)"
+          echo "ZSTD_INCLUDE=$ZP/include" >> "$GITHUB_ENV"
+          if [ -f "$ZP/lib/libzstd.1.dylib" ]; then
+            echo "ZSTD_LIB=$ZP/lib/libzstd.1.dylib" >> "$GITHUB_ENV"
+          else
+            echo "ZSTD_LIB=$ZP/lib/libzstd.dylib" >> "$GITHUB_ENV"
+          fi
+
+      - name: Build installer package
+        env:
+          JOBS: 4
+          OGKM_CACHE_DIR: ${{ github.workspace }}/.ci-cache
+        run: bash build/ci_build_r7000_package.sh .ci-work dist
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: nullmoth-nvidia-3.4.1-r7000
+          path: |
+            dist/nullmoth-nvidia-3.4.1-r7000.tar.gz
+            dist/nullmoth-nvidia-3.4.1-r7000.tar.gz.sha256
+          if-no-files-found: error
+
+      - name: Publish GitHub release (tags)
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="${GITHUB_REF_NAME}"
+          gh release view "$tag" >/dev/null 2>&1 || gh release create "$tag" --title "$tag" --notes "Automated R7000 driver package build from ${GITHUB_SHA}."
+          gh release upload "$tag" dist/nullmoth-nvidia-3.4.1-r7000.tar.gz dist/nullmoth-nvidia-3.4.1-r7000.tar.gz.sha256 --clobber
