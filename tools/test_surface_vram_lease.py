@@ -53,7 +53,7 @@ tick = bounds(dev, 'static void nvmtl_sv_tick(void)\n{')
 check('watcher releases only idle VRAM wrappers and only while the switch is 1',
       'const int lease = nvmtl_surface_lease_on();' in tick and
       'if (!__atomic_load_n(&t->_vramOn, __ATOMIC_ACQUIRE) || !lease) continue;' in tick and
-      'now - last < idle' in tick and '[t nvmtlRevokeSurfaceVramIfIdle]' in tick and
+      'now - last < idle' in tick and '[idleCand[i] nvmtlRevokeSurfaceVramIfIdle]' in tick and
       'nvmtl_surface_vram_idle_ns()' in tick)
 check('VRAM wrappers are registered once with a weak table and last-use time is updated',
       'nvmtl_surface_vram_watch(t);' in dev and 'gSurfVramReg = [NSHashTable weakObjectsHashTable];' in dev and
@@ -151,7 +151,8 @@ check('P4 stats: process-local atomic counters cover attempt/ok/skip/fail, page-
       'nvmtl_sv_stat_pageoff(' in dev and 'nvmtl_sv_stat_retire_leak(' in dev)
 check('P4 stats: syslog summary reports attempt/ok/skip/fail, pageoff, relbytes and audit types/reasons without pointers',
       'syslog(LOG_NOTICE, "NullMoth: surfvram lease stats pid=%d lease=%d ticks=%llu reg=%lu vram=%u idle=%u '
-      'attempt=%llu ok=%llu skip=%llu fail=%llu pageoff=%llu pageoff_fail=%llu relbytes=%llu retire_leak=%llu"' in stats and
+      'revoke=%u batch=%u idle_ms=%llu attempt=%llu ok=%llu skip=%llu fail=%llu pageoff=%llu pageoff_fail=%llu '
+      'relbytes=%llu retire_leak=%llu"' in stats and
       'syslog(LOG_NOTICE, "NullMoth: surfvram lease audit pid=%d types_attempt=[1d:%llu 1da:%llu 2d:%llu 2da:%llu '
       'ms:%llu cube:%llu cubea:%llu 3d:%llu msa:%llu tb:%llu other:%llu] types_import=[' in stats and
       all(x in stats for x in ['types_attempt=[1d:', 'types_import=[1d:', 'skip=[notvram:', 'root:', 'surf:', 'img:',
@@ -159,7 +160,8 @@ check('P4 stats: syslog summary reports attempt/ok/skip/fail, pageoff, relbytes 
                              'fail=[lock:', 'pixfmt:', 'image:']) and
       '%p' not in stats and 'IOSurfaceGetID' not in stats and '&_surf' not in stats)
 check('P4 stats: tick logs on lease transition, first ticks and every 60 ticks, and never logs while lease stays off',
-      'gSvStatTicks' in tick and 'gSvLeaseWasOn' in tick and 'nvmtl_sv_stats_log((unsigned long)all.count, vram, idleN, lease)' in tick and
+      'gSvStatTicks' in tick and 'gSvLeaseWasOn' in tick and
+      'nvmtl_sv_stats_log((unsigned long)all.count, vram, idleN, revokeN, batch, idle_ms, lease)' in tick and
       'lease ? (wasOn != lease || ticks <= 4 || ticks % 60 == 0) : (wasOn != lease)' in tick and
       'nvmtl_sv_stats_log(' in tick and
       'nvmtl_sv_stat_import(t->_i.mtl_type)' in dev)
@@ -181,6 +183,7 @@ def stats_problems(d, o):
     tk = bounds(d, 'static void nvmtl_sv_tick(void)\n{') if 'static void nvmtl_sv_tick(void)\n{' in d else ''
     rv = bounds(o, '- (BOOL)nvmtlRevokeSurfaceVramIfIdle {') if '- (BOOL)nvmtlRevokeSurfaceVramIfIdle {' in o else ''
     if 'attempt=%llu ok=%llu skip=%llu fail=%llu' not in st: p.append('summary counters missing')
+    if 'revoke=%u batch=%u idle_ms=%llu' not in st: p.append('batch/idle summary fields missing')
     if 'types_attempt=' not in st or 'types_import=' not in st or 'skip=[' not in st or 'fail=[' not in st: p.append('audit counters missing')
     if '%p' in st: p.append('pointer format in stats')
     if 'nvmtl_sv_stats_log(' not in tk or 'gSvLeaseWasOn' not in tk: p.append('tick does not log transitions/periodically')
@@ -194,7 +197,7 @@ def stats_problems(d, o):
 
 check('P4 stats: current audit contract passes', stats_problems(dev, obj) == [])
 for label, d, o in [
-    ('without the stats line', dev.replace('nvmtl_sv_stats_log((unsigned long)all.count, vram, idleN, lease)', '0'), obj),
+    ('without the stats line', dev.replace('nvmtl_sv_stats_log((unsigned long)all.count, vram, idleN, revokeN, batch, idle_ms, lease)', '0'), obj),
     ('without attempt counting', dev, obj.replace('nvmtl_sv_stat_attempt(_i.mtl_type);', '')),
     ('without shared-cache skip counting', dev, obj.replace('nvmtl_sv_stat_skip(NVMTL_SV_SKIP_SHARED);', '')),
     ('without image/pixfmt failure counting', dev, obj.replace('nvmtl_sv_stat_fail(pf_ok ? NVMTL_SV_FAIL_IMAGE : NVMTL_SV_FAIL_PIXFMT);', '')),
@@ -237,6 +240,86 @@ check('P4 stats model: ok+skip+fail == attempt for every outcome and released by
 check('P4 stats model: texture type buckets cover 1D..texture-buffer and collapse unknown types to other',
       [type_bucket(i) for i in range(10)] == list(range(10)) and type_bucket(10) == 10 and type_bucket(99) == 10 and
       len(TYPE_NAMES) == 11)
+
+# P4 step 2: per-tick batch/stagger, idle_ms validation and lease=0 poll downclock
+idle_fn = bounds(dev, 'static uint64_t nvmtl_surface_vram_idle_ns(')
+batch_fn = bounds(dev, 'static unsigned nvmtl_surface_vram_batch(')
+arm_fn = bounds(dev, 'static void nvmtl_sv_arm(')
+check('P4 step 2: idle_ms validates and clamps NVMTL_SURF_VRAM_IDLE_MS; batch defaults to 4 and clamps to 1..64',
+      all(x in dev for x in ['NVMTL_SV_IDLE_DEFAULT_MS 4000ull', 'NVMTL_SV_IDLE_MIN_MS     100ull',
+                             'NVMTL_SV_IDLE_MAX_MS     3600000ull', 'NVMTL_SV_BATCH_DEFAULT   4u',
+                             'NVMTL_SV_BATCH_MAX       64u', 'NVMTL_SV_POLL_ON_NS      1000000000ull',
+                             'NVMTL_SV_POLL_OFF_NS     5000000000ull']) and
+      'end && end != e && *end == \'\\0\'' in idle_fn and
+      'if (ms < NVMTL_SV_IDLE_MIN_MS) ms = NVMTL_SV_IDLE_MIN_MS;' in idle_fn and
+      'if (ms > NVMTL_SV_IDLE_MAX_MS) ms = NVMTL_SV_IDLE_MAX_MS;' in idle_fn and
+      'end && end != e && *end == \'\\0\'' in batch_fn and
+      'if (n < 1) n = 1;' in batch_fn and 'if (n > NVMTL_SV_BATCH_MAX) n = NVMTL_SV_BATCH_MAX;' in batch_fn)
+check('P4 step 2: tick sorts idle candidates oldest-first, caps attempts per tick and staggers the rest to later ticks',
+      'NSMutableArray *idleCand' in tick and
+      '[idleCand sortUsingComparator:^NSComparisonResult(id a, id b)' in tick and
+      'la < lb ? NSOrderedAscending' in tick and
+      'const NSUInteger n = idleCand.count < batch ? idleCand.count : (NSUInteger)batch;' in tick and
+      'revokeN = (unsigned)n;' in tick and
+      'for (NSUInteger i = 0; i < n; i++) [idleCand[i] nvmtlRevokeSurfaceVramIfIdle];' in tick)
+check('P4 step 2: lease=0 polls at 5 s and lease=1 at 1 s; watcher uses the cached lease state',
+      'dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)delay_ns)' in arm_fn and
+      'if (more) nvmtl_sv_arm(lease ? NVMTL_SV_POLL_ON_NS : NVMTL_SV_POLL_OFF_NS);' in tick and
+      'nvmtl_sv_arm(atomic_load_explicit(&gSvLeaseWasOn, memory_order_relaxed) ? NVMTL_SV_POLL_ON_NS : NVMTL_SV_POLL_OFF_NS);' in dev and
+      'nvmtl_surface_lease_on()' not in dev[dev.index('static void nvmtl_surface_vram_watch('):
+                                           dev.index('\n}\n', dev.index('static void nvmtl_surface_vram_watch('))])
+check('P4 step 2: skipped/failed idle candidates defer another idle interval so an ineligible old wrapper cannot starve a batch',
+      'static inline void nvmtl_sv_defer_idle(NVMTLTexture *t)' in dev and
+      'if (t) __atomic_store_n(&t->_vramLastUseNs, clock_gettime_nsec_np(CLOCK_UPTIME_RAW), __ATOMIC_RELEASE);' in dev and
+      rev.count('nvmtl_sv_defer_idle(self)') == 13)
+
+def step2_problems(d, o):
+    p = []
+    idf = bounds(d, 'static uint64_t nvmtl_surface_vram_idle_ns(') if 'static uint64_t nvmtl_surface_vram_idle_ns(' in d else ''
+    bf = bounds(d, 'static unsigned nvmtl_surface_vram_batch(') if 'static unsigned nvmtl_surface_vram_batch(' in d else ''
+    tk = bounds(d, 'static void nvmtl_sv_tick(void)\n{') if 'static void nvmtl_sv_tick(void)\n{' in d else ''
+    rv = bounds(o, '- (BOOL)nvmtlRevokeSurfaceVramIfIdle {') if '- (BOOL)nvmtlRevokeSurfaceVramIfIdle {' in o else ''
+    if 'NVMTL_SV_IDLE_MIN_MS' not in idf or 'NVMTL_SV_IDLE_MAX_MS' not in idf: p.append('idle_ms not clamped')
+    if 'NVMTL_SV_BATCH_MAX' not in bf or 'if (n < 1) n = 1;' not in bf: p.append('batch not clamped')
+    if 'sortUsingComparator' not in tk or 'idleCand.count < batch' not in tk: p.append('tick batch/sort missing')
+    if 'NVMTL_SV_POLL_OFF_NS' not in tk or 'NVMTL_SV_POLL_ON_NS' not in tk: p.append('poll intervals missing')
+    if 'nvmtl_sv_defer_idle(self)' not in rv: p.append('skip defer missing')
+    return p
+
+
+check('P4 step 2: current batch/poll contract passes', step2_problems(dev, obj) == [])
+for label, d, o in [
+    ('without idle_ms clamps', dev.replace('if (ms < NVMTL_SV_IDLE_MIN_MS) ms = NVMTL_SV_IDLE_MIN_MS;', '')
+                                  .replace('if (ms > NVMTL_SV_IDLE_MAX_MS) ms = NVMTL_SV_IDLE_MAX_MS;', ''), obj),
+    ('without batch clamps', dev.replace('if (n < 1) n = 1;', '').replace('if (n > NVMTL_SV_BATCH_MAX) n = NVMTL_SV_BATCH_MAX;', ''), obj),
+    ('without per-tick batch cap', dev.replace('const NSUInteger n = idleCand.count < batch ? idleCand.count : (NSUInteger)batch;',
+                                               'const NSUInteger n = idleCand.count;'), obj),
+    ('without oldest-first sorting', dev.replace('[idleCand sortUsingComparator:^NSComparisonResult(id a, id b) {', 'if (0) {'), obj),
+    ('with lease=0 polling at the on interval', dev.replace('if (more) nvmtl_sv_arm(lease ? NVMTL_SV_POLL_ON_NS : NVMTL_SV_POLL_OFF_NS);',
+                                                           'if (more) nvmtl_sv_arm(NVMTL_SV_POLL_ON_NS);'), obj),
+    ('without deferred retry after a skip', dev, obj.replace('nvmtl_sv_defer_idle(self);', '')),
+]:
+    check(f'P4 step 2 control: {label} is rejected', step2_problems(d, o) != [])
+
+def parse_ms(s, default, lo, hi):
+    if s is None or s == '': ms = default
+    else:
+        try: ms = int(s, 10) if s.isdigit() else default
+        except ValueError: ms = default
+    return min(hi, max(lo, ms))
+def poll_ns(lease): return 1000000000 if lease else 5000000000
+def pick_batch(cands, batch):
+    return sorted(cands, key=lambda c: c[0])[:batch]
+check('P4 step 2 model: idle_ms defaults to 4000, rejects junk, and clamps 100..3600000; batch clamps 1..64',
+      parse_ms(None, 4000, 100, 3600000) == 4000 and parse_ms('', 4000, 100, 3600000) == 4000 and
+      parse_ms('junk', 4000, 100, 3600000) == 4000 and parse_ms('500', 4000, 100, 3600000) == 500 and
+      parse_ms('0', 4000, 100, 3600000) == 100 and parse_ms('99', 4000, 100, 3600000) == 100 and
+      parse_ms('999999999', 4000, 100, 3600000) == 3600000 and
+      parse_ms('0', 4, 1, 64) == 1 and parse_ms('4', 4, 1, 64) == 4 and parse_ms('999', 4, 1, 64) == 64)
+check('P4 step 2 model: lease=0 lowers polling to 5 s; oldest idle candidates fill the batch and the rest wait a tick',
+      poll_ns(0) == 5000000000 and poll_ns(1) == 1000000000 and
+      pick_batch([(30, 'c'), (10, 'a'), (20, 'b')], 2) == [(10, 'a'), (20, 'b')] and
+      pick_batch([(10, 'a')], 4) == [(10, 'a')])
 
 print('PASS' if not fails else 'FAILED')
 sys.exit(1 if fails else 0)

@@ -1836,22 +1836,22 @@ static void nvmtl_surface_remark_later(NVMTLTexture *r, uint32_t seed) {
     nvmtl_sv_stat_attempt(_i.mtl_type);
     // Only a root IOSurface wrapper whose import is a placed alias can be swapped. A view or any extra view, swizzle
     // or ownership wrapper must keep using the shared image; reject those before touching _rstate.
-    if (!_vramOn) { nvmtl_sv_stat_skip(NVMTL_SV_SKIP_NOT_VRAM); return NO; }
-    if (_parent || _viewParent) { nvmtl_sv_stat_skip(NVMTL_SV_SKIP_ROOT); return NO; }
-    if (!_surf) { nvmtl_sv_stat_skip(NVMTL_SV_SKIP_SURF); return NO; }
-    if (!_i.img) { nvmtl_sv_stat_skip(NVMTL_SV_SKIP_IMG); return NO; }
-    if (_hasSwz) { nvmtl_sv_stat_skip(NVMTL_SV_SKIP_SWZ); return NO; }
+    if (!_vramOn) { nvmtl_sv_stat_skip(NVMTL_SV_SKIP_NOT_VRAM); nvmtl_sv_defer_idle(self); return NO; }
+    if (_parent || _viewParent) { nvmtl_sv_stat_skip(NVMTL_SV_SKIP_ROOT); nvmtl_sv_defer_idle(self); return NO; }
+    if (!_surf) { nvmtl_sv_stat_skip(NVMTL_SV_SKIP_SURF); nvmtl_sv_defer_idle(self); return NO; }
+    if (!_i.img) { nvmtl_sv_stat_skip(NVMTL_SV_SKIP_IMG); nvmtl_sv_defer_idle(self); return NO; }
+    if (_hasSwz) { nvmtl_sv_stat_skip(NVMTL_SV_SKIP_SWZ); nvmtl_sv_defer_idle(self); return NO; }
     if (__atomic_load_n(&_nviews, __ATOMIC_ACQUIRE) || _swzView || _sampledDepthView || _tbView || _ownView) {
-        nvmtl_sv_stat_skip(NVMTL_SV_SKIP_VIEWS); return NO;
+        nvmtl_sv_stat_skip(NVMTL_SV_SKIP_VIEWS); nvmtl_sv_defer_idle(self); return NO;
     }
     if (_i.vfl || _i.samples > 1 || _i.mtl_type == 4 || _i.mtl_type > 7) {
-        nvmtl_sv_stat_skip(NVMTL_SV_SKIP_TYPE); return NO;
+        nvmtl_sv_stat_skip(NVMTL_SV_SKIP_TYPE); nvmtl_sv_defer_idle(self); return NO;
     }
-    if (_i.usage & 0x20u) { nvmtl_sv_stat_skip(NVMTL_SV_SKIP_USAGE); return NO; }
-    if (_i.sysmem) { nvmtl_sv_stat_skip(NVMTL_SV_SKIP_SYSMEM); return NO; }
+    if (_i.usage & 0x20u) { nvmtl_sv_stat_skip(NVMTL_SV_SKIP_USAGE); nvmtl_sv_defer_idle(self); return NO; }
+    if (_i.sysmem) { nvmtl_sv_stat_skip(NVMTL_SV_SKIP_SYSMEM); nvmtl_sv_defer_idle(self); return NO; }
     int z = 0;
     if (!__atomic_compare_exchange_n(&_rstate, &z, 2, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
-        nvmtl_sv_stat_skip(NVMTL_SV_SKIP_BUSY); return NO;
+        nvmtl_sv_stat_skip(NVMTL_SV_SKIP_BUSY); nvmtl_sv_defer_idle(self); return NO;
     }
     BOOL done = NO;
     @synchronized (self) {
@@ -1902,14 +1902,16 @@ static void nvmtl_surface_remark_later(NVMTLTexture *r, uint32_t seed) {
                     } else {
                         nvmtl_sv_stat_fail(pf_ok ? NVMTL_SV_FAIL_IMAGE : NVMTL_SV_FAIL_PIXFMT);
                     }
-                    if (!done) __atomic_store_n(&_vramLastUseNs, clock_gettime_nsec_np(CLOCK_UPTIME_RAW), __ATOMIC_RELEASE);
+                    if (!done) nvmtl_sv_defer_idle(self);
                 } else {
                     nvmtl_sv_stat_pageoff(0);
                     nvmtl_sv_stat_fail(NVMTL_SV_FAIL_LOCK);
+                    nvmtl_sv_defer_idle(self);
                 }
             }
         } else {
             nvmtl_sv_stat_skip(!_i.placed ? NVMTL_SV_SKIP_UNPLACED : NVMTL_SV_SKIP_RECHECK);
+            nvmtl_sv_defer_idle(self);
         }
     }
     __atomic_store_n(&_rstate, 0, __ATOMIC_RELEASE);
