@@ -1706,6 +1706,8 @@ static _Atomic unsigned long long gSvStatPageoff, gSvStatPageoffFail, gSvStatRel
 static _Atomic unsigned long long gSvStatAttemptTypes[11], gSvStatImportTypes[11];
 static _Atomic unsigned long long gSvStatSkip[NVMTL_SV_SKIP_N], gSvStatFail[NVMTL_SV_FAIL_N];
 static _Atomic int gSvLeaseWasOn;
+static _Atomic int gSvPressureHigh, gSvStatPressure, gSvStatPressureState;
+static _Atomic unsigned long long gSvStatPressureBlocks;
 static unsigned nvmtl_sv_type_bucket(uint32_t t) { return t < 10 ? t : 10; }
 static void nvmtl_sv_stat_attempt(uint32_t mtl_type)
 {
@@ -1740,8 +1742,10 @@ static unsigned long long nvmtl_sv_stat_load(const _Atomic unsigned long long *p
 static void nvmtl_sv_stats_log(unsigned long reg, unsigned vram, unsigned idle, unsigned revoke, unsigned batch, uint64_t idle_ms, int lease)
 {
     const unsigned long long ticks = nvmtl_sv_stat_load(&gSvStatTicks);
-    syslog(LOG_NOTICE, "NullMoth: surfvram lease stats pid=%d lease=%d ticks=%llu reg=%lu vram=%u idle=%u revoke=%u batch=%u idle_ms=%llu attempt=%llu ok=%llu skip=%llu fail=%llu pageoff=%llu pageoff_fail=%llu relbytes=%llu retire_leak=%llu",
-           (int)getpid(), lease, ticks, reg, vram, idle, revoke, batch, (unsigned long long)idle_ms,
+    const int pressure = atomic_load_explicit(&gSvStatPressure, memory_order_relaxed);
+    const int pstate = atomic_load_explicit(&gSvStatPressureState, memory_order_relaxed);
+    syslog(LOG_NOTICE, "NullMoth: surfvram lease stats pid=%d lease=%d pressure=%d pstate=%d pblocks=%llu ticks=%llu reg=%lu vram=%u idle=%u revoke=%u batch=%u idle_ms=%llu attempt=%llu ok=%llu skip=%llu fail=%llu pageoff=%llu pageoff_fail=%llu relbytes=%llu retire_leak=%llu",
+           (int)getpid(), lease, pressure, pstate, nvmtl_sv_stat_load(&gSvStatPressureBlocks), ticks, reg, vram, idle, revoke, batch, (unsigned long long)idle_ms,
            nvmtl_sv_stat_load(&gSvStatAttempt), nvmtl_sv_stat_load(&gSvStatOk), nvmtl_sv_stat_load(&gSvStatSkipTotal),
            nvmtl_sv_stat_load(&gSvStatFailTotal), nvmtl_sv_stat_load(&gSvStatPageoff), nvmtl_sv_stat_load(&gSvStatPageoffFail),
            nvmtl_sv_stat_load(&gSvStatRelBytes), nvmtl_sv_stat_load(&gSvStatRetireLeak));
@@ -1767,6 +1771,39 @@ static int nvmtl_surface_lease_on(void)
     int v = 0; size_t n = sizeof v;
     if (sysctlbyname("debug.nvaccel_vm_surface_lease", &v, &n, NULL, 0) != 0) return 0;
     return v != 0;
+}
+static int nvmtl_sv_sysctl_int(const char *name, int def)
+{
+    int v = 0; size_t n = sizeof v;
+    if (sysctlbyname(name, &v, &n, NULL, 0) != 0 || n != sizeof v) return def;
+    return v;
+}
+// P4 pressure gate: lease conversion is allowed only while NVRMFB's read-only pressure is at/above the high watermark,
+// with low-watermark hysteresis. A missing pressure signal (older NVRMFB) keeps the pre-P4 unconditional behaviour so
+// surface_lease=1 remains backwards compatible. Default surface_lease=0 never calls this.
+static int nvmtl_sv_pressure_allow(void)
+{
+    int pressure = 0; size_t n = sizeof pressure;
+    if (sysctlbyname("debug.nvrmfb_vram_pressure", &pressure, &n, NULL, 0) != 0 || n != sizeof pressure) {
+        atomic_store_explicit(&gSvStatPressure, -1, memory_order_relaxed);
+        atomic_store_explicit(&gSvStatPressureState, 1, memory_order_relaxed);
+        return 1;
+    }
+    if (pressure < 0) pressure = 0;
+    if (pressure > 100) pressure = 100;
+    int high = nvmtl_sv_sysctl_int("debug.nvrmfb_vram_pressure_high_pct", 75);
+    int low = nvmtl_sv_sysctl_int("debug.nvrmfb_vram_pressure_low_pct", 60);
+    if (high < 1) high = 1;
+    if (high > 100) high = 100;
+    if (low < 0) low = 0;
+    if (low >= high) low = high - 1;
+    int state = atomic_load_explicit(&gSvPressureHigh, memory_order_relaxed);
+    if (pressure >= high) state = 1;
+    else if (pressure <= low) state = 0;
+    atomic_store_explicit(&gSvPressureHigh, state, memory_order_relaxed);
+    atomic_store_explicit(&gSvStatPressure, pressure, memory_order_relaxed);
+    atomic_store_explicit(&gSvStatPressureState, state, memory_order_relaxed);
+    return state;
 }
 // P4 step 2: bound lease work per tick and lower polling while the lease switch is off. A skipped wrapper waits another
 // idle interval before it is tried again, so an old permanently ineligible wrapper cannot hold every batch slot.
@@ -1841,6 +1878,13 @@ static void nvmtl_sv_tick(void)
     os_unfair_lock_unlock(&gSurfVramLock);
     if (!all.count) return;
     const int lease = nvmtl_surface_lease_on();
+    const int pressureOk = lease ? nvmtl_sv_pressure_allow() : 0;
+    if (!lease) {
+        atomic_store_explicit(&gSvStatPressure, -1, memory_order_relaxed);
+        atomic_store_explicit(&gSvStatPressureState, 0, memory_order_relaxed);
+    } else if (!pressureOk) {
+        atomic_fetch_add_explicit(&gSvStatPressureBlocks, 1, memory_order_relaxed);
+    }
     const uint64_t idle = nvmtl_surface_vram_idle_ns();
     const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
     unsigned vram = 0, idleN = 0, revokeN = 0;
@@ -1849,7 +1893,7 @@ static void nvmtl_sv_tick(void)
         if (![o isKindOfClass:[NVMTLTexture class]]) continue;
         NVMTLTexture *t = o;
         if (__atomic_load_n(&t->_vramOn, __ATOMIC_ACQUIRE)) vram++;
-        if (!__atomic_load_n(&t->_vramOn, __ATOMIC_ACQUIRE) || !lease) continue;
+        if (!__atomic_load_n(&t->_vramOn, __ATOMIC_ACQUIRE) || !lease || !pressureOk) continue;
         const uint64_t last = __atomic_load_n(&t->_vramLastUseNs, __ATOMIC_ACQUIRE);
         if (!last || now < last || now - last < idle) continue;
         if (!idleCand) idleCand = [NSMutableArray array];

@@ -50,9 +50,10 @@ check('plugin polls debug.nvaccel_vm_surface_lease and treats a missing switch a
       'sysctlbyname("debug.nvaccel_vm_surface_lease", &v, &n, NULL, 0)' in lease_on and
       'return 0;' in lease_on and 'return v != 0;' in lease_on)
 tick = bounds(dev, 'static void nvmtl_sv_tick(void)\n{')
-check('watcher releases only idle VRAM wrappers and only while the switch is 1',
+check('watcher releases only idle VRAM wrappers and only while the switch is 1 and pressure allows',
       'const int lease = nvmtl_surface_lease_on();' in tick and
-      'if (!__atomic_load_n(&t->_vramOn, __ATOMIC_ACQUIRE) || !lease) continue;' in tick and
+      'const int pressureOk = lease ? nvmtl_sv_pressure_allow() : 0;' in tick and
+      'if (!__atomic_load_n(&t->_vramOn, __ATOMIC_ACQUIRE) || !lease || !pressureOk) continue;' in tick and
       'now - last < idle' in tick and '[idleCand[i] nvmtlRevokeSurfaceVramIfIdle]' in tick and
       'nvmtl_surface_vram_idle_ns()' in tick)
 check('VRAM wrappers are registered once with a weak table and last-use time is updated',
@@ -150,7 +151,8 @@ check('P4 stats: process-local atomic counters cover attempt/ok/skip/fail, page-
       'nvmtl_sv_stat_ok(' in dev and 'nvmtl_sv_stat_skip(' in dev and 'nvmtl_sv_stat_fail(' in dev and
       'nvmtl_sv_stat_pageoff(' in dev and 'nvmtl_sv_stat_retire_leak(' in dev)
 check('P4 stats: syslog summary reports attempt/ok/skip/fail, pageoff, relbytes and audit types/reasons without pointers',
-      'syslog(LOG_NOTICE, "NullMoth: surfvram lease stats pid=%d lease=%d ticks=%llu reg=%lu vram=%u idle=%u '
+      'syslog(LOG_NOTICE, "NullMoth: surfvram lease stats pid=%d lease=%d pressure=%d pstate=%d pblocks=%llu '
+      'ticks=%llu reg=%lu vram=%u idle=%u '
       'revoke=%u batch=%u idle_ms=%llu attempt=%llu ok=%llu skip=%llu fail=%llu pageoff=%llu pageoff_fail=%llu '
       'relbytes=%llu retire_leak=%llu"' in stats and
       'syslog(LOG_NOTICE, "NullMoth: surfvram lease audit pid=%d types_attempt=[1d:%llu 1da:%llu 2d:%llu 2da:%llu '
@@ -184,6 +186,7 @@ def stats_problems(d, o):
     rv = bounds(o, '- (BOOL)nvmtlRevokeSurfaceVramIfIdle {') if '- (BOOL)nvmtlRevokeSurfaceVramIfIdle {' in o else ''
     if 'attempt=%llu ok=%llu skip=%llu fail=%llu' not in st: p.append('summary counters missing')
     if 'revoke=%u batch=%u idle_ms=%llu' not in st: p.append('batch/idle summary fields missing')
+    if 'pressure=%d pstate=%d pblocks=%llu' not in st: p.append('pressure summary fields missing')
     if 'types_attempt=' not in st or 'types_import=' not in st or 'skip=[' not in st or 'fail=[' not in st: p.append('audit counters missing')
     if '%p' in st: p.append('pointer format in stats')
     if 'nvmtl_sv_stats_log(' not in tk or 'gSvLeaseWasOn' not in tk: p.append('tick does not log transitions/periodically')

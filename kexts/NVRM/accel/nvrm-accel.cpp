@@ -156,6 +156,13 @@ static int gNvVmReclaimBacking = 0;
 // Phase 3C12: root-only opt-in for the Metal plugin's idle surface-VRAM import release (the plugin polls this sysctl
 // and, while 1, drops idle surface imports back to private images so NVAccel can release the backing). Default 0 = off.
 static int gNvVmSurfaceLease = 0;
+// P4: opt-in automatic idle backing release under VRAM pressure (default 0 = off). Works with surface_lease=1; the
+// pressure/high/low watermarks come from NVRMFB's read-only nvVramPressure query. Hysteresis keeps the loop from
+// flipping between release and shared state at the threshold; the existing 5 s idle threshold and all release guards
+// (RM refs, pending marks, scanout, GPU mapping, busy family) stay in nvVmReclaimIdleBackings.
+static int gNvVmAutoRelease = 0;
+static volatile SInt32 gNvVmAutoReleaseHigh = 0;
+static volatile SInt64 gCntVmAutoReleasePasses, gCntVmAutoReleaseState;
 // Legacy submitSwapCopy flips hand a VM's KAPI memory directly to KMS (nvAccelFlipTo) without the display-pipe
 // zero-copy path (gIopFlip). Track the VM currently scanned out that way so idle backing release skips it; the pointer
 // is only compared (never dereferenced) by reclaim, and is cleared when another flip takes over, on display home, or in
@@ -527,6 +534,7 @@ public:
     NVRMUtilization     fUtil = {};
     uint64_t            fUtilUpdated = 0;
     bool                fUtilValid = false;
+    uint64_t            fAutoReleaseLastAbs = 0;
     IONotifier *fFBNote = nullptr;
     IONotifier *fIntelNote = nullptr;
     IONotifier *fGopNote = nullptr;     // NMGopFB: an AMD integrated GPU's panel, published as head 4 with the hybrid switch on
@@ -1214,6 +1222,9 @@ public:
     }
 
     void stopUtilization() {
+        __atomic_store_n(&gNvVmAutoReleaseHigh, 0, __ATOMIC_RELEASE);
+        gCntVmAutoReleaseState = 0;
+        fAutoReleaseLastAbs = 0;
         if (fUtilTimer) {
             fUtilTimer->cancelTimeout();
             // Removing the source takes the loop gate, so an in-flight RM query finishes
@@ -1277,6 +1288,52 @@ public:
             fUtilValid = false;
         }
         IOLockUnlock(fUtilLock);
+        autoReleaseTick();
+    }
+
+    // P4 auto release: every 5 s while debug.nvaccel_vm_auto_release=1 and surface_lease=1, query NVRMFB pressure and
+    // release idle surface backings when pressure crosses the high watermark; resume shared state at the low watermark.
+    // Default off: one atomic read and return. Never holds fUtilLock across reclaim; reclaim uses its own op/map locks
+    // and try-locks the accelerator family per candidate, exactly like the manual release_idle sysctl.
+    void autoReleaseTick() {
+        if (!__atomic_load_n(&gNvVmAutoRelease, __ATOMIC_ACQUIRE) ||
+            !__atomic_load_n(&gNvVmSurfaceLease, __ATOMIC_ACQUIRE)) {
+            __atomic_store_n(&gNvVmAutoReleaseHigh, 0, __ATOMIC_RELEASE);
+            gCntVmAutoReleaseState = 0;
+            return;
+        }
+        const uint64_t now = mach_absolute_time();
+        if (fAutoReleaseLastAbs) {
+            uint64_t ns = 0;
+            absolutetime_to_nanoseconds(now - fAutoReleaseLastAbs, &ns);
+            if (ns < 5000ull * 1000000ull) return;
+        }
+        fAutoReleaseLastAbs = now;
+        if (!fFB) return;
+        struct NVRMVramPressure pr;
+        bzero(&pr, sizeof pr);
+        pr.version = NVRM_VRAM_PRESSURE_ABI_VERSION;
+        const OSSymbol *sym = OSSymbol::withCStringNoCopy(NVRM_VRAM_FN_PRESSURE);
+        if (!sym) return;
+        const IOReturn r = fFB->callPlatformFunction(sym, false, &pr, nullptr, nullptr, nullptr);
+        sym->release();
+        if (r != kIOReturnSuccess || pr.version != NVRM_VRAM_PRESSURE_ABI_VERSION) return;
+        const unsigned high = pr.highPct ? pr.highPct : 75u;
+        const unsigned low = pr.lowPct < high ? pr.lowPct : (high ? high - 1u : 0u);
+        int state = __atomic_load_n(&gNvVmAutoReleaseHigh, __ATOMIC_ACQUIRE);
+        if (pr.pressure >= high) state = 1;
+        else if (pr.pressure <= low) state = 0;
+        __atomic_store_n(&gNvVmAutoReleaseHigh, state, __ATOMIC_RELEASE);
+        gCntVmAutoReleaseState = state;
+        if (!state) return;
+        OSAddAtomic64(1, &gCntVmAutoReleasePasses);
+        const unsigned long long freed = nvVmReclaimIdleBackings(nullptr, "auto", false);
+        if (freed) {
+            static unsigned nAuto;
+            if (nAuto++ < 8 || (nAuto & 63) == 0)
+                ALOG("auto release: freed %llu bytes (pressure %u%% high %u%% low %u%%)",
+                     freed, pr.pressure, high, low);
+        }
     }
 
     // Read-copy-modify-write: the family keeps 70-odd keys in this dictionary and replaces it
@@ -2156,6 +2213,10 @@ SYSCTL_INT(_debug, OID_AUTO, nvaccel_vm_reclaim_backing, CTLFLAG_RW | CTLFLAG_LO
            "Phase 3B-2: 1 = when a new VIDMEM grant is refused, release idle surface backings (no RM refs/pending) and retry (default 0 = off)");
 SYSCTL_INT(_debug, OID_AUTO, nvaccel_vm_surface_lease, CTLFLAG_RW | CTLFLAG_LOCKED, &gNvVmSurfaceLease, 0,
            "Phase 3C12: 1 = allow the Metal plugin to drop idle surface VRAM imports so idle backings can be released (default 0 = off)");
+SYSCTL_INT(_debug, OID_AUTO, nvaccel_vm_auto_release, CTLFLAG_RW | CTLFLAG_LOCKED, &gNvVmAutoRelease, 0,
+           "P4: 1 = with surface_lease=1, release idle surface backings when NVRMFB VRAM pressure is above its high watermark (default 0 = off)");
+NVACCEL_CNT(nvaccel_vm_auto_release_passes, gCntVmAutoReleasePasses, "P4 auto release passes run while pressure was high");
+NVACCEL_CNT(nvaccel_vm_auto_release_state, gCntVmAutoReleaseState, "P4 auto release pressure hysteresis state (0 low, 1 high)");
 static int nvaccel_vm_release_idle_sysctl SYSCTL_HANDLER_ARGS
 {
     int v = (int)gLastReleaseCount;
@@ -2482,6 +2543,9 @@ static void nvaccelInstallSysctl(void)
     sysctl_register_oid(&sysctl__debug_nvaccel_vm_lazy_bar1);  sysctl_register_oid(&sysctl__debug_nvaccel_vm_unmap_idle);
     sysctl_register_oid(&sysctl__debug_nvaccel_vm_reclaim_backing); sysctl_register_oid(&sysctl__debug_nvaccel_vm_release_idle);
     sysctl_register_oid(&sysctl__debug_nvaccel_vm_surface_lease);
+    sysctl_register_oid(&sysctl__debug_nvaccel_vm_auto_release);
+    sysctl_register_oid(&sysctl__debug_nvaccel_vm_auto_release_passes);
+    sysctl_register_oid(&sysctl__debug_nvaccel_vm_auto_release_state);
     sysctl_register_oid(&sysctl__debug_nvaccel_vm_released);      sysctl_register_oid(&sysctl__debug_nvaccel_vm_released_bytes);
     sysctl_register_oid(&sysctl__debug_nvaccel_vm_release_idle_bytes);
     sysctl_register_oid(&sysctl__debug_nvaccel_vm_release_skipped_refs);

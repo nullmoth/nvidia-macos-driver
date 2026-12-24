@@ -919,6 +919,7 @@ public:
     bool     vramProbeCe();
     bool     vramCeZero(unsigned long long bytes, struct NvKmsKapiDevice *dev, struct NvKmsKapiMemory *mem);
     void     vramTableWatch();
+    void     fillVramPressure(struct NVRMVramPressure *p);
     uint32_t fVramGrantLogged = 0;
     uint32_t fVramGrants = 0;
     IOReturn getAttribute(IOSelect attribute, uintptr_t *value) override;
@@ -4840,6 +4841,11 @@ bool NVRMNVDAFramebuffer::verifyAperture(NvU64 phys, const char *label)
 
 static volatile SInt64 gVramMappedBytes = 0;
 static volatile SInt64 gVramUnmappedBytes = 0;
+// P4 pressure watermarks: percentages of total VRAM (live backing bytes) and BAR1 budget occupancy. Root-only writable
+// for A/B tuning; default 75/60 gives hysteresis so idle backings are only released above the high mark and resume
+// staying shared once pressure falls to the low mark. 0 disables neither; consumers clamp invalid values.
+static int gVramPressureHighPct = 75;
+static int gVramPressureLowPct = 60;
 // Phase 3A generic soft watermark (debug.nvrmfb_vram_soft_reserve_bytes, default 0 = old behaviour): bytes kept free
 // inside the BAR1 surface budget so new grants fall back to the existing host/copy path before the aperture runs out.
 // Configurable at run time (sudo sysctl -w debug.nvrmfb_vram_soft_reserve_bytes=<bytes>) without touching EFI/boot-args.
@@ -4909,6 +4915,74 @@ SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_vram_refused_budget, CTLFLAG_RD | CTLFLAG_L
 SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_vram_refused_frag, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gCntRefusedFrag, "grants refused: free bytes but no hole fits");
 SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_vram_refused_rm, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gCntRefusedRm, "grants refused: a hole fits, RM mapping failed");
 static volatile SInt64 gVramBudgetBytes = 0;
+// P4 read-only pressure signal shared by the NVRMFB sysctls (user-space plugin) and nvVramPressure (NVAccel auto
+// release). liveBytes counts live VIDMEM grants (mapped + unmapped, including the 3C8 initially-unmapped grants);
+// totalBytes comes from NVRM's VRAM,totalsize PCI property when present. pressure is the larger of live/total VRAM
+// and BAR1 budget occupancy (mapped + parked), so a card with deferred mappings still reflects real backing growth.
+void NVRMNVDAFramebuffer::fillVramPressure(struct NVRMVramPressure *p)
+{
+    if (!p) return;
+    const unsigned long long mapped = gVramMappedBytes > 0 ? (unsigned long long)gVramMappedBytes : 0ull;
+    const unsigned long long unmapped = gVramUnmappedBytes > 0 ? (unsigned long long)gVramUnmappedBytes : 0ull;
+    const unsigned long long parked = gVramParkedBytes > 0 ? (unsigned long long)gVramParkedBytes : 0ull;
+    const unsigned long long live = mapped + unmapped;
+    unsigned long long total = 0;
+    if (IOService *nub = pciNub()) total = propU64(nub, "VRAM,totalsize");
+    unsigned long long budget = gVramBudgetBytes > 0 ? (unsigned long long)gVramBudgetBytes : 0ull;
+    if (!budget) budget = nvrmSurfaceBudget(fBarLen, gVramDisplayBytes);
+    const unsigned int livePct = total ? (unsigned int)((live * 100ull) / total) : 0u;
+    const unsigned int bar1Pct = budget ? (unsigned int)(((mapped + parked) * 100ull) / budget) : 0u;
+    unsigned int pressure = livePct > bar1Pct ? livePct : bar1Pct;
+    if (pressure > 100u) pressure = 100u;
+    int high = gVramPressureHighPct;
+    if (high < 1) high = 1;
+    if (high > 100) high = 100;
+    int low = gVramPressureLowPct;
+    if (low < 0) low = 0;
+    if (low >= high) low = high - 1;
+    p->version = NVRM_VRAM_PRESSURE_ABI_VERSION;
+    p->pressure = pressure;
+    p->highPct = (unsigned int)high;
+    p->lowPct = (unsigned int)low;
+    p->liveBytes = live;
+    p->unmappedBytes = unmapped;
+    p->totalBytes = total;
+    p->budgetBytes = budget;
+    p->mappedBytes = mapped;
+    p->parkedBytes = parked;
+}
+static int nvrmfb_vram_pressure_sysctl SYSCTL_HANDLER_ARGS
+{
+    struct NVRMVramPressure pr = {};
+    if (gFB) gFB->fillVramPressure(&pr);
+    int v = (int)pr.pressure;
+    return sysctl_handle_int(oidp, &v, 0, req);
+}
+static int nvrmfb_vram_live_bytes_sysctl SYSCTL_HANDLER_ARGS
+{
+    struct NVRMVramPressure pr = {};
+    if (gFB) gFB->fillVramPressure(&pr);
+    SInt64 v = (SInt64)pr.liveBytes;
+    return sysctl_handle_quad(oidp, &v, 0, req);
+}
+static int nvrmfb_vram_total_bytes_sysctl SYSCTL_HANDLER_ARGS
+{
+    struct NVRMVramPressure pr = {};
+    if (gFB) gFB->fillVramPressure(&pr);
+    SInt64 v = (SInt64)pr.totalBytes;
+    return sysctl_handle_quad(oidp, &v, 0, req);
+}
+SYSCTL_PROC(_debug, OID_AUTO, nvrmfb_vram_pressure, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0,
+            nvrmfb_vram_pressure_sysctl, "I",
+            "P4 read-only VRAM pressure 0..100: max(live VIDMEM grant bytes / total VRAM, BAR1 budget occupancy)");
+SYSCTL_PROC(_debug, OID_AUTO, nvrmfb_vram_live_bytes, CTLTYPE_QUAD | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0,
+            nvrmfb_vram_live_bytes_sysctl, "Q", "P4 read-only live VIDMEM grant bytes (mapped + unmapped)");
+SYSCTL_PROC(_debug, OID_AUTO, nvrmfb_vram_total_bytes, CTLTYPE_QUAD | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0,
+            nvrmfb_vram_total_bytes_sysctl, "Q", "P4 read-only total VRAM bytes from VRAM,totalsize (0 when unknown)");
+SYSCTL_INT(_debug, OID_AUTO, nvrmfb_vram_pressure_high_pct, CTLFLAG_RW | CTLFLAG_LOCKED, &gVramPressureHighPct, 0,
+           "P4 pressure high watermark percentage (default 75; clamped 1..100)");
+SYSCTL_INT(_debug, OID_AUTO, nvrmfb_vram_pressure_low_pct, CTLFLAG_RW | CTLFLAG_LOCKED, &gVramPressureLowPct, 0,
+           "P4 pressure low watermark percentage (default 60; clamped 0..high-1)");
 SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_vram_budget_bytes, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gVramBudgetBytes, "the BAR1 grant budget in force");
 SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_vram_mapped_bytes,  CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gVramMappedBytes,  "the BAR1 budget counter, live");
 SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_vram_unmapped_bytes, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gVramUnmappedBytes, "live grant bytes whose kernel BAR1 mapping is currently removed (handle/VRAM object still alive)");
@@ -5081,6 +5155,9 @@ static void nvrmfbInstallSysctl(void)
     sysctl_register_oid(&sysctl__debug_nvrmfb_vram_refused_rm);
     sysctl_register_oid(&sysctl__debug_nvrmfb_vram_mapped_bytes); sysctl_register_oid(&sysctl__debug_nvrmfb_vram_parked_bytes);
     sysctl_register_oid(&sysctl__debug_nvrmfb_vram_unmapped_bytes);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_vram_pressure); sysctl_register_oid(&sysctl__debug_nvrmfb_vram_live_bytes);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_vram_total_bytes);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_vram_pressure_high_pct); sysctl_register_oid(&sysctl__debug_nvrmfb_vram_pressure_low_pct);
     sysctl_register_oid(&sysctl__debug_nvrmfb_vram_maps); sysctl_register_oid(&sysctl__debug_nvrmfb_vram_map_fail);
     sysctl_register_oid(&sysctl__debug_nvrmfb_vram_unmaps); sysctl_register_oid(&sysctl__debug_nvrmfb_vram_unmap_bytes);
     sysctl_register_oid(&sysctl__debug_nvrmfb_vram_insert_fail); sysctl_register_oid(&sysctl__debug_nvrmfb_vram_table_used);
@@ -5924,6 +6001,12 @@ bool NVRMNVDAFramebuffer::vramProbeCe()
 IOReturn NVRMNVDAFramebuffer::callPlatformFunction(const OSSymbol *functionName, bool waitForFunction,
                                                void *param1, void *param2, void *param3, void *param4)
 {
+    if (functionName && functionName->isEqualTo(NVRM_VRAM_FN_PRESSURE)) {
+        struct NVRMVramPressure *p = (struct NVRMVramPressure *)param1;
+        if (!p || p->version != NVRM_VRAM_PRESSURE_ABI_VERSION) return kIOReturnBadArgument;
+        fillVramPressure(p);
+        return kIOReturnSuccess;
+    }
     bool isAlloc = functionName && functionName->isEqualTo(NVRM_VRAM_FN_ALLOC);
     bool isFree  = functionName && functionName->isEqualTo(NVRM_VRAM_FN_FREE);
     bool isMap   = functionName && functionName->isEqualTo(NVRM_VRAM_FN_MAP);

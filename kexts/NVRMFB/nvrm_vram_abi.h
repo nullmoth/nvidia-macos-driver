@@ -31,6 +31,23 @@
 #define NVRM_VRAM_REQ_DEFER_MAP 0x4u
 
 #define NVRM_VRAM_FN_SCANOUT  "nvScanoutInfo"
+// P4: read-only pressure/watermark query from NVRMFB. The user-space plugin reads the debug.nvrmfb_vram_pressure*
+// sysctls; NVAccel's auto-release loop calls this platform function to get the same pressure and thresholds without
+// duplicating the accounting. Adding this function does not change the layout or version of NVRMVramRequest.
+#define NVRM_VRAM_FN_PRESSURE "nvVramPressure"
+#define NVRM_VRAM_PRESSURE_ABI_VERSION 1u
+struct NVRMVramPressure {
+    unsigned int       version;
+    unsigned int       pressure;      // 0..100: max(live VIDMEM bytes / total VRAM, BAR1 budget occupancy)
+    unsigned int       highPct;       // high watermark percentage, clamped 1..100
+    unsigned int       lowPct;        // low watermark percentage, clamped 0..highPct-1
+    unsigned long long liveBytes;     // live VIDMEM grant bytes (mapped + unmapped)
+    unsigned long long unmappedBytes; // live VIDMEM grant bytes without a kernel BAR1 mapping
+    unsigned long long totalBytes;    // total VRAM bytes when known, else 0
+    unsigned long long budgetBytes;   // BAR1 grant budget bytes in force
+    unsigned long long mappedBytes;   // live BAR1-mapped grant bytes
+    unsigned long long parkedBytes;   // parked BAR1 bytes
+};
 // Reply flag of nvScanoutInfo (NVRMVramRequest::flags): the scanout is 30-bit X2B10G10R10, not 8-bit X8R8G8B8. A framebuffer that
 // never sets it leaves the 8-bit layout, which is what every accelerator assumed before.
 #define NVRM_VRAM_SCANOUT_30BIT 0x1u
