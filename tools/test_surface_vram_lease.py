@@ -114,6 +114,8 @@ def lease_problems(d, o):
     if 'nvmtl_vk_image_create_typed(_i.w, _i.h, vkf, bpp, a8, mips, _stex ? 1 : 0, _i.mtl_type, layers, &ni)' not in o:
         p.append('private image attributes not preserved')
     if '_vramOn = NO; _surfSynced = NO;' not in o: p.append('state not switched to private')
+    rv = bounds(o, '- (BOOL)nvmtlRevokeSurfaceVramIfIdle {')
+    if 'if (_i.vfl' in rv or '&& !_i.vfl' in rv: p.append('vfl guard rejects family VRAM alias format lists')
     return p
 
 
@@ -126,6 +128,8 @@ for label, d, o in [
     ('with the buffer freed before the placed image', dev, obj.replace('nvmtl_vk_lease_retire(&old, &vb)', 'nvmtl_vk_image_destroy_immediate(&old); nvmtl_vk_buffer_destroy_immediate(&vb)')),
     ('without rewriting the bindless slot first', dev, obj.replace('nvmtl_vk_bindless_rewrite(slot, ni.view)', 'nvmtl_vk_bindless_rewrite(slot, old.view)')),
     ('without preserving the image attributes', dev, obj.replace('a8, mips, _stex ? 1 : 0, _i.mtl_type, layers, &ni)', 'a8, 1, _stex ? 1 : 0, 2, 1, &ni)')),
+    ('with the vfl format-list guard reintroduced (lease skip=type bug)', dev,
+     obj.replace('if (_i.samples > 1 || _i.mtl_type == 4', 'if (_i.vfl || _i.samples > 1 || _i.mtl_type == 4', 1)),
 ]:
     check(f'control: {label} is rejected', lease_problems(d, o) != [])
 
@@ -168,6 +172,7 @@ check('P4 stats: tick logs on lease transition, first ticks and every 60 ticks, 
       'nvmtl_sv_stats_log(' in tick and
       'nvmtl_sv_stat_import(t->_i.mtl_type)' in dev)
 check('P4 stats: every revocation path records one attempt and one outcome; page-off and released bytes are counted',
+      'if (_i.vfl' not in rev and '&& !_i.vfl' not in rev and
       rev.count('nvmtl_sv_stat_attempt(_i.mtl_type)') == 1 and
       rev.count('return NO;') == 10 and
       all(x in rev for x in ['NVMTL_SV_SKIP_NOT_VRAM', 'NVMTL_SV_SKIP_ROOT', 'NVMTL_SV_SKIP_SURF', 'NVMTL_SV_SKIP_IMG',

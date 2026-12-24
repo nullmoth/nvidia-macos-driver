@@ -1844,7 +1844,11 @@ static void nvmtl_surface_remark_later(NVMTLTexture *r, uint32_t seed) {
     if (__atomic_load_n(&_nviews, __ATOMIC_ACQUIRE) || _swzView || _sampledDepthView || _tbView || _ownView) {
         nvmtl_sv_stat_skip(NVMTL_SV_SKIP_VIEWS); nvmtl_sv_defer_idle(self); return NO;
     }
-    if (_i.vfl || _i.samples > 1 || _i.mtl_type == 4 || _i.mtl_type > 7) {
+    // Family-VRAM surface imports are linear buffer aliases created with a format-view list (_i.vfl != 0; observed
+    // 0xfffff on this driver). That list is not an active view; views are counted by _nviews/_swzView/_sampledDepthView/
+    // _tbView/_ownView above. The replacement private image is created mutable (VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT), so
+    // rejecting _i.vfl here only made every lease attempt skip=type and left the lease inert.
+    if (_i.samples > 1 || _i.mtl_type == 4 || _i.mtl_type > 7) {
         nvmtl_sv_stat_skip(NVMTL_SV_SKIP_TYPE); nvmtl_sv_defer_idle(self); return NO;
     }
     if (_i.usage & 0x20u) { nvmtl_sv_stat_skip(NVMTL_SV_SKIP_USAGE); nvmtl_sv_defer_idle(self); return NO; }
@@ -1857,7 +1861,7 @@ static void nvmtl_surface_remark_later(NVMTLTexture *r, uint32_t seed) {
     @synchronized (self) {
         if (_vramOn && !__atomic_load_n(&_resRefs, __ATOMIC_ACQUIRE) && !_parent && !_viewParent && _surf && _i.img && _i.placed
             && !__atomic_load_n(&_nviews, __ATOMIC_ACQUIRE) && !_swzView && !_sampledDepthView && !_tbView && !_ownView && !_hasSwz
-            && !_i.vfl && _i.samples <= 1 && _i.mtl_type != 4 && _i.mtl_type <= 7 && !(_i.usage & 0x20u) && !_i.sysmem) {
+            && _i.samples <= 1 && _i.mtl_type != 4 && _i.mtl_type <= 7 && !(_i.usage & 0x20u) && !_i.sysmem) {
             @synchronized (nvmtl_surface_sync(self)) {
                 uint32_t seed = 0;
                 if (IOSurfaceLock(_surf, kIOSurfaceLockReadOnly, &seed) == kIOReturnSuccess) {
