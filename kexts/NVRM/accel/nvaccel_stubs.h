@@ -122,6 +122,12 @@ public:
     // Phase 3B-2: an idle surface backing was released without freeing the NVVidMemory. Its pixels stay authoritative
     // in the IOSurface pages; the next import/use must restore backing and page the surface's pages into it first.
     bool fNeedsPagein = false;
+    // Phase 3B-2 fix: that backing was released while the family still holds this IOAccelVidMemory wired in its
+    // IOAccelVidMemoryList (IOAccelVidMemory::wire sets its wired bit and links the object via vidmem_wired; only an
+    // unwire/deallocPhysical removes it). Rebuilding the backing must NOT call IOAccelVidMemory::wire again, because
+    // addMemory would link the same node twice and leave a freed node in the list (shutdown unwireAllVidMemory UAF).
+    // Restore through allocPhysical until a real family unwire clears this state.
+    bool fBackingReleasedWired = false;
     // Active GPU page-table mappings of this VM's KAPI memory (NVMemoryMap::commitIntoGPUPageTable). RM's MAP_MEMORY_DMA
     // does not increment DupCount/RefCount, so idle backing release must also wait for this count to return to zero.
     volatile SInt32 fGpuVaMaps = 0;

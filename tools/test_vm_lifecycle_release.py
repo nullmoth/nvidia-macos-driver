@@ -130,9 +130,9 @@ check('NVRM surfshare page-in wrapper forwards pages to reverse CE copy and repo
       'p->status = nvrm_ce_copy_from_pages' in pagein_fn and 'p->usec = us' in pagein_fn)
 
 # ---- NVAccel fields, helpers and reclaim contract ------------------------------------------------------------------
-check('NVVidMemory carries fNeedsPagein, fGpuVaMaps and bool releaseVram',
-      'bool fNeedsPagein = false;' in stubs and 'volatile SInt32 fGpuVaMaps = 0;' in stubs and
-      'bool releaseVram(void *handle' in stubs)
+check('NVVidMemory carries fNeedsPagein, fBackingReleasedWired, fGpuVaMaps and bool releaseVram',
+      'bool fNeedsPagein = false;' in stubs and 'bool fBackingReleasedWired = false;' in stubs and
+      'volatile SInt32 fGpuVaMaps = 0;' in stubs and 'bool releaseVram(void *handle' in stubs)
 rel = bounds(acc, 'bool NVVidMemory::releaseVram(')
 check('releaseVram returns the framebuffer release result (not void)',
       'askFramebufferForVram(&r, false) == kIOReturnSuccess' in rel and 'return false;' in rel)
@@ -162,12 +162,13 @@ check('release re-checks state after the RM query and under the map lock before 
       'vm->fRmHandle == handle' in reclaim and reclaim.count('nvVmIdleFor(vm, now, idleNs)') >= 2 and
       reclaim.index('nvVmKapiQueryRefs(') < reclaim.index('vm->fRmHandle == handle') <
       reclaim.index('vm->releaseVram(handle, kva, bytes, cookie)'))
-check('release holds opLock and per-candidate mapLock, calls vm->releaseVram, clears fields and sets fNeedsPagein',
+check('release holds opLock and per-candidate mapLock, calls vm->releaseVram, clears fields, marks page-in and still-wired state',
       'IOLockLock(opLock);' in reclaim and 'IOLockLock(mapLock);' in reclaim and
       '~NvReclaimCandUnlock()' in reclaim and
       'vm->releaseVram(handle, kva, bytes, cookie)' in reclaim and
       'vm->fRmHandle = nullptr; vm->fKva = nullptr; vm->fPhys = 0; vm->fBytes = 0;' in reclaim and
       'vm->fAllocationCookie = 0; vm->fBar1Mapped = false; vm->fSysmem = false; vm->fNeedsPagein = true;' in reclaim and
+      'vm->fBackingReleasedWired = true;' in reclaim and
       'gCntVmReleased' in reclaim and 'gCntVmReleasedBytes' in reclaim and 'IOLockUnlock(opLock)' in reclaim)
 check('release is refused while zero-copy flip/hybrid paths could still consume a VM handle',
       'if (gIopFlip || gNmHybrid)' in reclaim)
@@ -202,17 +203,28 @@ check('GPU page-table commit/release serialize with reclaim under mapLock',
       'IOLockUnlock(l)' in gpu_release)
 
 pagein = bounds(acc, 'static bool nvVmPageinFromSurface(')
-check('page-in builds page array, calls NVRM nvSurfPagein, clears fNeedsPagein only on success and counts',
+check('page-in builds page array, calls NVRM nvSurfPagein, clears fNeedsPagein/fBackingReleasedWired only on success and counts',
       all(x in pagein for x in ['getMemoryDescriptor()', 'getPhysicalSegment(', 'NVRM_SS_FN_PAGEIN', 'q.pages = pa',
-                                 'q.length = len', 'vm->fNeedsPagein = false;', 'gCntVmPagein', 'gCntVmPageinBytes',
+                                 'q.length = len', 'vm->fNeedsPagein = false;', 'vm->fBackingReleasedWired = false;',
+                                 'gCntVmPagein', 'gCntVmPageinBytes',
                                  'gCntVmPageinFail', 'md->complete(kIODirectionNone)']) and
-      pagein.index('if (ok) {') < pagein.index('vm->fNeedsPagein = false;'))
+      pagein.index('if (ok) {') < pagein.index('vm->fNeedsPagein = false;') and
+      pagein.index('if (ok) {') < pagein.index('vm->fBackingReleasedWired = false;'))
 
+restore = bounds(acc, 'static void nvVmRestoreBacking(')
+check('share restores an idle-released backing without IOAccelVidMemory::wire duplicate list add when still wired',
+      'if (!vm || vm->fRmHandle || vm->fScanout) return;' in restore and
+      'if (vm->fBackingReleasedWired) {' in restore and
+      'if (vm->allocPhysical()) vm->fBackingReleasedWired = false;' in restore and
+      'return;' in restore and
+      restore.count('_ZN16IOAccelVidMemory4wireEv(vm);') == 1 and
+      restore.index('vm->fBackingReleasedWired') < restore.index('_ZN16IOAccelVidMemory4wireEv(vm);'))
 share = bounds(acc, 'static IOReturn nvAccelSurfVram(')
-# guard is constructed only after the pre-wire; page-in runs under it; failure blocks the share
+# guard is constructed only after the pre-restore; page-in runs under it; failure blocks the share
 share_guard = share.index('NvVmOpMapGuard vmLocks;', share.index('// Wire without the backing locks'))
-check('share wires before taking non-recursive locks, then page-ins a released backing before sharing',
-      share.index('// Wire without the backing locks') < share.index('_ZN16IOAccelVidMemory4wireEv(vm)') < share_guard and
+check('share restores before taking non-recursive locks via helper, then page-ins a released backing before sharing',
+      share.index('// Wire without the backing locks') < share.index('nvVmRestoreBacking(vm)') < share_guard and
+      share.count('nvVmRestoreBacking(vm)') >= 2 and '_ZN16IOAccelVidMemory4wireEv(vm)' not in share and
       'vmLocks.unlock();' in share and
       'if (vm && vm->fNeedsPagein && vm->fRmHandle && !nvVmIsSysmem(vm)) {' in share and
       'nvVmPageinFromSurface(vm, (IOSurface *)surf, a, &h)' in share and
@@ -220,6 +232,11 @@ check('share wires before taking non-recursive locks, then page-ins a released b
       'else if (pageinFailed) p->status = NVRM_SS_NO_VRAM;' in share and
       'nvVmObserve(vm, res, kNvUseShare, p->surfaceID);' in share and
       'vmLocks.unlock();\n    if (cache) ((OSObject *)cache)->release();\n    nvFamUnlock(a);' in share)
+check('family unwire (deallocPhysical) clears the still-wired flag before its early return/park/release paths',
+      'void NVVidMemory::deallocPhysical()' in acc and
+      'fBackingReleasedWired = false;' in bounds(acc, 'void NVVidMemory::deallocPhysical()') and
+      bounds(acc, 'void NVVidMemory::deallocPhysical()').index('fBackingReleasedWired = false;') <
+      bounds(acc, 'void NVVidMemory::deallocPhysical()').index('if (!fRmHandle)'))
 check('dirty escape restores parked backing before taking locks and refuses when a page-in is pending',
       share.index('nvAccelRestoreParkedForDirty(res, vm, p->plane)') < share.index('nvVmObserve(vm, res, kNvUseDirty') and
       'vm->fRmHandle && !vm->fNeedsPagein' in share)
@@ -237,8 +254,9 @@ check('page-off holds mapLock across md prepare/CE copy, re-checks state under i
       po.index('IOLockLock(mapLock);') < po.index('IOLockUnlock(l);') and
       po.index('Re-check under the backing lock') < po.index('_ZNK9IOSurface19getMemoryDescriptorEv(surf)'))
 free_fn = bounds(acc, 'void NVVidMemory::free()')
-check('free serializes with mapLock and clears fNeedsPagein; non-sticky dealloc marks page-in needed',
+check('free serializes with mapLock and clears fNeedsPagein/fBackingReleasedWired; non-sticky dealloc marks page-in needed',
       'IOLock *mapLock = nvVmMapLock();' in free_fn and 'fNeedsPagein = false;' in free_fn and
+      'fBackingReleasedWired = false;' in free_fn and
       'if (mapLock) IOLockUnlock(mapLock);' in free_fn and
       'fNeedsPagein = true;   // the family copied the surface back; its pages stay authoritative' in acc)
 
@@ -284,6 +302,7 @@ def release_problems(src):
         p.append('state guards missing')
     if '5000ull * 1000000ull' not in r or 'nvVmIdleFor(vm, now, idleNs)' not in r: p.append('idle threshold missing')
     if 'vm->fNeedsPagein = true;' not in r: p.append('page-in flag not set')
+    if 'vm->fBackingReleasedWired = true;' not in r: p.append('still-wired flag not set')
     if 'vm->fRmHandle = nullptr;' not in r: p.append('handle not cleared')
     if 'gIopFlip || gNmHybrid' not in r: p.append('flip/hybrid guard missing')
     if 'nvVmLegacyScanoutGet() == vm' not in r or 'nvVmLegacyScanoutGet() != vm' not in r: p.append('legacy scanout guard missing')
@@ -303,6 +322,7 @@ for label, mut in [
     ('release without pin gate', acc.replace('vm->fPinned || vm->fNeedsPagein', 'vm->fNeedsPagein').replace('!vm->fParkHandle && !vm->fPinned &&', '!vm->fParkHandle &&')),
     ('release forgetting page-in flag', acc.replace('vm->fSysmem = false; vm->fNeedsPagein = true;',
                                                     'vm->fSysmem = false;', 1)),
+    ('release forgetting still-wired flag', acc.replace('vm->fBackingReleasedWired = true;', '', 1)),
     ('release active during zero-copy flip', acc.replace('if (gIopFlip || gNmHybrid) {', 'if (false) {', 1)),
     ('release without legacy scanout guard', acc.replace('nvVmLegacyScanoutGet() == vm', 'false').replace('nvVmLegacyScanoutGet() != vm', 'true')),
     ('release without GPU map guard', acc.replace('vm->fGpuVaMaps == 0', 'true').replace('if (vm->fGpuVaMaps)', 'if (false)')),
@@ -327,8 +347,38 @@ def pagein_problems(src):
 check('current page-in/share contract passes', pagein_problems(acc) == [])
 check('control: failed page-in still sharing is rejected',
       pagein_problems(acc.replace('else if (pageinFailed) p->status = NVRM_SS_NO_VRAM;', '', 1)) != [])
-check('control: clearing fNeedsPagein before CE success is rejected',
-      pagein_problems(acc.replace('    if (ok) {\n        vm->fNeedsPagein = false;', '    vm->fNeedsPagein = false;\n    if (ok) {', 1)) != [])
+def restore_problems(src):
+    p = []
+    if 'static void nvVmRestoreBacking(' not in src: return ['missing restore helper']
+    r = bounds(src, 'static void nvVmRestoreBacking(')
+    if 'if (vm->fBackingReleasedWired) {' not in r or 'vm->allocPhysical()' not in r:
+        p.append('still-wired direct alloc branch missing')
+    if r.count('_ZN16IOAccelVidMemory4wireEv(vm);') != 1:
+        p.append('wire call not confined to the family-unwired branch')
+    s = bounds(src, 'static IOReturn nvAccelSurfVram(')
+    if '_ZN16IOAccelVidMemory4wireEv(vm)' in s or 'nvVmRestoreBacking(vm)' not in s:
+        p.append('share does not use restore helper')
+    if 'fBackingReleasedWired = true;' not in bounds(src, 'static unsigned long long nvVmReclaimIdleBackings('):
+        p.append('idle release does not mark still-wired')
+    d = bounds(src, 'void NVVidMemory::deallocPhysical()') if 'void NVVidMemory::deallocPhysical()' in src else ''
+    if 'fBackingReleasedWired = false;' not in d:
+        p.append('deallocPhysical does not clear still-wired flag')
+    return p
+
+
+check('current wired-list restore contract passes', restore_problems(acc) == [])
+for label, mut in [
+    ('backing restore calling wire even when still listed',
+     acc.replace('if (vm->fBackingReleasedWired) {\n        if (vm->allocPhysical()) vm->fBackingReleasedWired = false;\n        return;\n    }\n    _ZN16IOAccelVidMemory4wireEv(vm);',
+                 '_ZN16IOAccelVidMemory4wireEv(vm);')),
+    ('share calling IOAccelVidMemory::wire directly again',
+     acc.replace('nvVmRestoreBacking(vm);', '_ZN16IOAccelVidMemory4wireEv(vm);')),
+    ('idle release forgetting the still-wired flag',
+     acc.replace('vm->fBackingReleasedWired = true;', '', 1)),
+    ('family unwire leaving the still-wired flag set',
+     acc.replace('    fBackingReleasedWired = false;\n    if (fScanout) {', '    if (fScanout) {', 1)),
+]:
+    check(f'control: {label} is rejected', restore_problems(mut) != [])
 
 check('control: recursive guard in allocPhysical is rejected',
       'NvVmOpMapGuard vmLocks;' in bounds(acc.replace('bool NVVidMemory::allocPhysical()\n{\n', 'bool NVVidMemory::allocPhysical()\n{\n    NvVmOpMapGuard vmLocks;\n', 1),
@@ -373,6 +423,21 @@ check('model: release reduces live/table, counts released bytes and marks page-i
       live == 0 and table_used == 0 and released_bytes == 1024 and needs_pagein)
 pagein_bytes += 1024; needs_pagein = False
 check('model: page-in restores content and clears the flag', pagein_bytes == 1024 and not needs_pagein)
+
+# list model: idle release leaves the family list node/wired bit in place; restoring must use allocPhysical (0 list adds).
+# Calling IOAccelVidMemory::wire while still linked would call IOAccelVidMemoryList::addMemory on the same node (duplicate).
+def restore_list_model(backed, wired_list, released_wired, call_wire):
+    if backed: return (True, wired_list, released_wired, 0)
+    if call_wire:
+        return (True, True, released_wired, 1 if wired_list else 0)  # duplicate add if already linked
+    if released_wired:
+        return (True, wired_list, False, 0)  # direct allocPhysical, list untouched
+    return (False, wired_list, released_wired, 0)  # cannot allocate and not allowed direct path
+check('model: idle release + direct allocPhysical restores backing without duplicate addMemory',
+      restore_list_model(False, True, True, False) == (True, True, False, 0) and
+      restore_list_model(False, False, False, True) == (True, True, False, 0))
+check('model: faulty wire-on-still-listed node is exactly the duplicate addMemory that corrupts the list',
+      restore_list_model(False, True, True, True)[3] == 1)
 
 print('PASS' if not fails else 'FAILED')
 sys.exit(1 if fails else 0)

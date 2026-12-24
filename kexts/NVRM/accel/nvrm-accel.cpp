@@ -1744,6 +1744,9 @@ void NVVidMemory::deallocPhysical()
     IOLock *mapLock = nvVmMapLock();
     if (opLock) IOLockLock(opLock);
     if (mapLock) IOLockLock(mapLock);
+    // The family called unwire: it will call vidmem_unwired (removing the IOAccelVidMemoryList node) after this returns,
+    // so a later restore must go through IOAccelVidMemory::wire again rather than the still-wired direct alloc path.
+    fBackingReleasedWired = false;
     if (fScanout) {
         ALOG("NVVidMemory::deallocPhysical(%p): SCANOUT -- not ours to free, only forgetting it", this);
         fPhys = 0; fBytes = 0; fScanout = false;
@@ -1809,6 +1812,7 @@ void NVVidMemory::free()
         fRmHandle = nullptr; fKva = nullptr; fPhys = 0; fBytes = 0; fAllocationCookie = 0; fBar1Mapped = false; fSysmem = false;
     }
     fNeedsPagein = false;
+    fBackingReleasedWired = false;
     releaseParked();
     if (mapLock) IOLockUnlock(mapLock);
     if (opLock) IOLockUnlock(opLock);
@@ -2837,6 +2841,7 @@ static bool nvVmPageinFromSurface(NVVidMemory *vm, IOSurface *surf, NVAccel *a, 
     md->complete(kIODirectionNone);
     if (ok) {
         vm->fNeedsPagein = false;
+        vm->fBackingReleasedWired = false;
         OSAddAtomic64(1, &gCntVmPagein); OSAddAtomic64((SInt64)len, &gCntVmPageinBytes);
         static unsigned nOk;
         if (nOk++ < 8 || (nOk & 255) == 0)
@@ -2980,6 +2985,7 @@ static unsigned long long nvVmReclaimIdleBackings(NVVidMemory *except, const cha
         if (released) {
             vm->fRmHandle = nullptr; vm->fKva = nullptr; vm->fPhys = 0; vm->fBytes = 0;
             vm->fAllocationCookie = 0; vm->fBar1Mapped = false; vm->fSysmem = false; vm->fNeedsPagein = true;
+            vm->fBackingReleasedWired = true;
             *(volatile unsigned long long *)((unsigned char *)vm + kNvVidMemPhysOff) = 0;
             freedCount++; freedBytes += bytes;
             OSAddAtomic64(1, &gCntVmReleased); OSAddAtomic64((SInt64)bytes, &gCntVmReleasedBytes);
@@ -3053,6 +3059,21 @@ static bool nvAccelRestoreParkedForDirty(NVResource *res, NVVidMemory *vm, unsig
     if (wasMapped) return vm->fBar1Mapped && vm->fKva == mapping && vm->fPhys == phys;
     return !vm->fBar1Mapped && !vm->fKva && !vm->fPhys;
 }
+// Restore backing for a non-scanout VM whose fRmHandle is null before the share/page-in path. IOAccelVidMemory::wire
+// is required only when the family unwired the object (never wired, or unwired into a park): wire allocates through
+// allocPhysical and then calls vidmem_wired -> IOAccelVidMemoryList::addMemory. A VM whose backing was released by
+// idle reclaim while the family still holds it wired is ALREADY in that list; calling wire again would addMemory an
+// already-linked node and corrupt/dangle the list (the shutdown unwireAllVidMemory UAF). Restore its backing directly
+// through allocPhysical, keeping the existing family wire/list state; a later real family unwire clears the flag.
+static void nvVmRestoreBacking(NVVidMemory *vm)
+{
+    if (!vm || vm->fRmHandle || vm->fScanout) return;
+    if (vm->fBackingReleasedWired) {
+        if (vm->allocPhysical()) vm->fBackingReleasedWired = false;
+        return;
+    }
+    _ZN16IOAccelVidMemory4wireEv(vm);
+}
 // The marks arrive through NVK's surface escape (NVRM_ESC_SURF_DIRTY with plane NVRM_SS_PLANE_GPU_MARK | pending): the
 // WindowServer sandbox denies sysctl writes. Only WindowServer's own marks are taken, so no other process can hold a swap.
 // The process name alone is not an identity (any user can run a binary called WindowServer), so the caller must also be
@@ -3118,12 +3139,12 @@ static IOReturn nvAccelSurfVram(NVAccel *owner, struct NVRMSurfShareEsc *p, task
         return kIOReturnSuccess;
     }
     // Wire without the backing locks (wire -> allocPhysical may call idle reclaim), then serialize with idle release
-    // under family -> op -> map. If idle release raced the first wire, retry once with the locks dropped.
-    if (vm && !vm->fRmHandle && !vm->fScanout) _ZN16IOAccelVidMemory4wireEv(vm);
+    // under family -> op -> map. If idle release raced the first restore, retry once with the locks dropped.
+    if (vm && !vm->fRmHandle && !vm->fScanout) nvVmRestoreBacking(vm);
     NvVmOpMapGuard vmLocks;   // family -> op -> map: serialize backing release/page-in against this escape
     if (vm && !vm->fRmHandle && !vm->fScanout) {
         vmLocks.unlock();
-        _ZN16IOAccelVidMemory4wireEv(vm);
+        nvVmRestoreBacking(vm);
         vmLocks.lock();
     }
     // A released idle backing is restored before any share/grant. The pages are authoritative; page-in copies them
