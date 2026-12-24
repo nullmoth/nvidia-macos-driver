@@ -1870,13 +1870,9 @@ static void nvmtl_surface_remark_later(NVMTLTexture *r, uint32_t seed) {
                                 nvmtl_vk_bindless_rewrite(slot, ni.view);
                                 nvmtl_vk_bindless_put_storage(slot, _stex ? ni.view : NULL);
                             }
-                            if (!nvmtl_vk_image_destroy_leased(&old)) {
-                                static unsigned leakImg; if (leakImg++ < 4)
-                                    nvlog("surfvram lease: OOM retiring the old image; leaking %ux%u instead of freeing early", old.w, old.h);
-                            }
-                            if (!nvmtl_vk_buffer_destroy_leased(&vb)) {
-                                static unsigned leakBuf; if (leakBuf++ < 4)
-                                    nvlog("surfvram lease: OOM retiring the imported buffer; leaking it instead of freeing early");
+                            if (!nvmtl_vk_lease_retire(&old, &vb)) {
+                                static unsigned leakLease; if (leakLease++ < 4)
+                                    nvlog("surfvram lease: OOM retiring the old alias and imported buffer; leaking both instead of freeing early");
                             }
                             done = YES;
                             static unsigned said; if (said++ < 16 || said % 256 == 0)

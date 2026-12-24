@@ -505,11 +505,10 @@ int nvmtl_vk_cmd_blit_convert(nvk_cmdbuf *c, nvk_image *src, uint32_t sl, uint32
                               nvk_image *dst, uint32_t dl, uint32_t ds, uint32_t dx, uint32_t dy, uint32_t w, uint32_t h);
 void nvmtl_vk_buffer_destroy(nvk_buffer *b);
 void nvmtl_vk_buffer_destroy_immediate(nvk_buffer *b);
-int  nvmtl_vk_buffer_destroy_leased(nvk_buffer *b);
 int nvmtl_vk_buffer_readback(nvk_buffer *b, size_t off, size_t len, void *dst);
 void nvmtl_vk_image_destroy(nvk_image *i);
 void nvmtl_vk_image_destroy_immediate(nvk_image *i);
-int  nvmtl_vk_image_destroy_leased(nvk_image *i);
+int  nvmtl_vk_lease_retire(nvk_image *img, nvk_buffer *buf);
 // Finish any in-flight asynchronous texture upload to this image (NVMTL_ASYNC_TEX_UPLOAD) before its memory
 // is read back, migrated or freed. A no-op when none is pending, which is always the case with the flag off.
 void nvmtl_vk_image_upload_barrier(nvk_image *img);

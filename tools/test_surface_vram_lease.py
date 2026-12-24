@@ -74,19 +74,19 @@ check('revocation checks sole use/view safety, forces page-off, preserves the im
                              'nvmtl_surface_vram_detach(&_vramBuf)',
                              '_vramOn = NO; _surfSynced = NO; _surfGen = 0; _surfSeed = 0;']) and
       rev.index('IOSurfaceLock(') < rev.index('nvmtl_vk_image_create_typed(') < rev.index('nvmtl_surface_vram_detach(') <
-      rev.index('nvmtl_vk_bindless_rewrite(slot, ni.view)') < rev.index('nvmtl_vk_image_destroy_leased(&old)') <
-      rev.index('nvmtl_vk_buffer_destroy_leased(&vb)') and
+      rev.index('nvmtl_vk_bindless_rewrite(slot, ni.view)') < rev.index('nvmtl_vk_lease_retire(&old, &vb)') and
       'nvmtl_vk_image_destroy_immediate(&old)' not in rev and 'nvmtl_vk_buffer_destroy_immediate(&vb)' not in rev)
-check('lease retirement uses the deferred image/buffer grace queues with the full in-flight and begun horizon',
-      'int nvmtl_vk_image_destroy_leased(nvk_image *i)' in vk and
-      'int nvmtl_vk_buffer_destroy_leased(nvk_buffer *b)' in vk and
-      'int  nvmtl_vk_image_destroy_leased(nvk_image *i);' in vkh and
-      'int  nvmtl_vk_buffer_destroy_leased(nvk_buffer *b);' in vkh and
-      'e->seq = nvmtl_grace_seq_locked();' in vk and 'nvmtl_vk_buffer_grace_push(b, seq)' in vk and
-      'nvmtl_pl_stamp(&g->life, seq)' in vk and
-      'nvmtl_grace_img *e = calloc(1, sizeof *e);' in vk and
-      'if (!nvmtl_vk_image_destroy_leased(&old))' in rev and
-      'if (!nvmtl_vk_buffer_destroy_leased(&vb))' in rev)
+reap = bounds(vk, 'static void nvmtl_image_grace_reap(void)\n{')
+check('lease retirement uses one deferred grace node with the full in-flight and begun horizon',
+      'int nvmtl_vk_lease_retire(nvk_image *img, nvk_buffer *buf)' in vk and
+      'int  nvmtl_vk_lease_retire(nvk_image *img, nvk_buffer *buf);' in vkh and
+      'int nvmtl_vk_image_destroy_leased' not in vk and 'int nvmtl_vk_buffer_destroy_leased' not in vk and
+      'e->seq = nvmtl_grace_seq_locked();' in vk and 'e->has_buf = 1;' in vk and
+      'nvmtl_vk_image_destroy_now(&e->img);' in reap and 'if (e->has_buf)' in reap and
+      't_grace_reaping = 1;' in reap and 'nvmtl_vk_buffer_destroy_body(&e->buf);' in reap and
+      reap.index('nvmtl_vk_image_destroy_now(&e->img);') < reap.index('nvmtl_vk_buffer_destroy_body(&e->buf);') and
+      'if (!nvmtl_vk_lease_retire(&old, &vb))' in rev and
+      'nvmtl_vk_lease_retire(&old, &vb);' not in rev.replace('if (!nvmtl_vk_lease_retire(&old, &vb))', ''))
 check('view teardown returns the root _nviews count and resref waits for a move/revoke gate before counting a new use',
       'if (_parent) __atomic_sub_fetch(&_parent->_nviews, 1, __ATOMIC_ACQ_REL);' in obj and
       'while (__atomic_load_n(&t->_rstate, __ATOMIC_ACQUIRE) == 2) sched_yield();' in obj and
@@ -106,8 +106,7 @@ def lease_problems(d, o):
     if 'sysctlbyname("debug.nvaccel_vm_surface_lease"' not in d: p.append('no switch poll')
     if 'if (e->refs > 1) shared = 1;' not in d: p.append('shared cache not refused')
     if 'IOSurfaceLock(_surf, kIOSurfaceLockReadOnly, &seed)' not in o: p.append('no page-off lock')
-    if 'nvmtl_vk_image_destroy_leased(&old)' not in o: p.append('old alias not retired through grace')
-    if 'nvmtl_vk_buffer_destroy_leased(&vb)' not in o: p.append('imported buffer not retired through grace')
+    if 'nvmtl_vk_lease_retire(&old, &vb)' not in o: p.append('old alias/buffer not retired together through grace')
     if 'nvmtl_vk_image_destroy_immediate(&old)' in o or 'nvmtl_vk_buffer_destroy_immediate(&vb)' in o:
         p.append('old import destroyed immediately')
     if 'nvmtl_vk_bindless_rewrite(slot, ni.view)' not in o: p.append('bindless slot not rewritten before retire')
@@ -122,8 +121,8 @@ for label, d, o in [
     ('without the sysctl gate', dev.replace('sysctlbyname("debug.nvaccel_vm_surface_lease", &v, &n, NULL, 0)', '0'), obj),
     ('while allowing a shared cache import to be destroyed', dev.replace('if (e->refs > 1) shared = 1;', 'if (false) shared = 1;'), obj),
     ('without forcing the surface page-off first', dev, obj.replace('IOSurfaceLock(_surf, kIOSurfaceLockReadOnly, &seed)', '0')),
-    ('without deferred alias retirement', dev, obj.replace('nvmtl_vk_image_destroy_leased(&old)', 'nvmtl_vk_image_destroy_immediate(&old)')),
-    ('without deferred buffer retirement', dev, obj.replace('nvmtl_vk_buffer_destroy_leased(&vb)', 'nvmtl_vk_buffer_destroy_immediate(&vb)')),
+    ('without joint deferred retirement', dev, obj.replace('nvmtl_vk_lease_retire(&old, &vb)', 'nvmtl_vk_image_destroy_immediate(&old)')),
+    ('with the buffer freed before the placed image', dev, obj.replace('nvmtl_vk_lease_retire(&old, &vb)', 'nvmtl_vk_image_destroy_immediate(&old); nvmtl_vk_buffer_destroy_immediate(&vb)')),
     ('without rewriting the bindless slot first', dev, obj.replace('nvmtl_vk_bindless_rewrite(slot, ni.view)', 'nvmtl_vk_bindless_rewrite(slot, old.view)')),
     ('without preserving the image attributes', dev, obj.replace('a8, mips, _stex ? 1 : 0, _i.mtl_type, layers, &ni)', 'a8, 1, _stex ? 1 : 0, 2, 1, &ni)')),
 ]:

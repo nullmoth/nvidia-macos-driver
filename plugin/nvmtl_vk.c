@@ -325,6 +325,8 @@ static void nvmtl_tabshadow_tick(void);              /* the GPU-side shadow of N
 static void nvmtl_vw_note_died(const void *view);
 static void nvmtl_buffer_grace_reap(void);
 static void nvmtl_fx_note_buffer_gone(nvk_buffer *b, uint32_t where);
+static void nvmtl_vk_buffer_destroy_body(nvk_buffer *b);
+static __thread int t_grace_reaping;   /* set while a grace reap destroys: the death was recorded at enqueue */
 static __thread const char *t_fx_dying;   // the label the next image death on this thread is recorded under
 void nvmtl_vk_image_dying_label(const char *label) { t_fx_dying = label; }
 // NVMTL_IMAGE_GRACE=1 (default off): a dead image's view, image and memory are released only once every submit that was
@@ -340,7 +342,7 @@ static int nvmtl_image_grace_on(void)
         if (on) nvlog("vk: dead images are released only after the submits in flight at their death complete (NVMTL_IMAGE_GRACE=1)"); }
     return on;
 }
-typedef struct nvmtl_grace_img { nvk_image img; void *bufview, *alias; uint64_t seq; struct nvmtl_grace_img *next; } nvmtl_grace_img;
+typedef struct nvmtl_grace_img { nvk_image img; nvk_buffer buf; void *bufview, *alias; uint64_t seq; struct nvmtl_grace_img *next; int has_buf; } nvmtl_grace_img;
 static pthread_mutex_t g_grace_lock = PTHREAD_MUTEX_INITIALIZER;
 static nvmtl_grace_img *g_grace_head, *g_grace_tail; static uint64_t g_grace_n, g_grace_reaped, g_cmd_finished_seq;
 static void nvmtl_vk_image_destroy_now(nvk_image *i);
@@ -388,7 +390,16 @@ static void nvmtl_image_grace_reap(void)
     pthread_mutex_unlock(&g_grace_lock);
     while (due) { nvmtl_grace_img *e = due; due = e->next;
                   if (e->bufview || e->alias) nvmtl_vk_texel_view_destroy_now(e->alias, e->bufview);
-                  else nvmtl_vk_image_destroy_now(&e->img);
+                  else {
+                      nvmtl_vk_image_destroy_now(&e->img);
+                      if (e->has_buf) {
+                          /* The placed image was bound to the imported buffer's memory: destroy the image first,
+                             then the buffer that frees that memory, both once the same horizon has completed. */
+                          t_grace_reaping = 1;
+                          nvmtl_vk_buffer_destroy_body(&e->buf);
+                          t_grace_reaping = 0;
+                      }
+                  }
                   free(e); }
     if (n && (g_grace_reaped & 0xFFF) < n) nvlog("vk: image grace: %llu dead images released so far, %llu still held", (unsigned long long)g_grace_reaped, (unsigned long long)g_grace_n);
 }
@@ -8648,8 +8659,6 @@ int nvmtl_vk_submit_finish(nvmtl_inflight *f)
     return 0;
 }
 
-static void nvmtl_vk_buffer_destroy_body(nvk_buffer *b);
-static __thread int t_grace_reaping;   /* set while the grace reap destroys: the death was recorded at the app's free */
 static int nvmtl_vk_buffer_grace_push(nvk_buffer *b, uint64_t seq)
 {
     if (!b || !b->buf || g_state != 1 || b->bind_lost) return 0;
@@ -8676,18 +8685,6 @@ void nvmtl_vk_buffer_destroy(nvk_buffer *b)
     }
     nvmtl_vk_buffer_destroy_body(b);
     nvmtl_perf_note(NVP_BUFDEL, t0, n);
-}
-// Lease retirement: always wait for every submit in flight or command buffer already begun at this point. The lease
-// path cannot destroy an imported placed alias or its buffer while a GPU submission may still name them.
-int nvmtl_vk_buffer_destroy_leased(nvk_buffer *b)
-{
-    if (!b || !b->buf) return 1;
-    if (g_state != 1 || b->bind_lost) return 0;
-    uint64_t seq = 0;
-    pthread_mutex_lock(&g_grace_lock); seq = nvmtl_grace_seq_locked(); pthread_mutex_unlock(&g_grace_lock);
-    const int ok = nvmtl_vk_buffer_grace_push(b, seq);
-    if (ok) { nvmtl_image_grace_reap(); nvmtl_buffer_grace_reap(); }
-    return ok;
 }
 // Graced buffers whose last possible reader has completed are destroyed now (called where the completed sequence advances).
 static void nvmtl_buffer_grace_reap(void)
@@ -8793,27 +8790,33 @@ void nvmtl_vk_image_destroy_immediate(nvk_image *i)
     t_fx_dying = NULL;
     nvmtl_vk_image_destroy_now(i);
 }
-// Lease retirement: queue the dead placed alias until every submit in flight or command buffer already begun at its
-// death has completed. Unlike the env-gated grace path this is always on; the caller then drops the imported buffer
-// through nvmtl_vk_buffer_destroy_leased with the same horizon. Returns 0 without touching *i if allocation failed.
-int nvmtl_vk_image_destroy_leased(nvk_image *i)
+// Lease retirement: queue the dead placed alias together with the imported buffer whose memory it was bound to,
+// in one grace node with one horizon: every submit in flight or command buffer already begun at this point. The
+// reaper destroys the image before the buffer body frees that memory, so the two can never be reaped out of order.
+// Unlike the env-gated grace path this is always on. Returns 0 without touching *img/*buf if allocation failed.
+int nvmtl_vk_lease_retire(nvk_image *img, nvk_buffer *buf)
 {
-    if (g_state != 1 || !i || !i->img) return 0;
+    if (g_state != 1 || !img || !img->img || !buf || !buf->buf) return 0;
     nvmtl_grace_img *e = calloc(1, sizeof *e);
     if (!e) return 0;
     g_img_gone++;
-    pthread_mutex_lock(&g_sl_lock); nvmtl_im_died(&g_im, i->img, g_cmd_submitted); pthread_mutex_unlock(&g_sl_lock);
+    pthread_mutex_lock(&g_sl_lock); nvmtl_im_died(&g_im, img->img, g_cmd_submitted); pthread_mutex_unlock(&g_sl_lock);
     pthread_mutex_lock(&g_fx_lock);
-    nvmtl_fx_image_gone(&g_fx, g_cmd_submitted, i->view, i->w, i->h, i->fmt, i->storage,
-                        (i->pool ? NVMTL_FX_POOLED : 0) | (i->placed ? NVMTL_FX_PLACED : 0), t_fx_dying);
+    nvmtl_fx_image_gone(&g_fx, g_cmd_submitted, img->view, img->w, img->h, img->fmt, img->storage,
+                        (img->pool ? NVMTL_FX_POOLED : 0) | (img->placed ? NVMTL_FX_PLACED : 0), t_fx_dying);
     pthread_mutex_unlock(&g_fx_lock);
     t_fx_dying = NULL;
-    e->img = *i; memset(i, 0, sizeof *i);
+    nvmtl_fx_note_buffer_gone(buf, (buf->pool ? NVMTL_FX_POOLED : 0) | (buf->placed ? NVMTL_FX_PLACED : 0));
+    nvmtl_live_relabel(buf, NVMTL_LV_DYING);
+    e->img = *img; memset(img, 0, sizeof *img);
+    e->buf = *buf; memset(buf, 0, sizeof *buf);
+    e->has_buf = 1;
     pthread_mutex_lock(&g_grace_lock);
     e->seq = nvmtl_grace_seq_locked();
     if (g_grace_tail) g_grace_tail->next = e; else g_grace_head = e;
     g_grace_tail = e; g_grace_n++;
     pthread_mutex_unlock(&g_grace_lock);
+    nvmtl_image_grace_reap();
     return 1;
 }
 static void nvmtl_vk_image_destroy_now(nvk_image *i)
