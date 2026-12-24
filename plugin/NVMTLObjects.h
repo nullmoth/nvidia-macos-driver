@@ -24,6 +24,7 @@ static inline NSMutableData *nvmtl_fc_storage(NSUInteger count) {
     return [NSMutableData dataWithLength:count * stride];
 }
 @class NVMTLHeap;
+@class NVMTLCommandBuffer;
 @interface NVMTLBuffer : NSObject <MTLBuffer> { @public nvk_buffer _b; MTLStorageMode _storage; NVMTLHeap *_heap; NSUInteger _heapOffset;
     void *_hostPtr; size_t _hostLen; id _hostDealloc;
     NVMTLHeap *_subHeap; NSUInteger _subCharge; BOOL _aliased;
@@ -54,7 +55,7 @@ static inline void *nvmtl_buf_cpu(NVMTLBuffer *b) { nvmtl_buf_settle(b); if (b->
   uint32_t _viewType, _viewSlices, _relativeLevel, _relativeSlice;
   uint32_t _baseSlice, _baseLevel;
   uint32_t _surfSeed, _surfGen; BOOL _surfSynced, _surfOwned;
-  nvk_buffer _vramBuf; BOOL _vramOn;
+  nvk_buffer _vramBuf; BOOL _vramOn; BOOL _vramRevoked;
   uint64_t _vramLastUseNs;  // last use of the family-VRAM import (for the idle lease drop)
   nvk_buffer _hostPages;   // this surface's pages imported for the host copies (nvmtl_host_pages), kept while they hold
   BOOL _stex;
@@ -69,6 +70,7 @@ static inline void *nvmtl_buf_cpu(NVMTLBuffer *b) { nvmtl_buf_settle(b); if (b->
 - (BOOL)nvmtlSurfaceOut;
 - (BOOL)nvmtlSurfaceOutDirtied:(BOOL)dirtied;
 - (BOOL)nvmtlRevokeSurfaceVramIfIdle;
+- (BOOL)nvmtlReimportSurfaceVramIfNeeded:(NVMTLCommandBuffer *)cb;
 @end
 @interface NVMTLFunction : NSObject <MTLFunction> { @public NSData *_spirv; NSString *_fname; NSString *_stage; NSString *_air; NSDictionary *_fc; NSArray *_embedded; unsigned char _bcHash[32]; BOOL _bcHashed;
   NSDictionary *_refl; NSDictionary *_airNames; NSArray *_arguments;

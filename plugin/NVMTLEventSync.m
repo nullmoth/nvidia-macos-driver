@@ -64,6 +64,23 @@ static BOOL nvmtl_surface_pending_write(NVMTLCommandBuffer *cb, NVMTLTexture *t)
         return NO;
     }
 }
+// Used by paths without a current command buffer (CPU access, a view): any committed writer still in flight
+// on this surface means the IOSurface pages are not yet authoritative, so the wrapper must stay private.
+static BOOL nvmtl_surface_pending_write_any(NVMTLTexture *t) {
+    if (!t || !t->_surf) return NO;
+    @synchronized ([NVMTLCommandBuffer class]) {
+        id key = nvmtl_surface_writer_key(t);
+        for (id queue in nvmtl_surface_writers.keyEnumerator) {
+            NSDictionary *writes = [nvmtl_surface_writers objectForKey:queue];
+            NVMTLPendingSurfaceWrite *write = writes[key];
+            NVMTLCommandBuffer *writer = write ? write->buffer : nil;
+            NVMTLTexture *backing = write ? write->texture : nil;
+            const BOOL sameBacking = backing && (backing == t || (backing->_vramOn && t->_vramOn));
+            if (writer && sameBacking && write->seed == IOSurfaceGetSeed(t->_surf)) return YES;
+        }
+        return NO;
+    }
+}
 static void nvmtl_surface_register_writes(NVMTLCommandBuffer *cb) {
     // The same lock as pending_write and finish_writes, taken here too: the map is shared with the completion thread, and
     // its one caller holding this (recursive) lock today must not be what keeps WindowServer's heap intact.

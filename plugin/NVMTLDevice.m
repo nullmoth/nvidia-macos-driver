@@ -1703,6 +1703,7 @@ enum {
 enum { NVMTL_SV_FAIL_LOCK = 0, NVMTL_SV_FAIL_PIXFMT, NVMTL_SV_FAIL_IMAGE, NVMTL_SV_FAIL_N };
 static _Atomic unsigned long long gSvStatTicks, gSvStatAttempt, gSvStatOk, gSvStatSkipTotal, gSvStatFailTotal;
 static _Atomic unsigned long long gSvStatPageoff, gSvStatPageoffFail, gSvStatRelBytes, gSvStatRetireLeak;
+static _Atomic unsigned long long gSvStatReimportOk, gSvStatReimportFail, gSvStatReimportBytes;
 static _Atomic unsigned long long gSvStatAttemptTypes[11], gSvStatImportTypes[11];
 static _Atomic unsigned long long gSvStatSkip[NVMTL_SV_SKIP_N], gSvStatFail[NVMTL_SV_FAIL_N];
 static _Atomic int gSvLeaseWasOn;
@@ -1738,17 +1739,27 @@ static void nvmtl_sv_stat_pageoff(int ok)
     atomic_fetch_add_explicit(ok ? &gSvStatPageoff : &gSvStatPageoffFail, 1, memory_order_relaxed);
 }
 static void nvmtl_sv_stat_retire_leak(void) { atomic_fetch_add_explicit(&gSvStatRetireLeak, 1, memory_order_relaxed); }
+static void nvmtl_sv_stat_reimport(int ok, size_t bytes)
+{
+    if (ok) {
+        atomic_fetch_add_explicit(&gSvStatReimportOk, 1, memory_order_relaxed);
+        atomic_fetch_add_explicit(&gSvStatReimportBytes, (unsigned long long)bytes, memory_order_relaxed);
+    } else {
+        atomic_fetch_add_explicit(&gSvStatReimportFail, 1, memory_order_relaxed);
+    }
+}
 static unsigned long long nvmtl_sv_stat_load(const _Atomic unsigned long long *p) { return atomic_load_explicit(p, memory_order_relaxed); }
 static void nvmtl_sv_stats_log(unsigned long reg, unsigned vram, unsigned idle, unsigned revoke, unsigned batch, uint64_t idle_ms, int lease)
 {
     const unsigned long long ticks = nvmtl_sv_stat_load(&gSvStatTicks);
     const int pressure = atomic_load_explicit(&gSvStatPressure, memory_order_relaxed);
     const int pstate = atomic_load_explicit(&gSvStatPressureState, memory_order_relaxed);
-    syslog(LOG_NOTICE, "NullMoth: surfvram lease stats pid=%d lease=%d pressure=%d pstate=%d pblocks=%llu ticks=%llu reg=%lu vram=%u idle=%u revoke=%u batch=%u idle_ms=%llu attempt=%llu ok=%llu skip=%llu fail=%llu pageoff=%llu pageoff_fail=%llu relbytes=%llu retire_leak=%llu",
+    syslog(LOG_NOTICE, "NullMoth: surfvram lease stats pid=%d lease=%d pressure=%d pstate=%d pblocks=%llu ticks=%llu reg=%lu vram=%u idle=%u revoke=%u batch=%u idle_ms=%llu attempt=%llu ok=%llu skip=%llu fail=%llu pageoff=%llu pageoff_fail=%llu relbytes=%llu reimport=%llu reimport_fail=%llu retire_leak=%llu",
            (int)getpid(), lease, pressure, pstate, nvmtl_sv_stat_load(&gSvStatPressureBlocks), ticks, reg, vram, idle, revoke, batch, (unsigned long long)idle_ms,
            nvmtl_sv_stat_load(&gSvStatAttempt), nvmtl_sv_stat_load(&gSvStatOk), nvmtl_sv_stat_load(&gSvStatSkipTotal),
            nvmtl_sv_stat_load(&gSvStatFailTotal), nvmtl_sv_stat_load(&gSvStatPageoff), nvmtl_sv_stat_load(&gSvStatPageoffFail),
-           nvmtl_sv_stat_load(&gSvStatRelBytes), nvmtl_sv_stat_load(&gSvStatRetireLeak));
+           nvmtl_sv_stat_load(&gSvStatRelBytes), nvmtl_sv_stat_load(&gSvStatReimportOk), nvmtl_sv_stat_load(&gSvStatReimportFail),
+           nvmtl_sv_stat_load(&gSvStatRetireLeak));
     syslog(LOG_NOTICE, "NullMoth: surfvram lease audit pid=%d types_attempt=[1d:%llu 1da:%llu 2d:%llu 2da:%llu ms:%llu cube:%llu cubea:%llu 3d:%llu msa:%llu tb:%llu other:%llu] types_import=[1d:%llu 1da:%llu 2d:%llu 2da:%llu ms:%llu cube:%llu cubea:%llu 3d:%llu msa:%llu tb:%llu other:%llu] skip=[notvram:%llu root:%llu surf:%llu img:%llu swz:%llu views:%llu type:%llu usage:%llu sysmem:%llu busy:%llu shared:%llu unplaced:%llu recheck:%llu] fail=[lock:%llu pixfmt:%llu image:%llu]",
            (int)getpid(),
            nvmtl_sv_stat_load(&gSvStatAttemptTypes[0]), nvmtl_sv_stat_load(&gSvStatAttemptTypes[1]), nvmtl_sv_stat_load(&gSvStatAttemptTypes[2]),
@@ -1932,29 +1943,42 @@ static void nvmtl_surface_vram_watch(NVMTLTexture *t)
     os_unfair_lock_unlock(&gSurfVramLock);
     nvmtl_sv_arm(atomic_load_explicit(&gSvLeaseWasOn, memory_order_relaxed) ? NVMTL_SV_POLL_ON_NS : NVMTL_SV_POLL_OFF_NS);
 }
+// Build a family-VRAM buffer alias for a surface (the shared RM duplicate import). The caller owns the
+// returned buffer and placed image; on failure nothing is returned. 0 = ok.
+static int nvmtl_surface_vram_alias(IOSurfaceRef surf, NSUInteger plane, uint32_t w, uint32_t h, uint32_t vkf,
+                                    uint32_t bpp, int a8, int stex, nvk_buffer *out_vb, nvk_image *out_img)
+{
+    if (!surf || plane != 0 || IOSurfaceGetPlaneCount(surf) > 1 || !nvmtl_vk_surface_share_on()) return -1;
+    size_t row = IOSurfaceGetBytesPerRow(surf), sh = IOSurfaceGetHeight(surf);
+    if ((size_t)w * (bpp ? bpp : 4) > row || h > sh || row % 32 != 0) return -1;
+    nvk_buffer vb; memset(&vb, 0, sizeof vb);
+    if (nvmtl_ic_get(surf, row * h, &vb)) return -1;
+    memset(out_img, 0, sizeof *out_img);
+    if (nvmtl_vk_image_create_buffer_alias(w, h, vkf, bpp, a8, stex, 1, &vb, 0, row, out_img)) {
+        if (!nvmtl_ic_put(&vb)) nvmtl_vk_buffer_destroy(&vb);
+        return -1;
+    }
+    *out_vb = vb;
+    return 0;
+}
 static int nvmtl_surface_image_create(NVMTLTexture *t, IOSurfaceRef surf, NSUInteger plane, uint32_t w, uint32_t h,
                                       uint32_t vkf, uint32_t bpp, int a8, int stex)
 {
     if (surf && plane == 0 && IOSurfaceGetPlaneCount(surf) <= 1 && nvmtl_vk_surface_share_on()) {
-        size_t row = IOSurfaceGetBytesPerRow(surf), sh = IOSurfaceGetHeight(surf);
-        if ((size_t)w * (bpp ? bpp : 4) <= row && h <= sh && row % 32 == 0) {
-            nvk_buffer vb;
-            if (!nvmtl_ic_get(surf, row * h, &vb)) {
-                if (!nvmtl_vk_image_create_buffer_alias(w, h, vkf, bpp, a8, stex, 1, &vb, 0, row, &t->_i)) {
-                    t->_vramBuf = vb; t->_vramOn = YES; g_surf_vram++;
-                    nvmtl_sv_stat_import(t->_i.mtl_type);
-                    t->_vramLastUseNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
-                    nvmtl_surface_vram_watch(t);
-                    uint32_t seed = IOSurfaceGetSeed(surf);
-                    int current = nvmtl_vram_tag_current(surf, 0, seed);
-                    if (current) { t->_surfSeed = seed; t->_surfSynced = YES; }
-                    static unsigned n; if (n++ < 8 || n % 2000 == 0)
-                        nvlog("item 7: surface %u %ux%u pitch %zu -> the family's VRAM%s (vram %llu, private %llu)", (unsigned)IOSurfaceGetID(surf),
-                              w, h, row, current ? ", already current (no upload)" : "", g_surf_vram, g_surf_private);
-                    return 0;
-                }
-                if (!nvmtl_ic_put(&vb)) nvmtl_vk_buffer_destroy(&vb);
-            }
+        nvk_buffer vb; nvk_image ni; memset(&vb, 0, sizeof vb); memset(&ni, 0, sizeof ni);
+        if (!nvmtl_surface_vram_alias(surf, plane, w, h, vkf, bpp, a8, stex, &vb, &ni)) {
+            const size_t row = IOSurfaceGetBytesPerRow(surf);
+            t->_i = ni; t->_vramBuf = vb; t->_vramOn = YES; t->_vramRevoked = NO; g_surf_vram++;
+            nvmtl_sv_stat_import(t->_i.mtl_type);
+            t->_vramLastUseNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+            nvmtl_surface_vram_watch(t);
+            uint32_t seed = IOSurfaceGetSeed(surf);
+            int current = nvmtl_vram_tag_current(surf, 0, seed);
+            if (current) { t->_surfSeed = seed; t->_surfSynced = YES; }
+            static unsigned n; if (n++ < 8 || n % 2000 == 0)
+                nvlog("item 7: surface %u %ux%u pitch %zu -> the family's VRAM%s (vram %llu, private %llu)", (unsigned)IOSurfaceGetID(surf),
+                      w, h, row, current ? ", already current (no upload)" : "", g_surf_vram, g_surf_private);
+            return 0;
         }
     }
     g_surf_private++;

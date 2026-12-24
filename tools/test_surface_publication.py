@@ -85,7 +85,7 @@ static int nvmtl_vk_image_read(void *q, Image *i, void *base, size_t row) {
     memcpy(base,i->gpu,4); return 0;
 }
 @interface NVMTLTexture : NSObject {
-@public NVMTLTexture *_parent; IOSurfaceRef _surf; BOOL _vramOn, _surfSynced, _clientWritten; void *_hostPages;
+@public NVMTLTexture *_parent; IOSurfaceRef _surf; BOOL _vramOn, _vramRevoked, _surfSynced, _clientWritten; void *_hostPages;
     uint64_t _vramLastUseNs; uint32_t _surfSeed, _surfGen; NSUInteger _plane; Image _i; void *_q;
     IOSurfaceRef _y422Surf;   // NULL: not a 4:2:2 texture
 }
@@ -94,9 +94,11 @@ static int nvmtl_vk_image_read(void *q, Image *i, void *base, size_t row) {
 - (void)nvmtlSurfaceIn;
 - (BOOL)nvmtlSurfaceOut;
 - (BOOL)nvmtlSurfaceOutDirtied:(BOOL)dirtied;
+- (BOOL)nvmtlReimportSurfaceVramIfNeeded:(id)cb;
 @end
 @implementation NVMTLTexture
 - (BOOL)nvmtlSurfaceCopyable { return YES; }
+- (BOOL)nvmtlReimportSurfaceVramIfNeeded:(id)cb { (void)cb; return NO; }
 - (void)nvmtlY422SurfaceIn { assert(!"a non-4:2:2 texture took the 4:2:2 path"); }
 '''
 checks = r'''

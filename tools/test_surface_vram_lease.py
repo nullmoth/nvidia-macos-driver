@@ -72,22 +72,77 @@ check('revocation checks sole use/view safety, forces page-off, preserves the im
       all(x in rev for x in ['_vramOn', '_resRefs', '_nviews', '_swzView', '_sampledDepthView', '_ownView', '_hasSwz',
                              'nvmtl_surface_sync(self)', 'IOSurfaceLock(_surf, kIOSurfaceLockReadOnly, &seed)',
                              'nvmtl_vk_image_create_typed(_i.w, _i.h, vkf, bpp, a8, mips, _stex ? 1 : 0, _i.mtl_type, layers, &ni)',
-                             'nvmtl_surface_vram_detach(&_vramBuf)',
-                             '_vramOn = NO; _surfSynced = NO; _surfGen = 0; _surfSeed = 0;']) and
+                             'nvmtl_surface_vram_detach(&_vramBuf)', 'const size_t vb_bytes = vb.size;',
+                             '_vramOn = NO; _vramRevoked = YES; _surfSynced = NO; _surfGen = 0; _surfSeed = 0;']) and
       rev.index('IOSurfaceLock(') < rev.index('nvmtl_vk_image_create_typed(') < rev.index('nvmtl_surface_vram_detach(') <
-      rev.index('nvmtl_vk_bindless_rewrite(slot, ni.view)') < rev.index('nvmtl_vk_lease_retire(&old, &vb)') and
+      rev.index('const size_t vb_bytes = vb.size;') < rev.index('nvmtl_vk_bindless_rewrite(slot, ni.view)') <
+      rev.index('nvmtl_vk_lease_retire(&old, &vb)') < rev.index('nvmtl_sv_stat_ok(vb_bytes)') and
       'nvmtl_vk_image_destroy_immediate(&old)' not in rev and 'nvmtl_vk_buffer_destroy_immediate(&vb)' not in rev)
 reap = bounds(vk, 'static void nvmtl_image_grace_reap(void)\n{')
 check('lease retirement uses one deferred grace node with the full in-flight and begun horizon',
       'int nvmtl_vk_lease_retire(nvk_image *img, nvk_buffer *buf)' in vk and
       'int  nvmtl_vk_lease_retire(nvk_image *img, nvk_buffer *buf);' in vkh and
       'int nvmtl_vk_image_destroy_leased' not in vk and 'int nvmtl_vk_buffer_destroy_leased' not in vk and
+      'if (buf && !buf->buf) return 0;' in vk and 'if (buf) {' in vk and
       'e->seq = nvmtl_grace_seq_locked();' in vk and 'e->has_buf = 1;' in vk and
       'nvmtl_vk_image_destroy_now(&e->img);' in reap and 'if (e->has_buf)' in reap and
       't_grace_reaping = 1;' in reap and 'nvmtl_vk_buffer_destroy_body(&e->buf);' in reap and
       reap.index('nvmtl_vk_image_destroy_now(&e->img);') < reap.index('nvmtl_vk_buffer_destroy_body(&e->buf);') and
       'if (!nvmtl_vk_lease_retire(&old, &vb))' in rev and
       'nvmtl_vk_lease_retire(&old, &vb);' not in rev.replace('if (!nvmtl_vk_lease_retire(&old, &vb))', ''))
+reimp = bounds(obj, '- (BOOL)nvmtlReimportSurfaceVramIfNeeded:')
+check('P4 reimport: a revoked wrapper returns to shared family VRAM on next use and retires the private image through grace',
+      all(x in reimp for x in ['_vramRevoked', '_vramOn', 'nvmtl_surface_pending_write(cb, r)',
+                               'nvmtl_surface_vram_alias(r->_surf, r->_plane, r->_i.w, r->_i.h, vkf, bpp, a8, r->_stex ? 1 : 0, &vb, &ni)',
+                               'r->_i.placed', 'const size_t vb_bytes = vb.size;',
+                               'r->_vramOn = YES;', 'r->_vramRevoked = NO;',
+                               'nvmtl_vram_tag_set(r->_surf, r->_plane, seed);',
+                               'nvmtl_vk_bindless_rewrite(slot, ni.view)',
+                               'nvmtl_vk_lease_retire(&old, NULL)', 'nvmtl_sv_stat_reimport(1, vb_bytes)']) and
+      reimp.index('nvmtl_surface_pending_write(cb, r)') < reimp.index('nvmtl_surface_vram_alias(') <
+      reimp.index('const size_t vb_bytes = vb.size;') < reimp.index('nvmtl_vk_lease_retire(&old, NULL)') <
+      reimp.index('nvmtl_sv_stat_reimport(1, vb_bytes)') and
+      'nvmtl_vk_image_destroy_immediate(&old)' not in reimp and
+      'int nvmtl_surface_vram_alias(IOSurfaceRef surf, NSUInteger plane, uint32_t w, uint32_t h, uint32_t vkf,' in dev)
+check('P4 reimport: hooks run before every surface use (bind, render attachment, view creation, CPU replace) and after pending writes',
+      'if (nvmtl_surface_pending_write(cb, r)) return;' in bounds(obj, 'static void nvmtl_surface_in_for_cb(') and
+      'if (__atomic_load_n(&r->_vramRevoked, __ATOMIC_ACQUIRE)) [r nvmtlReimportSurfaceVramIfNeeded:cb];' in obj and
+      'if (__atomic_load_n(&r->_vramRevoked, __ATOMIC_ACQUIRE)) [r nvmtlReimportSurfaceVramIfNeeded:nil];' in obj and
+      obj.count('nvmtlReimportSurfaceVramIfNeeded:cb]') >= 4 and
+      'nvmtlReimportSurfaceVramIfNeeded:nil]' in bounds(obj, '- (id<MTLTexture>)nvmtlViewWithFormat:') and
+      'nvmtlReimportSurfaceVramIfNeeded:nil]' in bounds(obj, '- (id<MTLTexture>)newTextureViewWithPixelFormat:(MTLPixelFormat)f textureType:') and
+      'nvmtlReimportSurfaceVramIfNeeded:nil]' in bounds(obj, '- (void)replaceRegion:(MTLRegion)region mipmapLevel:(NSUInteger)level withBytes:'))
+
+def reimport_problems(o):
+    p = []
+    if '- (BOOL)nvmtlReimportSurfaceVramIfNeeded:' not in o: return ['reimport method missing']
+    r = bounds(o, '- (BOOL)nvmtlReimportSurfaceVramIfNeeded:')
+    if 'if (cb ? nvmtl_surface_pending_write(cb, r) : nvmtl_surface_pending_write_any(r)) return NO;' not in r: p.append('pending write not checked before reimport')
+    if 'nvmtl_surface_vram_alias(r->_surf' not in r: p.append('family VRAM alias not re-created')
+    if 'r->_vramOn = YES;' not in r or 'r->_vramRevoked = NO;' not in r: p.append('wrapper not switched back to VRAM')
+    if 'nvmtl_vk_bindless_rewrite(slot, ni.view)' not in r: p.append('bindless slot not rewritten to re-imported view')
+    if 'nvmtl_vk_lease_retire(&old, NULL)' not in r: p.append('old private image not retired through grace')
+    if 'nvmtl_vram_tag_set(r->_surf, r->_plane, seed);' not in r: p.append('surface tag not marked current after page-in')
+    if 'nvmtl_vk_image_destroy_immediate(&old)' in r: p.append('old private image destroyed immediately')
+    if 'if (nvmtl_surface_pending_write(cb, r)) return;' not in o: p.append('bind path does not check pending writes before reimport')
+    if 'if (__atomic_load_n(&r->_vramRevoked, __ATOMIC_ACQUIRE)) [r nvmtlReimportSurfaceVramIfNeeded:cb];' not in o: p.append('bind path does not reimport')
+    if 'if (__atomic_load_n(&r->_vramRevoked, __ATOMIC_ACQUIRE)) [r nvmtlReimportSurfaceVramIfNeeded:nil];' not in o: p.append('surface-in/view/CPU path does not reimport')
+    if '_vramOn = NO; _vramRevoked = YES;' not in o: p.append('revocation does not mark wrapper revoked')
+    return p
+
+check('P4 reimport: current re-import contract passes', reimport_problems(obj) == [])
+for label, o in [
+    ('without the pending-write guard before re-import', obj.replace('if (cb ? nvmtl_surface_pending_write(cb, r) : nvmtl_surface_pending_write_any(r)) return NO;', '')),
+    ('without re-creating the family VRAM alias', obj.replace('nvmtl_surface_vram_alias(r->_surf, r->_plane, r->_i.w, r->_i.h, vkf, bpp, a8, r->_stex ? 1 : 0, &vb, &ni)', '0')),
+    ('without switching the wrapper back to VRAM', obj.replace('r->_vramOn = YES;', 'r->_vramOn = NO;')),
+    ('without rewriting the bindless slot', obj.replace('nvmtl_vk_bindless_rewrite(slot, ni.view);', 'nvmtl_vk_bindless_rewrite(slot, old.view);')),
+    ('destroying the old private image immediately', obj.replace('nvmtl_vk_lease_retire(&old, NULL)', 'nvmtl_vk_image_destroy_immediate(&old)')),
+    ('without marking the surface current after page-in', obj.replace('nvmtl_vram_tag_set(r->_surf, r->_plane, seed);', '')),
+    ('without the SurfaceIn re-import hook', obj.replace('if (__atomic_load_n(&r->_vramRevoked, __ATOMIC_ACQUIRE)) [r nvmtlReimportSurfaceVramIfNeeded:nil];', '')),
+    ('without the bind-path re-import hook', obj.replace('if (__atomic_load_n(&r->_vramRevoked, __ATOMIC_ACQUIRE)) [r nvmtlReimportSurfaceVramIfNeeded:cb];', '')),
+    ('without marking the wrapper revoked on revocation', obj.replace('_vramOn = NO; _vramRevoked = YES;', '_vramOn = NO;')),
+]:
+    check(f'P4 reimport control: {label} is rejected', reimport_problems(o) != [])
 check('view teardown returns the root _nviews count and resref waits for a move/revoke gate before counting a new use',
       'if (_parent) __atomic_sub_fetch(&_parent->_nviews, 1, __ATOMIC_ACQ_REL);' in obj and
       'while (__atomic_load_n(&t->_rstate, __ATOMIC_ACQUIRE) == 2) sched_yield();' in obj and
@@ -113,7 +168,7 @@ def lease_problems(d, o):
     if 'nvmtl_vk_bindless_rewrite(slot, ni.view)' not in o: p.append('bindless slot not rewritten before retire')
     if 'nvmtl_vk_image_create_typed(_i.w, _i.h, vkf, bpp, a8, mips, _stex ? 1 : 0, _i.mtl_type, layers, &ni)' not in o:
         p.append('private image attributes not preserved')
-    if '_vramOn = NO; _surfSynced = NO;' not in o: p.append('state not switched to private')
+    if '_vramOn = NO; _vramRevoked = YES;' not in o: p.append('state not switched to private/revoked')
     rv = bounds(o, '- (BOOL)nvmtlRevokeSurfaceVramIfIdle {')
     if 'if (_i.vfl' in rv or '&& !_i.vfl' in rv: p.append('vfl guard rejects family VRAM alias format lists')
     return p
@@ -146,19 +201,20 @@ check('model: default off, recent use, shared cache, busy refs/views, placed/pri
 
 # P4 step 1: lease statistics and type/eligibility audit (counters only, no lease decision changes)
 stats = bounds(dev, 'static void nvmtl_sv_stats_log(')
-check('P4 stats: process-local atomic counters cover attempt/ok/skip/fail, page-off, released bytes and retirement leak',
+check('P4 stats: process-local atomic counters cover attempt/ok/skip/fail, page-off, released bytes, re-import and retirement leak',
       all(x in dev for x in ['gSvStatAttempt', 'gSvStatOk', 'gSvStatSkipTotal', 'gSvStatFailTotal',
                              'gSvStatPageoff', 'gSvStatPageoffFail', 'gSvStatRelBytes', 'gSvStatRetireLeak',
+                             'gSvStatReimportOk', 'gSvStatReimportFail', 'gSvStatReimportBytes',
                              'gSvStatAttemptTypes[11]', 'gSvStatImportTypes[11]',
                              'gSvStatSkip[NVMTL_SV_SKIP_N]', 'gSvStatFail[NVMTL_SV_FAIL_N]']) and
       'nvmtl_sv_stat_attempt(' in dev and 'nvmtl_sv_stat_import(' in dev and
       'nvmtl_sv_stat_ok(' in dev and 'nvmtl_sv_stat_skip(' in dev and 'nvmtl_sv_stat_fail(' in dev and
-      'nvmtl_sv_stat_pageoff(' in dev and 'nvmtl_sv_stat_retire_leak(' in dev)
-check('P4 stats: syslog summary reports attempt/ok/skip/fail, pageoff, relbytes and audit types/reasons without pointers',
+      'nvmtl_sv_stat_pageoff(' in dev and 'nvmtl_sv_stat_reimport(' in dev and 'nvmtl_sv_stat_retire_leak(' in dev)
+check('P4 stats: syslog summary reports attempt/ok/skip/fail, pageoff, relbytes, reimport and audit types/reasons without pointers',
       'syslog(LOG_NOTICE, "NullMoth: surfvram lease stats pid=%d lease=%d pressure=%d pstate=%d pblocks=%llu '
       'ticks=%llu reg=%lu vram=%u idle=%u '
       'revoke=%u batch=%u idle_ms=%llu attempt=%llu ok=%llu skip=%llu fail=%llu pageoff=%llu pageoff_fail=%llu '
-      'relbytes=%llu retire_leak=%llu"' in stats and
+      'relbytes=%llu reimport=%llu reimport_fail=%llu retire_leak=%llu"' in stats and
       'syslog(LOG_NOTICE, "NullMoth: surfvram lease audit pid=%d types_attempt=[1d:%llu 1da:%llu 2d:%llu 2da:%llu '
       'ms:%llu cube:%llu cubea:%llu 3d:%llu msa:%llu tb:%llu other:%llu] types_import=[' in stats and
       all(x in stats for x in ['types_attempt=[1d:', 'types_import=[1d:', 'skip=[notvram:', 'root:', 'surf:', 'img:',
@@ -180,8 +236,9 @@ check('P4 stats: every revocation path records one attempt and one outcome; page
                              'NVMTL_SV_SKIP_SYSMEM', 'NVMTL_SV_SKIP_BUSY', 'NVMTL_SV_SKIP_SHARED', 'NVMTL_SV_SKIP_UNPLACED',
                              'NVMTL_SV_SKIP_RECHECK', 'NVMTL_SV_FAIL_LOCK', 'NVMTL_SV_FAIL_PIXFMT', 'NVMTL_SV_FAIL_IMAGE']) and
       'nvmtl_sv_stat_pageoff(1)' in rev and 'nvmtl_sv_stat_pageoff(0)' in rev and
-      'nvmtl_sv_stat_ok(vb.size)' in rev and 'nvmtl_sv_stat_retire_leak()' in rev and
-      rev.index('nvmtl_sv_stat_attempt(') < rev.index('if (!_vramOn)') < rev.index('nvmtl_sv_stat_ok(vb.size)') < rev.index('return done;'))
+      'const size_t vb_bytes = vb.size;' in rev and
+      'nvmtl_sv_stat_ok(vb_bytes)' in rev and 'nvmtl_sv_stat_retire_leak()' in rev and
+      rev.index('nvmtl_sv_stat_attempt(') < rev.index('if (!_vramOn)') < rev.index('nvmtl_sv_stat_ok(vb_bytes)') < rev.index('return done;'))
 
 # P4 stats negative controls
 def stats_problems(d, o):
@@ -192,13 +249,14 @@ def stats_problems(d, o):
     if 'attempt=%llu ok=%llu skip=%llu fail=%llu' not in st: p.append('summary counters missing')
     if 'revoke=%u batch=%u idle_ms=%llu' not in st: p.append('batch/idle summary fields missing')
     if 'pressure=%d pstate=%d pblocks=%llu' not in st: p.append('pressure summary fields missing')
+    if 'reimport=%llu reimport_fail=%llu' not in st: p.append('reimport summary fields missing')
     if 'types_attempt=' not in st or 'types_import=' not in st or 'skip=[' not in st or 'fail=[' not in st: p.append('audit counters missing')
     if '%p' in st: p.append('pointer format in stats')
     if 'nvmtl_sv_stats_log(' not in tk or 'gSvLeaseWasOn' not in tk: p.append('tick does not log transitions/periodically')
     if 'nvmtl_sv_stat_attempt(_i.mtl_type)' not in rv: p.append('attempt not counted')
     if 'nvmtl_sv_stat_skip(NVMTL_SV_SKIP_SHARED)' not in rv: p.append('shared skip not counted')
     if 'nvmtl_sv_stat_fail(pf_ok ? NVMTL_SV_FAIL_IMAGE : NVMTL_SV_FAIL_PIXFMT)' not in rv: p.append('image/pixfmt failure not counted')
-    if 'nvmtl_sv_stat_ok(vb.size)' not in rv: p.append('released bytes not counted')
+    if 'const size_t vb_bytes = vb.size;' not in rv or 'nvmtl_sv_stat_ok(vb_bytes)' not in rv: p.append('released bytes not captured before retire')
     if 'nvmtl_sv_stat_import(t->_i.mtl_type)' not in d: p.append('import type not counted')
     return p
 
@@ -209,8 +267,9 @@ for label, d, o in [
     ('without attempt counting', dev, obj.replace('nvmtl_sv_stat_attempt(_i.mtl_type);', '')),
     ('without shared-cache skip counting', dev, obj.replace('nvmtl_sv_stat_skip(NVMTL_SV_SKIP_SHARED);', '')),
     ('without image/pixfmt failure counting', dev, obj.replace('nvmtl_sv_stat_fail(pf_ok ? NVMTL_SV_FAIL_IMAGE : NVMTL_SV_FAIL_PIXFMT);', '')),
-    ('without released-byte counting', dev, obj.replace('nvmtl_sv_stat_ok(vb.size);', '')),
-    ('with a pointer format in the stats line', dev.replace('relbytes=%llu retire_leak=%llu', 'relbytes=%llu ptr=%p retire_leak=%llu'), obj),
+    ('without released-byte counting', dev, obj.replace('nvmtl_sv_stat_ok(vb_bytes);', '')),
+    ('with released bytes read after retire (the old relbytes=0 bug)', dev, obj.replace('nvmtl_sv_stat_ok(vb_bytes);', 'nvmtl_sv_stat_ok(vb.size);')),
+    ('with a pointer format in the stats line', dev.replace('relbytes=%llu reimport=%llu reimport_fail=%llu retire_leak=%llu', 'relbytes=%llu reimport=%llu reimport_fail=%llu ptr=%p retire_leak=%llu'), obj),
     ('without import-type counting', dev.replace('nvmtl_sv_stat_import(t->_i.mtl_type);', ''), obj),
 ]:
     check(f'P4 stats control: {label} is rejected', stats_problems(d, o) != [])

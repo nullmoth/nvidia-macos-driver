@@ -8796,7 +8796,8 @@ void nvmtl_vk_image_destroy_immediate(nvk_image *i)
 // Unlike the env-gated grace path this is always on. Returns 0 without touching *img/*buf if allocation failed.
 int nvmtl_vk_lease_retire(nvk_image *img, nvk_buffer *buf)
 {
-    if (g_state != 1 || !img || !img->img || !buf || !buf->buf) return 0;
+    if (g_state != 1 || !img || !img->img) return 0;
+    if (buf && !buf->buf) return 0;
     nvmtl_grace_img *e = calloc(1, sizeof *e);
     if (!e) return 0;
     g_img_gone++;
@@ -8806,11 +8807,13 @@ int nvmtl_vk_lease_retire(nvk_image *img, nvk_buffer *buf)
                         (img->pool ? NVMTL_FX_POOLED : 0) | (img->placed ? NVMTL_FX_PLACED : 0), t_fx_dying);
     pthread_mutex_unlock(&g_fx_lock);
     t_fx_dying = NULL;
-    nvmtl_fx_note_buffer_gone(buf, (buf->pool ? NVMTL_FX_POOLED : 0) | (buf->placed ? NVMTL_FX_PLACED : 0));
-    nvmtl_live_relabel(buf, NVMTL_LV_DYING);
     e->img = *img; memset(img, 0, sizeof *img);
-    e->buf = *buf; memset(buf, 0, sizeof *buf);
-    e->has_buf = 1;
+    if (buf) {
+        nvmtl_fx_note_buffer_gone(buf, (buf->pool ? NVMTL_FX_POOLED : 0) | (buf->placed ? NVMTL_FX_PLACED : 0));
+        nvmtl_live_relabel(buf, NVMTL_LV_DYING);
+        e->buf = *buf; memset(buf, 0, sizeof *buf);
+        e->has_buf = 1;
+    }
     pthread_mutex_lock(&g_grace_lock);
     e->seq = nvmtl_grace_seq_locked();
     if (g_grace_tail) g_grace_tail->next = e; else g_grace_head = e;

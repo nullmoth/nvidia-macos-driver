@@ -1382,14 +1382,18 @@ static void nvmtl_surface_overwrite_recorded(NVMTLCommandBuffer *cb, NVMTLTextur
     [cb->_surfOverwrites addObject:r];
 }
 static BOOL nvmtl_surface_pending_write(NVMTLCommandBuffer *cb, NVMTLTexture *t);
+static BOOL nvmtl_surface_pending_write_any(NVMTLTexture *t);
 static void nvmtl_surface_in_for_cb(NVMTLCommandBuffer *cb, NVMTLTexture *t) {
     if (!t) return;
     NVMTLTexture *r = t->_parent ? t->_parent : t;
-    if (cb && r->_surf && [cb->_surfOverwrites containsObject:r]) return;
     // A prior committed buffer defines this GPU backing's contents.
     // Importing the old CPU surface here would run ahead of this buffer and
     // overwrite that earlier GPU write. Queue order or the application's event supplies the dependency.
     if (nvmtl_surface_pending_write(cb, r)) return;
+    // A leased-out wrapper returns to the shared family-VRAM path before its next use. Do this
+    // before the overwrite early return too: a clear pass still wants the fast shared image.
+    if (__atomic_load_n(&r->_vramRevoked, __ATOMIC_ACQUIRE)) [r nvmtlReimportSurfaceVramIfNeeded:cb];
+    if (cb && r->_surf && [cb->_surfOverwrites containsObject:r]) return;
     [t nvmtlSurfaceIn];
 }
 static unsigned nvmtl_surf_id(NVMTLTexture *t) { NVMTLTexture *r = (t && t->_parent) ? t->_parent : t; return (r && r->_surf) ? (unsigned)IOSurfaceGetID(r->_surf) : 0u; }
@@ -1704,6 +1708,7 @@ static uint64_t nvmtl_host_pages_cookie(IOSurfaceRef s)
     if (_y422Surf) { [self nvmtlY422SurfaceIn]; return; }
     NVMTLTexture *r = _parent ? _parent : self;
     if (!r->_surf) return;
+    if (__atomic_load_n(&r->_vramRevoked, __ATOMIC_ACQUIRE)) [r nvmtlReimportSurfaceVramIfNeeded:nil];
     if (r->_vramOn) __atomic_store_n(&r->_vramLastUseNs, clock_gettime_nsec_np(CLOCK_UPTIME_RAW), __ATOMIC_RELEASE);
     @synchronized (nvmtl_surface_sync(r)) {
     if (r->_clientWritten) nvmtl_busy_wait(r->_surf, r->_plane);
@@ -1880,11 +1885,12 @@ static void nvmtl_surface_remark_later(NVMTLTexture *r, uint32_t seed) {
                             // every submit in flight or command buffer already begun at this point has completed.
                             nvk_image old = _i;
                             nvk_buffer vb = _vramBuf;
+                            const size_t vb_bytes = vb.size;
                             const BOOL slot_ok = (_resid & (1ull << 62)) != 0;
                             const uint32_t slot = (uint32_t)(_resid & 0xffffffffu);
                             _i = ni;
                             memset(&_vramBuf, 0, sizeof _vramBuf);
-                            _vramOn = NO; _surfSynced = NO; _surfGen = 0; _surfSeed = 0;
+                            _vramOn = NO; _vramRevoked = YES; _surfSynced = NO; _surfGen = 0; _surfSeed = 0;
                             if (slot_ok) {
                                 nvmtl_vk_bindless_rewrite(slot, ni.view);
                                 nvmtl_vk_bindless_put_storage(slot, _stex ? ni.view : NULL);
@@ -1894,7 +1900,7 @@ static void nvmtl_surface_remark_later(NVMTLTexture *r, uint32_t seed) {
                                 static unsigned leakLease; if (leakLease++ < 4)
                                     nvlog("surfvram lease: OOM retiring the old alias and imported buffer; leaking both instead of freeing early");
                             }
-                            nvmtl_sv_stat_ok(vb.size);
+                            nvmtl_sv_stat_ok(vb_bytes);
                             done = YES;
                             static unsigned said; if (said++ < 16 || said % 256 == 0)
                                 nvlog("surfvram lease: surface %u plane %lu dropped its family VRAM import (%ux%u, now private; #%u)",
@@ -1919,6 +1925,65 @@ static void nvmtl_surface_remark_later(NVMTLTexture *r, uint32_t seed) {
         }
     }
     __atomic_store_n(&_rstate, 0, __ATOMIC_RELEASE);
+    return done;
+}
+// A revoked wrapper that the application touches again goes back to the shared family-VRAM alias instead of
+// staying on the private-image copy path forever. This keeps the idle lease from turning long-lived WindowServer,
+// IINA or terminal wrappers into slow copies. The old private image is retired through the same grace horizon
+// as the revocation; if the family import is refused (pressure/VRAM), the private image stays and works as before.
+- (BOOL)nvmtlReimportSurfaceVramIfNeeded:(NVMTLCommandBuffer *)cb {
+    NVMTLTexture *r = _parent ? _parent : self;
+    if (!r || !__atomic_load_n(&r->_vramRevoked, __ATOMIC_ACQUIRE) || __atomic_load_n(&r->_vramOn, __ATOMIC_ACQUIRE)) return NO;
+    if (!r->_surf || r->_plane != 0 || r->_parent || r->_viewParent || r->_hasSwz || r->_tbView || r->_ownView || r->_swzView || r->_sampledDepthView) return NO;
+    if (__atomic_load_n(&r->_nviews, __ATOMIC_ACQUIRE)) return NO;
+    if (cb ? nvmtl_surface_pending_write(cb, r) : nvmtl_surface_pending_write_any(r)) return NO;
+    int z = 0;
+    if (!__atomic_compare_exchange_n(&r->_rstate, &z, 2, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return NO;
+    BOOL done = NO;
+    @synchronized (r) {
+        if (__atomic_load_n(&r->_vramRevoked, __ATOMIC_ACQUIRE) && !__atomic_load_n(&r->_vramOn, __ATOMIC_ACQUIRE)
+            && r->_surf && !r->_parent && !r->_viewParent && !r->_hasSwz && !r->_tbView && !r->_ownView && !r->_swzView && !r->_sampledDepthView
+            && !__atomic_load_n(&r->_nviews, __ATOMIC_ACQUIRE) && r->_i.img && !r->_i.placed) {
+            @synchronized (nvmtl_surface_sync(r)) {
+                extern int nvmtl_pixfmt_public(MTLPixelFormat f, uint32_t *vk, uint32_t *bpp, int *a8);
+                uint32_t vkf = 0, bpp = 0; int a8 = 0;
+                if (!nvmtl_pixfmt_public(r->_fmt, &vkf, &bpp, &a8) && vkf) {
+                    nvk_buffer vb; nvk_image ni; memset(&vb, 0, sizeof vb); memset(&ni, 0, sizeof ni);
+                    if (!nvmtl_surface_vram_alias(r->_surf, r->_plane, r->_i.w, r->_i.h, vkf, bpp, a8, r->_stex ? 1 : 0, &vb, &ni)) {
+                        nvk_image old = r->_i;
+                        const size_t vb_bytes = vb.size;
+                        const BOOL slot_ok = (r->_resid & (1ull << 62)) != 0;
+                        const uint32_t slot = (uint32_t)(r->_resid & 0xffffffffu);
+                        r->_i = ni;
+                        r->_vramBuf = vb;
+                        r->_vramOn = YES;
+                        r->_vramRevoked = NO;
+                        const uint32_t seed = IOSurfaceGetSeed(r->_surf);
+                        r->_surfSeed = seed; r->_surfSynced = YES; r->_surfGen = 0;
+                        r->_vramLastUseNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+                        nvmtl_vram_tag_set(r->_surf, r->_plane, seed);
+                        if (slot_ok) {
+                            nvmtl_vk_bindless_rewrite(slot, ni.view);
+                            nvmtl_vk_bindless_put_storage(slot, r->_stex ? ni.view : NULL);
+                        }
+                        if (!nvmtl_vk_lease_retire(&old, NULL)) {
+                            nvmtl_sv_stat_retire_leak();
+                            static unsigned leakReimport; if (leakReimport++ < 4)
+                                nvlog("surfvram lease: OOM retiring the old private image on re-import; leaking it instead of freeing early");
+                        }
+                        nvmtl_sv_stat_reimport(1, vb_bytes);
+                        done = YES;
+                        static unsigned said; if (said++ < 16 || said % 256 == 0)
+                            nvlog("surfvram lease: surface %u plane %lu re-imported family VRAM (%ux%u; #%u)",
+                                  (unsigned)IOSurfaceGetID(r->_surf), (unsigned long)r->_plane, r->_i.w, r->_i.h, said);
+                    } else {
+                        nvmtl_sv_stat_reimport(0, 0);
+                    }
+                }
+            }
+        }
+    }
+    __atomic_store_n(&r->_rstate, 0, __ATOMIC_RELEASE);
     return done;
 }
 - (NSUInteger)height { return MAX(1u, [self nvi]->h >> _baseLevel); }
@@ -2121,6 +2186,7 @@ static void nvmtl_mip_autofill(NVMTLTexture *t, const void *bytes, size_t row, M
 - (void)replaceRegion:(MTLRegion)region mipmapLevel:(NSUInteger)level withBytes:(const void *)bytes bytesPerRow:(NSUInteger)row {
     if (!nvmtl_region_fits(region, level, 0)) { nvlog("replaceRegion: the region does not fit the copy path — REFUSED"); return; }
     if (_y422) { if ([self nvmtlY422Region:region level:level slice:0 what:"replaceRegion"]) [self nvmtlY422Replace:region withBytes:bytes bytesPerRow:row]; return; }
+    { NVMTLTexture *rr = _parent ? _parent : self; if (__atomic_load_n(&rr->_vramRevoked, __ATOMIC_ACQUIRE)) [rr nvmtlReimportSurfaceVramIfNeeded:nil]; }
     if (level >= [self mipmapLevelCount]) { nvlog("replaceRegion: mip level %lu — this texture has %lu", (unsigned long)level, (unsigned long)[self mipmapLevelCount]); return; }
     if (region.size.depth > 1 || region.origin.z) { [self replaceRegion:region mipmapLevel:level slice:0 withBytes:bytes bytesPerRow:row bytesPerImage:row * region.size.height]; return; }
     { int was = nvtrace_scope([self nvi]->w, [self nvi]->h);
@@ -2140,6 +2206,7 @@ static void nvmtl_mip_autofill(NVMTLTexture *t, const void *bytes, size_t row, M
             withBytes:(const void *)bytes bytesPerRow:(NSUInteger)row bytesPerImage:(NSUInteger)img {
     if (!nvmtl_region_fits(region, level, slice)) { nvlog("replaceRegion:slice: the region does not fit the copy path — REFUSED"); return; }
     if (_y422) { if ([self nvmtlY422Region:region level:level slice:slice what:"replaceRegion"]) [self nvmtlY422Replace:region withBytes:bytes bytesPerRow:row]; return; }
+    { NVMTLTexture *rr = _parent ? _parent : self; if (__atomic_load_n(&rr->_vramRevoked, __ATOMIC_ACQUIRE)) [rr nvmtlReimportSurfaceVramIfNeeded:nil]; }
     if (_tbView) {
         id<MTLBuffer> bb = (id<MTLBuffer>)_backBuf; uint8_t *dst = (uint8_t *)[bb contents];
         if (!dst || region.origin.x > _i.w || region.size.width > _i.w - region.origin.x) { nvlog("replaceRegion: texture buffer is not CPU-visible or the region is outside it"); return; }
@@ -2171,6 +2238,7 @@ static NVMTLTexture *nvmtl_texbuf_view(NVMTLTexture *t, MTLPixelFormat f) {
     return nvmtl_texbuf_make(t->_backBuf, d, t->_backOff);
 }
 - (id<MTLTexture>)nvmtlViewWithFormat:(MTLPixelFormat)f levels:(NSRange)levels {
+    { NVMTLTexture *root = _parent ? _parent : self; if (__atomic_load_n(&root->_vramRevoked, __ATOMIC_ACQUIRE)) [root nvmtlReimportSurfaceVramIfNeeded:nil]; }
     if (!levels.length || levels.location >= self.mipmapLevelCount || levels.length > self.mipmapLevelCount - levels.location) return nil;
     if ([self nvi]->mtl_type == 9) return nvmtl_texbuf_view(self, f);
     NVMTLTexture *v = [NVMTLTexture new];
@@ -2217,6 +2285,7 @@ static uint32_t nvmtl_tex_attach_vkfmt(NVMTLTexture *t, int *a8) {
 }
 - (id<MTLTexture>)newTextureViewWithPixelFormat:(MTLPixelFormat)f textureType:(MTLTextureType)tt
                                          levels:(NSRange)levels slices:(NSRange)slices {
+    { NVMTLTexture *root = _parent ? _parent : self; if (__atomic_load_n(&root->_vramRevoked, __ATOMIC_ACQUIRE)) [root nvmtlReimportSurfaceVramIfNeeded:nil]; }
     NSUInteger availableSlices = self.textureType == MTLTextureTypeCube ? 6 : self.textureType == MTLTextureTypeCubeArray ? self.arrayLength * 6 : self.arrayLength;
     if (!levels.length || levels.location >= self.mipmapLevelCount || levels.length > self.mipmapLevelCount - levels.location ||
         !slices.length || slices.location >= availableSlices || slices.length > availableSlices - slices.location) return nil;
@@ -4329,6 +4398,7 @@ static BOOL nvmtl_pixel_sampler_update(NSMutableDictionary *states, NSString *in
         if (![(id)tx isKindOfClass:[NVMTLTexture class]]) { nvlog("encoder: apps2 colour %u is a %s, not our texture — pass REFUSED", i, object_getClassName(tx)); return NO; }
         NVMTLTexture *t = (NVMTLTexture *)tx; uint32_t cw = 0, ch = 0;
         _colTex[i] = t;
+        { NVMTLTexture *sr = t->_parent ? t->_parent : t; if (__atomic_load_n(&sr->_vramRevoked, __ATOMIC_ACQUIRE)) [sr nvmtlReimportSurfaceVramIfNeeded:cb]; }
         uint32_t zslice = [t nvi]->mtl_type == 7 ? (uint32_t)ca.depthPlane : (uint32_t)ca.slice;
         if (ca.depthPlane && [t nvi]->mtl_type != 7) { static int said;
             if (said++ < 4) nvlog("encoder: apps2 colour %u sets depthPlane %lu on a texture of type %u, which is not 3D — depthPlane IGNORED, its slice %lu is used", i, (unsigned long)ca.depthPlane, [t nvi]->mtl_type, (unsigned long)ca.slice); }
@@ -4358,6 +4428,7 @@ static BOOL nvmtl_pixel_sampler_update(NSMutableDictionary *states, NSString *in
         if ((sa == MTLStoreActionMultisampleResolve || sa == MTLStoreActionStoreAndMultisampleResolve || sa == MTLStoreActionUnknown) && rx) {
             if (![(id)rx isKindOfClass:[NVMTLTexture class]]) { nvlog("encoder: apps2 resolve %u is a %s, not our texture — pass REFUSED", i, object_getClassName(rx)); return NO; }
             NVMTLTexture *r = (NVMTLTexture *)rx; uint32_t rw = 0, rh = 0;
+            { NVMTLTexture *rr = r->_parent ? r->_parent : r; if (__atomic_load_n(&rr->_vramRevoked, __ATOMIC_ACQUIRE)) [rr nvmtlReimportSurfaceVramIfNeeded:cb]; }
             int ra8 = 0; uint32_t rvk = nvmtl_tex_attach_vkfmt(r, &ra8);
             if (nvmtl_vk_cmd_attachment_view_n(&cb->_c, [r nvi], 0, r->_baseLevel + (uint32_t)ca.resolveLevel, r->_baseSlice + (uint32_t)ca.resolveSlice, NL, rvk, ra8, &_pass.resview[i], &rw, &rh)) return NO;
             _pass.res[i] = [r nvi]; _pass.resw[i] = rw; _pass.resh[i] = rh;
@@ -4372,6 +4443,7 @@ static BOOL nvmtl_pixel_sampler_update(NSMutableDictionary *states, NSString *in
         if (da.texture && sa.texture && da.texture != sa.texture) { static int said; if (!said++) nvlog("encoder: apps2 separate depth and stencil textures — the stencil texture is NOT attached (one depth/stencil attachment)"); }
         MTLRenderPassAttachmentDescriptor *which = da.texture ? (MTLRenderPassAttachmentDescriptor *)da : (MTLRenderPassAttachmentDescriptor *)sa;
         NVMTLTexture *dt = (NVMTLTexture *)dtx; uint32_t dw = 0, dh = 0;
+        { NVMTLTexture *dr = dt->_parent ? dt->_parent : dt; if (__atomic_load_n(&dr->_vramRevoked, __ATOMIC_ACQUIRE)) [dr nvmtlReimportSurfaceVramIfNeeded:cb]; }
         if (nvmtl_vk_cmd_attachment_view_n(&cb->_c, [dt nvi], 1, dt->_baseLevel + (uint32_t)which.level, dt->_baseSlice + (uint32_t)which.slice, NL, 0, 0, &_pass.dsview, &dw, &dh)) return NO;
         {
             MTLStoreAction dsa = da.storeAction, ssa = sa.storeAction;
@@ -4380,6 +4452,7 @@ static BOOL nvmtl_pixel_sampler_update(NSMutableDictionary *states, NSString *in
             id<MTLTexture> drx = dr ? da.resolveTexture : sr ? sa.resolveTexture : nil;
             if (drx && [(id)drx isKindOfClass:[NVMTLTexture class]]) {
                 NVMTLTexture *r = (NVMTLTexture *)drx; uint32_t rw = 0, rh = 0;
+                { NVMTLTexture *rr = r->_parent ? r->_parent : r; if (__atomic_load_n(&rr->_vramRevoked, __ATOMIC_ACQUIRE)) [rr nvmtlReimportSurfaceVramIfNeeded:cb]; }
                 MTLRenderPassAttachmentDescriptor *rw_ = dr ? (MTLRenderPassAttachmentDescriptor *)da : (MTLRenderPassAttachmentDescriptor *)sa;
                 if (nvmtl_vk_cmd_attachment_view_n(&cb->_c, [r nvi], 1, r->_baseLevel + (uint32_t)rw_.resolveLevel, r->_baseSlice + (uint32_t)rw_.resolveSlice, NL, 0, 0, &_pass.dresview, &rw, &rh)) return NO;
                 _pass.dres = [r nvi];
