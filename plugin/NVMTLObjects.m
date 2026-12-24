@@ -1832,13 +1832,27 @@ static void nvmtl_surface_remark_later(NVMTLTexture *r, uint32_t seed) {
 // private image. The caller has verified no command buffer holds it (_resRefs==0) and the idle timeout passed.
 - (NSUInteger)width  { return MAX(1u, [self nvi]->w >> _baseLevel); }
 - (BOOL)nvmtlRevokeSurfaceVramIfIdle {
+    // P4 step 1 audit: classify every call without changing what is eligible or when it is revoked.
+    nvmtl_sv_stat_attempt(_i.mtl_type);
     // Only a root IOSurface wrapper whose import is a placed alias can be swapped. A view or any extra view, swizzle
     // or ownership wrapper must keep using the shared image; reject those before touching _rstate.
-    if (!_vramOn || _parent || _viewParent || !_surf || !_i.img || _hasSwz) return NO;
-    if (__atomic_load_n(&_nviews, __ATOMIC_ACQUIRE) || _swzView || _sampledDepthView || _tbView || _ownView) return NO;
-    if (_i.vfl || _i.samples > 1 || _i.mtl_type == 4 || _i.mtl_type > 7 || (_i.usage & 0x20u) || _i.sysmem) return NO;
+    if (!_vramOn) { nvmtl_sv_stat_skip(NVMTL_SV_SKIP_NOT_VRAM); return NO; }
+    if (_parent || _viewParent) { nvmtl_sv_stat_skip(NVMTL_SV_SKIP_ROOT); return NO; }
+    if (!_surf) { nvmtl_sv_stat_skip(NVMTL_SV_SKIP_SURF); return NO; }
+    if (!_i.img) { nvmtl_sv_stat_skip(NVMTL_SV_SKIP_IMG); return NO; }
+    if (_hasSwz) { nvmtl_sv_stat_skip(NVMTL_SV_SKIP_SWZ); return NO; }
+    if (__atomic_load_n(&_nviews, __ATOMIC_ACQUIRE) || _swzView || _sampledDepthView || _tbView || _ownView) {
+        nvmtl_sv_stat_skip(NVMTL_SV_SKIP_VIEWS); return NO;
+    }
+    if (_i.vfl || _i.samples > 1 || _i.mtl_type == 4 || _i.mtl_type > 7) {
+        nvmtl_sv_stat_skip(NVMTL_SV_SKIP_TYPE); return NO;
+    }
+    if (_i.usage & 0x20u) { nvmtl_sv_stat_skip(NVMTL_SV_SKIP_USAGE); return NO; }
+    if (_i.sysmem) { nvmtl_sv_stat_skip(NVMTL_SV_SKIP_SYSMEM); return NO; }
     int z = 0;
-    if (!__atomic_compare_exchange_n(&_rstate, &z, 2, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return NO;
+    if (!__atomic_compare_exchange_n(&_rstate, &z, 2, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        nvmtl_sv_stat_skip(NVMTL_SV_SKIP_BUSY); return NO;
+    }
     BOOL done = NO;
     @synchronized (self) {
         if (_vramOn && !__atomic_load_n(&_resRefs, __ATOMIC_ACQUIRE) && !_parent && !_viewParent && _surf && _i.img && _i.placed
@@ -1848,13 +1862,14 @@ static void nvmtl_surface_remark_later(NVMTLTexture *r, uint32_t seed) {
                 uint32_t seed = 0;
                 if (IOSurfaceLock(_surf, kIOSurfaceLockReadOnly, &seed) == kIOReturnSuccess) {
                     IOSurfaceUnlock(_surf, kIOSurfaceLockReadOnly, NULL);
+                    nvmtl_sv_stat_pageoff(1);
                     uint32_t vkf = 0, bpp = 0; int a8 = 0;
                     extern int nvmtl_pixfmt_public(MTLPixelFormat f, uint32_t *vk, uint32_t *bpp, int *a8);
                     nvk_image ni; memset(&ni, 0, sizeof ni);
                     const uint32_t mips = _i.mips ? _i.mips : 1;
                     const uint32_t layers = _i.layers ? _i.layers : 1;
-                    if (!nvmtl_pixfmt_public(_fmt, &vkf, &bpp, &a8) &&
-                        nvmtl_vk_image_create_typed(_i.w, _i.h, vkf, bpp, a8, mips, _stex ? 1 : 0, _i.mtl_type, layers, &ni) == 0) {
+                    const int pf_ok = nvmtl_pixfmt_public(_fmt, &vkf, &bpp, &a8) == 0;
+                    if (pf_ok && nvmtl_vk_image_create_typed(_i.w, _i.h, vkf, bpp, a8, mips, _stex ? 1 : 0, _i.mtl_type, layers, &ni) == 0) {
                         if (nvmtl_surface_vram_detach(&_vramBuf) >= 0) {
                             // Swap to the private image, point every bindless slot at its view, then retire the old
                             // placed alias and imported buffer through NVK's deferred queue. They stay allocated until
@@ -1871,20 +1886,30 @@ static void nvmtl_surface_remark_later(NVMTLTexture *r, uint32_t seed) {
                                 nvmtl_vk_bindless_put_storage(slot, _stex ? ni.view : NULL);
                             }
                             if (!nvmtl_vk_lease_retire(&old, &vb)) {
+                                nvmtl_sv_stat_retire_leak();
                                 static unsigned leakLease; if (leakLease++ < 4)
                                     nvlog("surfvram lease: OOM retiring the old alias and imported buffer; leaking both instead of freeing early");
                             }
+                            nvmtl_sv_stat_ok(vb.size);
                             done = YES;
                             static unsigned said; if (said++ < 16 || said % 256 == 0)
                                 nvlog("surfvram lease: surface %u plane %lu dropped its family VRAM import (%ux%u, now private; #%u)",
                                       (unsigned)IOSurfaceGetID(_surf), (unsigned long)_plane, _i.w, _i.h, said);
                         } else {
+                            nvmtl_sv_stat_skip(NVMTL_SV_SKIP_SHARED);
                             nvmtl_vk_image_destroy_immediate(&ni);
                         }
+                    } else {
+                        nvmtl_sv_stat_fail(pf_ok ? NVMTL_SV_FAIL_IMAGE : NVMTL_SV_FAIL_PIXFMT);
                     }
                     if (!done) __atomic_store_n(&_vramLastUseNs, clock_gettime_nsec_np(CLOCK_UPTIME_RAW), __ATOMIC_RELEASE);
+                } else {
+                    nvmtl_sv_stat_pageoff(0);
+                    nvmtl_sv_stat_fail(NVMTL_SV_FAIL_LOCK);
                 }
             }
+        } else {
+            nvmtl_sv_stat_skip(!_i.placed ? NVMTL_SV_SKIP_UNPLACED : NVMTL_SV_SKIP_RECHECK);
         }
     }
     __atomic_store_n(&_rstate, 0, __ATOMIC_RELEASE);

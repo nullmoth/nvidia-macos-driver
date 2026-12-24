@@ -139,5 +139,104 @@ check('model: default off, recent use, shared cache, busy refs/views, placed/pri
       not eligible(base, 1, 4000, nviews=1) and not eligible(base, 1, 4000, shared=True) and
       not eligible(base, 1, 4000, placed=False) and not eligible({**base, 'surf': False}, 1, 4000))
 
+# P4 step 1: lease statistics and type/eligibility audit (counters only, no lease decision changes)
+stats = bounds(dev, 'static void nvmtl_sv_stats_log(')
+check('P4 stats: process-local atomic counters cover attempt/ok/skip/fail, page-off, released bytes and retirement leak',
+      all(x in dev for x in ['gSvStatAttempt', 'gSvStatOk', 'gSvStatSkipTotal', 'gSvStatFailTotal',
+                             'gSvStatPageoff', 'gSvStatPageoffFail', 'gSvStatRelBytes', 'gSvStatRetireLeak',
+                             'gSvStatAttemptTypes[11]', 'gSvStatImportTypes[11]',
+                             'gSvStatSkip[NVMTL_SV_SKIP_N]', 'gSvStatFail[NVMTL_SV_FAIL_N]']) and
+      'nvmtl_sv_stat_attempt(' in dev and 'nvmtl_sv_stat_import(' in dev and
+      'nvmtl_sv_stat_ok(' in dev and 'nvmtl_sv_stat_skip(' in dev and 'nvmtl_sv_stat_fail(' in dev and
+      'nvmtl_sv_stat_pageoff(' in dev and 'nvmtl_sv_stat_retire_leak(' in dev)
+check('P4 stats: syslog summary reports attempt/ok/skip/fail, pageoff, relbytes and audit types/reasons without pointers',
+      'syslog(LOG_NOTICE, "NullMoth: surfvram lease stats pid=%d lease=%d ticks=%llu reg=%lu vram=%u idle=%u '
+      'attempt=%llu ok=%llu skip=%llu fail=%llu pageoff=%llu pageoff_fail=%llu relbytes=%llu retire_leak=%llu"' in stats and
+      'syslog(LOG_NOTICE, "NullMoth: surfvram lease audit pid=%d types_attempt=[1d:%llu 1da:%llu 2d:%llu 2da:%llu '
+      'ms:%llu cube:%llu cubea:%llu 3d:%llu msa:%llu tb:%llu other:%llu] types_import=[' in stats and
+      all(x in stats for x in ['types_attempt=[1d:', 'types_import=[1d:', 'skip=[notvram:', 'root:', 'surf:', 'img:',
+                             'swz:', 'views:', 'type:', 'usage:', 'sysmem:', 'busy:', 'shared:', 'unplaced:', 'recheck:',
+                             'fail=[lock:', 'pixfmt:', 'image:']) and
+      '%p' not in stats and 'IOSurfaceGetID' not in stats and '&_surf' not in stats)
+check('P4 stats: tick logs on lease transition, first ticks and every 60 ticks, and never logs while lease stays off',
+      'gSvStatTicks' in tick and 'gSvLeaseWasOn' in tick and 'nvmtl_sv_stats_log((unsigned long)all.count, vram, idleN, lease)' in tick and
+      'lease ? (wasOn != lease || ticks <= 4 || ticks % 60 == 0) : (wasOn != lease)' in tick and
+      'nvmtl_sv_stats_log(' in tick and
+      'nvmtl_sv_stat_import(t->_i.mtl_type)' in dev)
+check('P4 stats: every revocation path records one attempt and one outcome; page-off and released bytes are counted',
+      rev.count('nvmtl_sv_stat_attempt(_i.mtl_type)') == 1 and
+      rev.count('return NO;') == 10 and
+      all(x in rev for x in ['NVMTL_SV_SKIP_NOT_VRAM', 'NVMTL_SV_SKIP_ROOT', 'NVMTL_SV_SKIP_SURF', 'NVMTL_SV_SKIP_IMG',
+                             'NVMTL_SV_SKIP_SWZ', 'NVMTL_SV_SKIP_VIEWS', 'NVMTL_SV_SKIP_TYPE', 'NVMTL_SV_SKIP_USAGE',
+                             'NVMTL_SV_SKIP_SYSMEM', 'NVMTL_SV_SKIP_BUSY', 'NVMTL_SV_SKIP_SHARED', 'NVMTL_SV_SKIP_UNPLACED',
+                             'NVMTL_SV_SKIP_RECHECK', 'NVMTL_SV_FAIL_LOCK', 'NVMTL_SV_FAIL_PIXFMT', 'NVMTL_SV_FAIL_IMAGE']) and
+      'nvmtl_sv_stat_pageoff(1)' in rev and 'nvmtl_sv_stat_pageoff(0)' in rev and
+      'nvmtl_sv_stat_ok(vb.size)' in rev and 'nvmtl_sv_stat_retire_leak()' in rev and
+      rev.index('nvmtl_sv_stat_attempt(') < rev.index('if (!_vramOn)') < rev.index('nvmtl_sv_stat_ok(vb.size)') < rev.index('return done;'))
+
+# P4 stats negative controls
+def stats_problems(d, o):
+    p = []
+    st = bounds(d, 'static void nvmtl_sv_stats_log(') if 'static void nvmtl_sv_stats_log(' in d else ''
+    tk = bounds(d, 'static void nvmtl_sv_tick(void)\n{') if 'static void nvmtl_sv_tick(void)\n{' in d else ''
+    rv = bounds(o, '- (BOOL)nvmtlRevokeSurfaceVramIfIdle {') if '- (BOOL)nvmtlRevokeSurfaceVramIfIdle {' in o else ''
+    if 'attempt=%llu ok=%llu skip=%llu fail=%llu' not in st: p.append('summary counters missing')
+    if 'types_attempt=' not in st or 'types_import=' not in st or 'skip=[' not in st or 'fail=[' not in st: p.append('audit counters missing')
+    if '%p' in st: p.append('pointer format in stats')
+    if 'nvmtl_sv_stats_log(' not in tk or 'gSvLeaseWasOn' not in tk: p.append('tick does not log transitions/periodically')
+    if 'nvmtl_sv_stat_attempt(_i.mtl_type)' not in rv: p.append('attempt not counted')
+    if 'nvmtl_sv_stat_skip(NVMTL_SV_SKIP_SHARED)' not in rv: p.append('shared skip not counted')
+    if 'nvmtl_sv_stat_fail(pf_ok ? NVMTL_SV_FAIL_IMAGE : NVMTL_SV_FAIL_PIXFMT)' not in rv: p.append('image/pixfmt failure not counted')
+    if 'nvmtl_sv_stat_ok(vb.size)' not in rv: p.append('released bytes not counted')
+    if 'nvmtl_sv_stat_import(t->_i.mtl_type)' not in d: p.append('import type not counted')
+    return p
+
+
+check('P4 stats: current audit contract passes', stats_problems(dev, obj) == [])
+for label, d, o in [
+    ('without the stats line', dev.replace('nvmtl_sv_stats_log((unsigned long)all.count, vram, idleN, lease)', '0'), obj),
+    ('without attempt counting', dev, obj.replace('nvmtl_sv_stat_attempt(_i.mtl_type);', '')),
+    ('without shared-cache skip counting', dev, obj.replace('nvmtl_sv_stat_skip(NVMTL_SV_SKIP_SHARED);', '')),
+    ('without image/pixfmt failure counting', dev, obj.replace('nvmtl_sv_stat_fail(pf_ok ? NVMTL_SV_FAIL_IMAGE : NVMTL_SV_FAIL_PIXFMT);', '')),
+    ('without released-byte counting', dev, obj.replace('nvmtl_sv_stat_ok(vb.size);', '')),
+    ('with a pointer format in the stats line', dev.replace('relbytes=%llu retire_leak=%llu', 'relbytes=%llu ptr=%p retire_leak=%llu'), obj),
+    ('without import-type counting', dev.replace('nvmtl_sv_stat_import(t->_i.mtl_type);', ''), obj),
+]:
+    check(f'P4 stats control: {label} is rejected', stats_problems(d, o) != [])
+
+# model: every attempt has exactly one outcome and type buckets match the audit labels
+TYPE_NAMES = ['1d', '1da', '2d', '2da', 'ms', 'cube', 'cubea', '3d', 'msa', 'tb', 'other']
+def type_bucket(t): return t if 0 <= t < 10 else 10
+def sv_model(lease_on=True, vram=True, root=True, surf=True, img=True, swz=False, views=False, typ_ok=True,
+             usage_ok=True, sysmem=False, busy=False, shared=False, placed=True, lock=True, pixfmt=True, create=True,
+             retire=True):
+    st = {'attempt': 0, 'ok': 0, 'skip': 0, 'fail': 0, 'pageoff': 0, 'pageoff_fail': 0, 'relbytes': 0, 'leak': 0}
+    if not lease_on:
+        return st
+    st['attempt'] += 1
+    if not vram or not root or not surf or not img or swz or views or not typ_ok or not usage_ok or sysmem or busy:
+        st['skip'] += 1; return st
+    if not placed:
+        st['skip'] += 1; return st
+    if not lock:
+        st['pageoff_fail'] += 1; st['fail'] += 1; return st
+    st['pageoff'] += 1
+    if not pixfmt or not create:
+        st['fail'] += 1; return st
+    if shared:
+        st['skip'] += 1; return st
+    st['ok'] += 1; st['relbytes'] += 4096
+    if not retire: st['leak'] += 1
+    return st
+check('P4 stats model: ok+skip+fail == attempt for every outcome and released bytes/leaks are exact',
+      all((lambda s: s['ok'] + s['skip'] + s['fail'] == s['attempt'])(sv_model(**kw)) for kw in [
+          {}, {'lease_on': False}, {'vram': False}, {'root': False}, {'surf': False}, {'img': False}, {'swz': True},
+          {'views': True}, {'typ_ok': False}, {'usage_ok': False}, {'sysmem': True}, {'busy': True}, {'placed': False},
+          {'lock': False}, {'pixfmt': False}, {'create': False}, {'shared': True}, {'retire': False}]) and
+      sv_model()['relbytes'] == 4096 and sv_model(retire=False)['leak'] == 1 and sv_model(lease_on=False)['attempt'] == 0)
+check('P4 stats model: texture type buckets cover 1D..texture-buffer and collapse unknown types to other',
+      [type_bucket(i) for i in range(10)] == list(range(10)) and type_bucket(10) == 10 and type_bucket(99) == 10 and
+      len(TYPE_NAMES) == 11)
+
 print('PASS' if not fails else 'FAILED')
 sys.exit(1 if fails else 0)

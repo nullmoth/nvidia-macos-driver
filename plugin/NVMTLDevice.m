@@ -1692,6 +1692,76 @@ static int nvmtl_surface_vram_detach(nvk_buffer *b)
     os_unfair_lock_unlock(&g_ic_lock);
     return shared ? -1 : 0;
 }
+// Phase 3C12/P4 step 1: lease statistics and type/eligibility audit (counters only; no lease decision changes).
+// Counts are process-local atomics and are reported through syslog so the release WindowServer plugin (whose file log is
+// suppressed for privileged processes) can be audited from the unified log. Default lease=0 never logs stats.
+enum {
+    NVMTL_SV_SKIP_NOT_VRAM = 0, NVMTL_SV_SKIP_ROOT, NVMTL_SV_SKIP_SURF, NVMTL_SV_SKIP_IMG, NVMTL_SV_SKIP_SWZ,
+    NVMTL_SV_SKIP_VIEWS, NVMTL_SV_SKIP_TYPE, NVMTL_SV_SKIP_USAGE, NVMTL_SV_SKIP_SYSMEM, NVMTL_SV_SKIP_BUSY,
+    NVMTL_SV_SKIP_SHARED, NVMTL_SV_SKIP_UNPLACED, NVMTL_SV_SKIP_RECHECK, NVMTL_SV_SKIP_N
+};
+enum { NVMTL_SV_FAIL_LOCK = 0, NVMTL_SV_FAIL_PIXFMT, NVMTL_SV_FAIL_IMAGE, NVMTL_SV_FAIL_N };
+static _Atomic unsigned long long gSvStatTicks, gSvStatAttempt, gSvStatOk, gSvStatSkipTotal, gSvStatFailTotal;
+static _Atomic unsigned long long gSvStatPageoff, gSvStatPageoffFail, gSvStatRelBytes, gSvStatRetireLeak;
+static _Atomic unsigned long long gSvStatAttemptTypes[11], gSvStatImportTypes[11];
+static _Atomic unsigned long long gSvStatSkip[NVMTL_SV_SKIP_N], gSvStatFail[NVMTL_SV_FAIL_N];
+static _Atomic int gSvLeaseWasOn;
+static unsigned nvmtl_sv_type_bucket(uint32_t t) { return t < 10 ? t : 10; }
+static void nvmtl_sv_stat_attempt(uint32_t mtl_type)
+{
+    atomic_fetch_add_explicit(&gSvStatAttempt, 1, memory_order_relaxed);
+    atomic_fetch_add_explicit(&gSvStatAttemptTypes[nvmtl_sv_type_bucket(mtl_type)], 1, memory_order_relaxed);
+}
+static void nvmtl_sv_stat_import(uint32_t mtl_type)
+{
+    atomic_fetch_add_explicit(&gSvStatImportTypes[nvmtl_sv_type_bucket(mtl_type)], 1, memory_order_relaxed);
+}
+static void nvmtl_sv_stat_ok(size_t bytes)
+{
+    atomic_fetch_add_explicit(&gSvStatOk, 1, memory_order_relaxed);
+    atomic_fetch_add_explicit(&gSvStatRelBytes, (unsigned long long)bytes, memory_order_relaxed);
+}
+static void nvmtl_sv_stat_skip(unsigned reason)
+{
+    if (reason < NVMTL_SV_SKIP_N) atomic_fetch_add_explicit(&gSvStatSkip[reason], 1, memory_order_relaxed);
+    atomic_fetch_add_explicit(&gSvStatSkipTotal, 1, memory_order_relaxed);
+}
+static void nvmtl_sv_stat_fail(unsigned reason)
+{
+    if (reason < NVMTL_SV_FAIL_N) atomic_fetch_add_explicit(&gSvStatFail[reason], 1, memory_order_relaxed);
+    atomic_fetch_add_explicit(&gSvStatFailTotal, 1, memory_order_relaxed);
+}
+static void nvmtl_sv_stat_pageoff(int ok)
+{
+    atomic_fetch_add_explicit(ok ? &gSvStatPageoff : &gSvStatPageoffFail, 1, memory_order_relaxed);
+}
+static void nvmtl_sv_stat_retire_leak(void) { atomic_fetch_add_explicit(&gSvStatRetireLeak, 1, memory_order_relaxed); }
+static unsigned long long nvmtl_sv_stat_load(const _Atomic unsigned long long *p) { return atomic_load_explicit(p, memory_order_relaxed); }
+static void nvmtl_sv_stats_log(unsigned long reg, unsigned vram, unsigned idle, int lease)
+{
+    const unsigned long long ticks = nvmtl_sv_stat_load(&gSvStatTicks);
+    syslog(LOG_NOTICE, "NullMoth: surfvram lease stats pid=%d lease=%d ticks=%llu reg=%lu vram=%u idle=%u attempt=%llu ok=%llu skip=%llu fail=%llu pageoff=%llu pageoff_fail=%llu relbytes=%llu retire_leak=%llu",
+           (int)getpid(), lease, ticks, reg, vram, idle,
+           nvmtl_sv_stat_load(&gSvStatAttempt), nvmtl_sv_stat_load(&gSvStatOk), nvmtl_sv_stat_load(&gSvStatSkipTotal),
+           nvmtl_sv_stat_load(&gSvStatFailTotal), nvmtl_sv_stat_load(&gSvStatPageoff), nvmtl_sv_stat_load(&gSvStatPageoffFail),
+           nvmtl_sv_stat_load(&gSvStatRelBytes), nvmtl_sv_stat_load(&gSvStatRetireLeak));
+    syslog(LOG_NOTICE, "NullMoth: surfvram lease audit pid=%d types_attempt=[1d:%llu 1da:%llu 2d:%llu 2da:%llu ms:%llu cube:%llu cubea:%llu 3d:%llu msa:%llu tb:%llu other:%llu] types_import=[1d:%llu 1da:%llu 2d:%llu 2da:%llu ms:%llu cube:%llu cubea:%llu 3d:%llu msa:%llu tb:%llu other:%llu] skip=[notvram:%llu root:%llu surf:%llu img:%llu swz:%llu views:%llu type:%llu usage:%llu sysmem:%llu busy:%llu shared:%llu unplaced:%llu recheck:%llu] fail=[lock:%llu pixfmt:%llu image:%llu]",
+           (int)getpid(),
+           nvmtl_sv_stat_load(&gSvStatAttemptTypes[0]), nvmtl_sv_stat_load(&gSvStatAttemptTypes[1]), nvmtl_sv_stat_load(&gSvStatAttemptTypes[2]),
+           nvmtl_sv_stat_load(&gSvStatAttemptTypes[3]), nvmtl_sv_stat_load(&gSvStatAttemptTypes[4]), nvmtl_sv_stat_load(&gSvStatAttemptTypes[5]),
+           nvmtl_sv_stat_load(&gSvStatAttemptTypes[6]), nvmtl_sv_stat_load(&gSvStatAttemptTypes[7]), nvmtl_sv_stat_load(&gSvStatAttemptTypes[8]),
+           nvmtl_sv_stat_load(&gSvStatAttemptTypes[9]), nvmtl_sv_stat_load(&gSvStatAttemptTypes[10]),
+           nvmtl_sv_stat_load(&gSvStatImportTypes[0]), nvmtl_sv_stat_load(&gSvStatImportTypes[1]), nvmtl_sv_stat_load(&gSvStatImportTypes[2]),
+           nvmtl_sv_stat_load(&gSvStatImportTypes[3]), nvmtl_sv_stat_load(&gSvStatImportTypes[4]), nvmtl_sv_stat_load(&gSvStatImportTypes[5]),
+           nvmtl_sv_stat_load(&gSvStatImportTypes[6]), nvmtl_sv_stat_load(&gSvStatImportTypes[7]), nvmtl_sv_stat_load(&gSvStatImportTypes[8]),
+           nvmtl_sv_stat_load(&gSvStatImportTypes[9]), nvmtl_sv_stat_load(&gSvStatImportTypes[10]),
+           nvmtl_sv_stat_load(&gSvStatSkip[0]), nvmtl_sv_stat_load(&gSvStatSkip[1]), nvmtl_sv_stat_load(&gSvStatSkip[2]),
+           nvmtl_sv_stat_load(&gSvStatSkip[3]), nvmtl_sv_stat_load(&gSvStatSkip[4]), nvmtl_sv_stat_load(&gSvStatSkip[5]),
+           nvmtl_sv_stat_load(&gSvStatSkip[6]), nvmtl_sv_stat_load(&gSvStatSkip[7]), nvmtl_sv_stat_load(&gSvStatSkip[8]),
+           nvmtl_sv_stat_load(&gSvStatSkip[9]), nvmtl_sv_stat_load(&gSvStatSkip[10]), nvmtl_sv_stat_load(&gSvStatSkip[11]),
+           nvmtl_sv_stat_load(&gSvStatSkip[12]), nvmtl_sv_stat_load(&gSvStatFail[0]), nvmtl_sv_stat_load(&gSvStatFail[1]),
+           nvmtl_sv_stat_load(&gSvStatFail[2]));
+}
 static int nvmtl_surface_lease_on(void)
 {
     int v = 0; size_t n = sizeof v;
@@ -1736,14 +1806,21 @@ static void nvmtl_sv_tick(void)
     const int lease = nvmtl_surface_lease_on();
     const uint64_t idle = nvmtl_surface_vram_idle_ns();
     const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    unsigned vram = 0, idleN = 0;
     for (id o in all) {
         if (![o isKindOfClass:[NVMTLTexture class]]) continue;
         NVMTLTexture *t = o;
+        if (__atomic_load_n(&t->_vramOn, __ATOMIC_ACQUIRE)) vram++;
         if (!__atomic_load_n(&t->_vramOn, __ATOMIC_ACQUIRE) || !lease) continue;
         const uint64_t last = __atomic_load_n(&t->_vramLastUseNs, __ATOMIC_ACQUIRE);
         if (!last || now < last || now - last < idle) continue;
+        idleN++;
         [t nvmtlRevokeSurfaceVramIfIdle];
     }
+    const unsigned long long ticks = atomic_fetch_add_explicit(&gSvStatTicks, 1, memory_order_relaxed) + 1;
+    const int wasOn = atomic_exchange_explicit(&gSvLeaseWasOn, lease, memory_order_relaxed);
+    if (lease ? (wasOn != lease || ticks <= 4 || ticks % 60 == 0) : (wasOn != lease))
+        nvmtl_sv_stats_log((unsigned long)all.count, vram, idleN, lease);
     int more = 0;
     os_unfair_lock_lock(&gSurfVramLock);
     for (id o in gSurfVramReg)
@@ -1770,6 +1847,7 @@ static int nvmtl_surface_image_create(NVMTLTexture *t, IOSurfaceRef surf, NSUInt
             if (!nvmtl_ic_get(surf, row * h, &vb)) {
                 if (!nvmtl_vk_image_create_buffer_alias(w, h, vkf, bpp, a8, stex, 1, &vb, 0, row, &t->_i)) {
                     t->_vramBuf = vb; t->_vramOn = YES; g_surf_vram++;
+                    nvmtl_sv_stat_import(t->_i.mtl_type);
                     t->_vramLastUseNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
                     nvmtl_surface_vram_watch(t);
                     uint32_t seed = IOSurfaceGetSeed(surf);
