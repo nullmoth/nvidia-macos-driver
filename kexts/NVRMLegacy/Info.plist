@@ -24,6 +24,17 @@
 			<key>IOUserClientClass</key><string>NVRMLegacyClient</string>
 			<key>IOProbeScore</key><integer>100</integer>
 		</dict>
+		<!-- the laptop's VBIOS for NVIDIA's driver; probed before NVDAStartupWeb (score 200000) -->
+		<key>NVRMLegacyRom</key>
+		<dict>
+			<key>CFBundleIdentifier</key><string>com.nullmoth.NVRMLegacy</string>
+			<key>IOClass</key><string>NVRMLegacyRom</string>
+			<key>IOProviderClass</key><string>IOPCIDevice</string>
+			<key>IOPCIClassMatch</key><string>0x03000000&amp;0xff000000</string>
+			<key>IOPCIMatch</key><string>0x000010de&amp;0x0000ffff</string>
+			<key>IOMatchCategory</key><string>NVRMLegacyRom</string>
+			<key>IOProbeScore</key><integer>300000</integer>
+		</dict>
 	</dict>
 	<key>OSBundleLibraries</key>
 	<dict>
@@ -33,6 +44,7 @@
 		<key>com.apple.kpi.mach</key><string>19.0</string>
 		<key>com.apple.kpi.unsupported</key><string>19.0</string>
 		<key>com.apple.iokit.IOPCIFamily</key><string>2.9</string>
+		<key>com.apple.iokit.IOGraphicsFamily</key><string>530</string>
 		<key>com.nvidia.web.NVDAResmanWeb</key><string>1.2.0</string>
 	</dict>
 	<key>OSBundleRequired</key><string>Safe Boot</string>

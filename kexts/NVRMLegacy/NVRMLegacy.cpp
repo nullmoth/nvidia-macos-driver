@@ -24,12 +24,16 @@
 #include <IOKit/IOMemoryDescriptor.h>
 #include <IOKit/IOSubMemoryDescriptor.h>
 #include <IOKit/pci/IOPCIDevice.h>
+#include <IOKit/acpi/IOACPIPlatformDevice.h>
 #include <libkern/OSAtomic.h>
 #include <sys/proc.h>
 #include <sys/kauth.h>
 #include <kern/task.h>
 #include <pexpert/pexpert.h>
 #include "nvrml_policy.h"
+#include "nvrml_rom.h"
+#include "nvrml_screens.h"
+#include <IOKit/graphics/IOFramebuffer.h>
 
 extern "C" {
 #include "nvtypes.h"
@@ -72,7 +76,7 @@ NvU32 NvRmMapMemoryDma(NvU32 hClient, NvU32 hDevice, NvU32 hDma, NvU32 hMemory, 
 NvU32 NvRmUnmapMemoryDma(NvU32 hClient, NvU32 hDevice, NvU32 hDma, NvU32 hMemory, NvU32 flags, NvU64 dmaOffset);
 NvU32 NvRmDupObject(NvU32 hClient, NvU32 hParent, NvU32 hObjectDest, NvU32 hClientSrc, NvU32 hObjectSrc,
                     NvU32 flags);
-NvU32 NvRmIsInitialized(void);
+NvU8 NvRmIsInitialized(void);      // sets only the low byte of the register: read as 32 bits it is true at random
 
 extern struct pmap *kernel_pmap;
 ppnum_t pmap_find_phys(struct pmap *map, addr64_t va);
@@ -159,7 +163,7 @@ static_assert(sizeof(N610Mem) == sizeof(NV_MEMORY_ALLOCATION_PARAMS), "NV_MEMORY
 
 static_assert(DRF_SHIFTMASK(NVOS04_FLAGS_PRIVILEGED_CHANNEL) == kNvrmlChanPrivileged, "nvrml_policy.h flag bit");
 static_assert(DRF_SHIFTMASK(NVOS04_FLAGS_CHANNEL_DENY_PHYSICAL_MODE_CE) == kNvrmlChanDenyPhysCE, "nvrml_policy.h flag bit");
-// boot-arg nvrmlchan: channels for accounts other than root and the window server (nvrml_channel_admit). Read once at start.
+// boot-arg nvrmlchan: channels for accounts other than root and the window server (nvrml_channel_admit). Read at start; setProperties can set it later.
 static uint32_t gChanValve = 0;
 
 // Connection types, as the userland driver opens them: 0 = control node, 1 = device node.
@@ -239,6 +243,7 @@ class NVRMLegacy : public IOService {
 public:
     bool start(IOService *provider) override;
     void stop(IOService *provider) override;
+    IOReturn setProperties(OSObject *props) override;
     IOReturn newUserClient(task_t owningTask, void *securityID, UInt32 type, OSDictionary *properties,
                            IOUserClient **handler) override;
     IOReturn callPlatformFunction(const OSSymbol *fn, bool wait, void *p1, void *p2, void *p3, void *p4) override;
@@ -251,22 +256,101 @@ public:
     // connection that is waiting for NVAccel. Order: fLock, then fAccelLock; nothing takes them the other way round.
     NvrmlAccel fAccel;
     IOLock *fAccelLock = nullptr;
+private:
+    static void waitForRm(void *self, wait_result_t);
+    void claim(NvU32 gpu);
+    IOReturn releaseScreens();
+    bool fScreensOut = false;           // under fLock
+    volatile bool fReady = false;       // the RM has the card; before that no call may reach the RM
+    volatile bool fStop = false, fWaiting = false;
+};
+
+// Gives NVIDIA's RM the laptop's VBIOS (nvrml_rom.h). It has to be there before NVDAStartupWeb's probe, which brings the
+// card up. IOKit first picks every driver that matches and loads its kext, then probes them by score, so the higher score
+// is what puts this one first. Making NVDAStartupWeb match on a property set here does not work: it is then not picked in
+// this round, and Apple's IONDRVFramebuffer takes its match category. probe does all the work and never starts anything.
+class NVRMLegacyRom : public IOService {
+    OSDeclareDefaultStructors(NVRMLegacyRom)
+public:
+    IOService *probe(IOService *provider, SInt32 *score) override;
 };
 
 OSDefineMetaClassAndStructors(NVRMLegacy, IOService)
+OSDefineMetaClassAndStructors(NVRMLegacyRom, IOService)
 OSDefineMetaClassAndStructors(NVRMLegacyClient, IOUserClient)
 
 // ---------------------------------------------------------------------------------------------------------------
+// The laptop's VBIOS
+
+static int readAcpiRom(void *ctx, uint32_t off, uint8_t *dst)
+{
+    OSNumber *o = OSNumber::withNumber(off, 32), *l = OSNumber::withNumber(kNvrmlRomChunk, 32);
+    OSObject *args[] = { o, l }, *res = nullptr;
+    int got = -1;
+    if (o && l && ((IOACPIPlatformDevice *)ctx)->evaluateObject("_ROM", &res, args, 2) == kIOReturnSuccess)
+        if (OSData *d = OSDynamicCast(OSData, res)) {
+            const unsigned n = d->getLength() < kNvrmlRomChunk ? d->getLength() : kNvrmlRomChunk;
+            memcpy(dst, d->getBytesNoCopy(), n);
+            got = (int)n;
+        }
+    OSSafeReleaseNULL(res); OSSafeReleaseNULL(o); OSSafeReleaseNULL(l);
+    return got;
+}
+
+static void supplyRom(IOPCIDevice *pci)
+{
+    uint32_t on = 1;
+    PE_parse_boot_argn("nvrmlrom", &on, sizeof on);
+    if (!on) { LOG("VBIOS: nvrmlrom=0, the laptop's firmware is not asked"); return; }
+    if (pci->getProperty("NVDA,BMP")) { LOG("VBIOS: NVDA,BMP is set already, kept"); return; }
+    OSObject *held = pci->copyProperty("acpi-device");
+    // By name, as NVIDIA's own driver does it: no link against the ACPI family
+    IOACPIPlatformDevice *acpi = held && held->metaCast("IOACPIPlatformDevice") ? (IOACPIPlatformDevice *)held : nullptr;
+    if (!acpi || acpi->validateObject("_ROM") != kIOReturnSuccess) LOG("VBIOS: none in this Mac's firmware; the card has to have its own");
+    else if (NvRmIsInitialized()) LOG("VBIOS: too late, NVIDIA's RM is already up");
+    else if (uint8_t *buf = (uint8_t *)IOMallocZero(kNvrmlRomMax)) {
+        const char *why = "";
+        const uint16_t dev = pci->configRead16(kIOPCIConfigDeviceID);
+        const uint32_t n = nvrml_rom_read(readAcpiRom, acpi, buf, pci->configRead16(kIOPCIConfigVendorID), dev, &why);
+        OSData *d = n ? OSData::withBytes(buf, n) : nullptr;
+        if (d && pci->setProperty("NVDA,BMP", d)) LOG("VBIOS: %u bytes for 10de:%04x from the laptop's firmware", n, dev);
+        else LOG("VBIOS: the laptop's firmware image is not used: %s", n ? "no memory" : why);
+        OSSafeReleaseNULL(d);
+        IOFree(buf, kNvrmlRomMax);
+    }
+    OSSafeReleaseNULL(held);
+}
+
+IOService *NVRMLegacyRom::probe(IOService *provider, SInt32 *)
+{
+    IOPCIDevice *pci = OSDynamicCast(IOPCIDevice, provider);
+    if (!pci || pci->getProperty("nvrml-rom")) return nullptr;
+    supplyRom(pci);
+    pci->setProperty("nvrml-rom", "checked");
+    return nullptr;
+}
+
+// ---------------------------------------------------------------------------------------------------------------
 // Service
+
+// The RM's id of the card on PCI bus `bus` (the only one it lists, if none is on that bus), 0 when it lists no card.
+// NvRmIsInitialized says only that the RM is there; this is what says that it took the card.
+static NvU32 attachedGpu(NvU32 bus)
+{
+    NvU32 c = 0, ids[32], id = 0;
+    if (NvRmAllocRoot(&c) != NV_OK) return 0;
+    for (NvU32 &i : ids) i = ~0u;
+    if (NvRmControl(c, c, 0x201, ids, sizeof ids) == NV_OK)      // GPU_GET_ATTACHED_IDS, as nvrml_accel.h
+        for (NvU32 i : ids) if (i != ~0u && (!id || ((i >> 8) & 0xFF) == bus)) id = i;
+    NvRmFree(c, c, c);
+    return id;
+}
 
 bool NVRMLegacy::start(IOService *provider)
 {
     if (!IOService::start(provider)) return false;
     fPci = OSDynamicCast(IOPCIDevice, provider);
     if (!fPci) return false;
-    // The RM brings the GPU up from NVDAStartupWeb's probe; wait for it (bounded) rather than racing it.
-    for (int i = 0; i < 300 && !NvRmIsInitialized(); i++) IOSleep(100);
-    if (!NvRmIsInitialized()) { LOG("NVIDIA's RM did not come up in 30 s; not starting"); return false; }
     fLock = IOLockAlloc();
     fAccelLock = IOLockAlloc();
     if (!fLock || !fAccelLock) return false;
@@ -274,18 +358,146 @@ bool NVRMLegacy::start(IOService *provider)
     if (gChanValve) LOG("nvrmlchan=%u: GPU channels for every account (%s)", gChanValve,
                         gChanValve == 1 ? "physical-mode copies denied" : "the RM's own channel privilege");
     setName("NVRMLegacy");
+    // The RM brings the card up when WindowServer first opens the web driver's framebuffer, and WindowServer starts only
+    // when every driver's start() has returned. Waiting here would hold up the very thing waited for.
+    thread_t t = nullptr;
+    fWaiting = true;
+    retain();
+    if (kernel_thread_start(waitForRm, this, &t) != KERN_SUCCESS) { fWaiting = false; release(); return false; }
+    thread_deallocate(t);
+    return true;
+}
+
+void NVRMLegacy::waitForRm(void *self, wait_result_t)
+{
+    NVRMLegacy *me = (NVRMLegacy *)self;
+    LOG("waiting for NVIDIA's RM to start the card");
+    for (int i = 0; i < 6000 && !me->fStop && !NvRmIsInitialized(); i++) IOSleep(100);
+    NvU32 gpu = 0;
+    if (!me->fStop && NvRmIsInitialized())
+        for (int i = 0; i < 100 && !me->fStop && !(gpu = attachedGpu(me->fPci->getBusNumber())); i++) IOSleep(100);
+    if (gpu && !me->fStop) me->claim(gpu);
+    else if (!me->fStop) LOG("%s", NvRmIsInitialized() ? "NVIDIA's RM is up, but it does not list the card" : "NVIDIA's RM did not come up in 10 minutes");
+    me->fWaiting = false;
+    me->release();
+    thread_terminate(current_thread());
+}
+
+// The RM has the card: from here on clients and NVAccel are served.
+void NVRMLegacy::claim(NvU32 gpu)
+{
+    LOG("NVIDIA's RM started the card, GPU id 0x%x", gpu);
+    fPci->setProperty("nvrml-gpu-id", gpu, 32);
+    fReady = true;
     registerService();
-    // NVAccel waits for this before it starts on the card (the same handshake NVRM.kext gives it).
+    // NVAccel starts only on a card with this property (the same handshake NVRM.kext gives it).
     fPci->setProperty("nvrm-claimed", kOSBooleanTrue);
     LOG("ready on %04x:%04x", fPci->configRead16(kIOPCIConfigVendorID), fPci->configRead16(kIOPCIConfigDeviceID));
-    // NVAccel's wait for nvrm-claimed can hold up this start() on the same matching thread until it gives up (#777), so
-    // the card is offered again now that it is claimed. A driver already running on it keeps its match category.
+    // NVAccel was refused while the card was not claimed, so the card is offered again (#777). A driver already running on
+    // it keeps its match category.
     fPci->registerService();
-    return true;
+}
+
+// Two members of IOGraphicsFamily that its headers do not declare. Both are exported.
+extern "C" IOService *IOFB_copyController(IOFramebuffer *fb, int how) __asm("__ZN13IOFramebuffer14copyControllerEi");
+extern "C" void IOFB_unhook(void *controller, IOFramebuffer *fb) __asm("__ZN14IOFBController8unhookFBEP13IOFramebuffer");
+
+struct NvrmlFbPeek : public IOFramebuffer {      // reads two flags the family keeps for its subclasses
+    static bool isDead(IOFramebuffer *fb)   { return ((NvrmlFbPeek *)fb)->dead; }
+    static bool isOpened(IOFramebuffer *fb) { return ((NvrmlFbPeek *)fb)->opened; }
+};
+
+struct NvrmlGate : public IOWorkLoop {
+    static void close(IOWorkLoop *w) { ((NvrmlGate *)w)->closeGate(); }
+    static void open(IOWorkLoop *w)  { ((NvrmlGate *)w)->openGate(); }
+};
+
+// See nvrml_screens.h. Everything is decided and done with the family's two gates closed, in the order the family closes them.
+IOReturn NVRMLegacy::releaseScreens()
+{
+    enum { kMax = 8, kSlots = 32 };
+    IOFramebuffer *fb[kMax] = {};
+    unsigned n = 0;
+    bool more = false;
+    OSIterator *it = IORegistryIterator::iterateOver(fPci, gIOServicePlane, kIORegistryIterateRecursively);
+    if (!it) return kIOReturnNoMemory;
+    while (OSObject *o = it->getNextObject()) {
+        IOFramebuffer *f = OSDynamicCast(IOFramebuffer, o);
+        if (!f) continue;
+        if (n == kMax) { more = true; break; }
+        f->retain();
+        fb[n++] = f;
+    }
+    it->release();
+
+    NvrmlScreensVerdict v = more ? kScreensOdd : n ? kScreensRelease : kScreensNone;
+    IOWorkLoop *sys = n ? fb[0]->getGraphicsSystemWorkLoop() : nullptr;
+    if (v == kScreensRelease && !sys) v = kScreensNotTried;
+    if (v == kScreensRelease) {
+        NvrmlGate::close(sys);
+        NvrmlScreen s[kMax] = {};
+        IOService *c = nullptr;
+        for (unsigned i = 0; i < n; i++) {
+            s[i].dead = NvrmlFbPeek::isDead(fb[i]);
+            s[i].opened = NvrmlFbPeek::isOpened(fb[i]);
+            if (!fb[i]->getWorkLoop()) continue;            // no controller yet; copyController would make one
+            IOService *x = IOFB_copyController(fb[i], 2);
+            s[i].controller = x;
+            if (!c) c = x; else if (x) x->release();
+        }
+        IOWorkLoop *own = fb[0]->getWorkLoop();
+        if (own) NvrmlGate::close(own);
+        // struct IOFBController: the framebuffers by index at 0x18, the highest index in use at 0x194.
+        const void *const *slots = c ? (const void *const *)((const char *)c + 0x18) : nullptr;
+        const uint32_t top = c ? *(const uint32_t *)((const char *)c + 0x194) : kSlots;
+        v = nvrml_screens_check(s, (const void *const *)fb, n, slots, c && top < kSlots ? top + 1 : 0);
+        if (v == kScreensRelease) for (unsigned i = 0; i < n; i++) IOFB_unhook(c, fb[i]);
+        if (own) NvrmlGate::open(own);
+        NvrmlGate::open(sys);
+        if (c) c->release();
+    }
+    for (unsigned i = 0; i < n; i++) fb[i]->release();
+    LOG("empty screens on the card: %u, %s", n, nvrml_screens_text(v));
+    setProperty("nvrml-screens", nvrml_screens_text(v));
+    return v == kScreensRelease || v == kScreensNone ? kIOReturnSuccess : v == kScreensNotTried ? kIOReturnNotReady : kIOReturnUnsupported;
+}
+
+// Root only. {"nvrml-metal" = 1 or 2} starts NVAccel on the running card, as the boot-args nvaccel=1 and nvrmlchan=1 or 2
+// would. It lasts until the next restart, so a crash in the Metal path does not come back at every start.
+// {"nvrml-screens" = 1} takes the card's empty screens out of the display power vote, also until the next restart.
+IOReturn NVRMLegacy::setProperties(OSObject *props)
+{
+    OSDictionary *d = OSDynamicCast(OSDictionary, props);
+    OSNumber *n = d ? OSDynamicCast(OSNumber, d->getObject("nvrml-metal")) : nullptr;
+    OSNumber *w = d ? OSDynamicCast(OSNumber, d->getObject("nvrml-screens")) : nullptr;
+    if (!n && !w) return IOService::setProperties(props);
+    if (IOUserClient::clientHasPrivilege(current_task(), kIOClientPrivilegeAdministrator) != kIOReturnSuccess) return kIOReturnNotPrivileged;
+    if (!fReady) return kIOReturnNotReady;
+    if (w) {
+        if (w->unsigned32BitValue() != 1) return kIOReturnBadArgument;
+        IOLockLock(fLock);
+        const bool done = fScreensOut;
+        fScreensOut = true;                 // one caller at a time, and never twice
+        IOLockUnlock(fLock);
+        if (!done) {
+            const IOReturn r = releaseScreens();
+            if (r != kIOReturnSuccess) { IOLockLock(fLock); fScreensOut = false; IOLockUnlock(fLock); return r; }
+        }
+        if (!n) return kIOReturnSuccess;
+    }
+    const uint32_t v = n->unsigned32BitValue();
+    if (v != 1 && v != 2) return kIOReturnBadArgument;
+    gChanValve = v;
+    LOG("Metal asked for until the next restart (channels %u)", v);
+    fPci->setProperty("nvrml-metal", kOSBooleanTrue);
+    fPci->registerService();        // offers the card to NVAccel again
+    return kIOReturnSuccess;
 }
 
 void NVRMLegacy::stop(IOService *provider)
 {
+    fStop = true;
+    while (fWaiting) IOSleep(10);
     if (fAccelLock) { IOLockLock(fAccelLock); fAccel.stop(); IOLockUnlock(fAccelLock); IOLockFree(fAccelLock); fAccelLock = nullptr; }
     if (fLock) { IOLockFree(fLock); fLock = nullptr; }
     IOService::stop(provider);
@@ -295,6 +507,7 @@ IOReturn NVRMLegacy::newUserClient(task_t owningTask, void *securityID, UInt32 t
                                    IOUserClient **handler)
 {
     if (type != kTypeCtl && type != kTypeDev) return kIOReturnBadArgument;
+    if (!fReady) return kIOReturnNotReady;
     // nvrml_policy.h: no connection for ordinary accounts (mapping, allocation and control requests are passed to the
     // RM with kernel privilege and are not filtered per request yet)
     const uint32_t uid = kauth_getuid();
@@ -320,6 +533,7 @@ IOReturn NVRMLegacy::callPlatformFunction(const OSSymbol *fn, bool wait, void *p
         const UInt32 type = (UInt32)(uintptr_t)p2;
         if (!out || !p1 || (type != kTypeCtl && type != kTypeDev)) return kIOReturnBadArgument;
         *out = nullptr;
+        if (!fReady) return kIOReturnNotReady;
         NVRMLegacyClient *c = OSTypeAlloc(NVRMLegacyClient);
         if (!c) return kIOReturnNoMemory;
         c->setOwner(this);
@@ -333,6 +547,7 @@ IOReturn NVRMLegacy::callPlatformFunction(const OSSymbol *fn, bool wait, void *p
     for (unsigned i = 0; fn && p1 && fAccelLock && i < sizeof names / sizeof names[0]; i++) {
         if (!fn->isEqualTo(names[i])) continue;
         IOReturn r = kIOReturnNotReady;
+        if (!fReady) return r;
         IOLockLock(fAccelLock);
         if (fAccel.ready(fPci->getBusNumber())) {
             bool ok = true;

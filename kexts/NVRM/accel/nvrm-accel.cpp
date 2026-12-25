@@ -893,9 +893,18 @@ public:
         }
 #else
         uint32_t gate = 0;
-        if (!PE_parse_boot_argn("nvaccel", &gate, sizeof gate) || !gate) { ALOG("boot-arg nvaccel=1 absent: NOT starting (boot-loop guard)"); return false; }
+        // NVRMLegacy sets nvrml-metal when root asks for Metal on the running card, until the next restart
+        const bool asked = provider && provider->getProperty("nvrml-metal") == kOSBooleanTrue;
+        if (!asked && (!PE_parse_boot_argn("nvaccel", &gate, sizeof gate) || !gate)) { ALOG("boot-arg nvaccel=1 absent: NOT starting (boot-loop guard)"); return false; }
         if (IOPCIDevice *pci = OSDynamicCast(IOPCIDevice, provider)) {
             unsigned waited = 0;
+            // On NVIDIA's web driver (NVRMLegacy) the RM comes up only once WindowServer runs, and WindowServer waits for
+            // this start() to return. NVRMLegacy offers the card again when the RM has it.
+            if (pci->getProperty("nvrml-rom") && pci->getProperty("nvrm-claimed") != kOSBooleanTrue) {
+                ALOG("NVRMLegacy has not claimed %04x:%04x yet - not starting now; offered again when it does",
+                     pci->configRead16(0x00), pci->configRead16(0x02));
+                return false;
+            }
             while (pci->getProperty("nvrm-claimed") != kOSBooleanTrue && waited < 300) { IOSleep(100); waited++; }
             if (pci->getProperty("nvrm-claimed") != kOSBooleanTrue) {
                 ALOG("NVRM never claimed %04x:%04x in 30 s - NOT starting the accelerator on a GPU with no RM",

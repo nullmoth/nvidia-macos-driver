@@ -9,7 +9,8 @@
 # The main installer (package/install.sh) is not used for these cards: it installs the open RM, which cannot drive them.
 #   1. checks macOS 26 and an NVIDIA Maxwell or Pascal card (device id 1340-1d7f, Kepler ranges excluded)
 #   2. checks the set against SHA256SUMS and every kext signature
-#   3. sets NVIDIA's OS lock (NVDARequiredOS) to this system's build in a staging copy and signs it again
+#   3. sets NVIDIA's OS lock (NVDARequiredOS) to this system's build in a staging copy, checks that the
+#      bridge's VBIOS step comes before NVDAStartupWeb, and signs it again
 #   4. test-links NVDAStartupWeb and NVDAResmanWeb against this system's kernel collections
 #   5. copies the kexts to /Library/Extensions (what it replaces is kept in /Library/NullMoth/legacyrm/replaced-<time>,
 #      readable by root only, outside the folder macOS loads kexts from); a failed copy puts everything back
@@ -186,6 +187,12 @@ cp -R "$SET/Extensions/"*.kext "$STAGE/" || fail "staging copy"
 BUILD=$(sw_vers -buildVersion)
 /usr/libexec/PlistBuddy -c "Set :IOKitPersonalities:NVDAStartup:NVDARequiredOS $BUILD" "$STAGE/NVDAStartupWeb.kext/Contents/Info.plist" \
   || fail "NVDARequiredOS not found where expected"
+# NVDAStartupWeb's probe brings the card up. The bridge's NVRMLegacyRom has to hand over the VBIOS a laptop keeps in its
+# own firmware before that. Both are probed in one round, highest score first.
+if ROM=$(/usr/libexec/PlistBuddy -c "Print :IOKitPersonalities:NVRMLegacyRom:IOProbeScore" "$STAGE/NVRMLegacy.kext/Contents/Info.plist" 2>/dev/null); then
+  NVS=$(/usr/libexec/PlistBuddy -c "Print :IOKitPersonalities:NVDAStartup:IOProbeScore" "$STAGE/NVDAStartupWeb.kext/Contents/Info.plist" 2>/dev/null)
+  [ "$ROM" -gt "${NVS:-999999999}" ] 2>/dev/null || fail "the bridge would hand over the VBIOS after NVDAStartupWeb needs it"
+fi
 codesign -s - -f "$STAGE/NVDAStartupWeb.kext" >/dev/null 2>&1 || fail "re-sign NVDAStartupWeb"
 echo "   NVDARequiredOS = $BUILD"
 
@@ -253,7 +260,7 @@ if [ -n "$DRV" ]; then
   [ ! -e "$DRV/Library/GPUBundles/NVIDIAShared.bundle" ] || chown -R root:wheel "$GB/NVIDIAShared.bundle"
   chmod -R go-w "$LE/NVAccel.kext" "$GB/nvmtl"
   ACCEL="-p $LE/NVAccel.kext"
-  nvram boot-args 2>/dev/null | grep -q "nvaccel=1" || echo "   NOTE: add nvaccel=1 to boot-args in the OpenCore config, or NVAccel stays off"
+  nvram boot-args 2>/dev/null | grep -q "nvaccel=1" || echo "   NOTE: NVAccel stays off until root asks for it on the running card (docs/930MX.md) or boot-args has nvaccel=1"
   case " $(nvram boot-args 2>/dev/null | cut -f2-) " in *" nvrmlchan="[12]" "*) ;; *) echo "   NOTE: without the boot-arg nvrmlchan=1 only root and the window server get GPU channels, so ordinary apps get no Metal. It lets every program on this Mac submit GPU work through a driver not proven to isolate them: test systems only";; esac
 fi
 placed_ok
