@@ -2,7 +2,7 @@
 # install-legacyrm.sh SETDIR [--driver PKGDIR --nvk LEGACY_NVK] [--check] [--uninstall]
 # Installs the Maxwell / Pascal kernel set legacyrm_build.sh made (macOS 26). EXPERIMENTAL - not yet run on a card.
 # With --driver (an extracted NullMoth driver package) and --nvk (libvulkan_nouveau.dylib built with
-# NVK_EXTRA_PATCHES=nvk-legacy-rm) it also installs what gives apps Metal: NVAccel, the Metal plugin bundles and the
+# NVK_EXTRA_PATCHES="nvk-legacy-rm nvk-legacy-maxwell") it also installs what gives apps Metal: NVAccel, the Metal plugin bundles and the
 # nvmtl folder with the legacy NVK. NVAccel starts only with the boot-arg nvaccel=1 (set in the OpenCore config).
 # Both are checked first: the driver package against its own SHA256SUMS, the legacy NVK against NVK_SHA256 below,
 # which is empty until a reviewed legacy NVK build ships (until then --nvk is refused).
@@ -153,7 +153,8 @@ if [ -n "$DRV$NVK" ]; then
   [ -z "$(LC_ALL=C comm -13 <(printf '%s\n' "$listed") <(printf '%s\n' "$present"))" ] \
     || fail "--driver holds files its SHA256SUMS does not list; nothing changed"
   [ -d "$DRV/Library/NullMoth/kexts/$MAJ/NVAccel.kext" ] || fail "the driver package has no NVAccel for macOS $MAJ"
-  for b in NVMTLDriver.bundle NVIDIAShared.bundle nvmtl; do [ -e "$DRV/Library/GPUBundles/$b" ] || fail "the driver package has no $b"; done
+  # NVIDIAShared.bundle is in older packages only (install.sh stopped shipping it): placed when there, not required
+  for b in NVMTLDriver.bundle nvmtl; do [ -e "$DRV/Library/GPUBundles/$b" ] || fail "the driver package has no $b"; done
 fi
 
 step "1. this Mac"
@@ -165,8 +166,14 @@ for id in $(ioreg -r -c IOPCIDevice -l | awk -F'<|>' 'function out() {if (v == "
   dev=$(( 0x${id:2:2}${id:0:2} ))
   if [ $dev -ge $((0x1340)) ] && [ $dev -lt $((0x1d80)) ]; then found=$(printf "10de:%04x" $dev); break; fi
 done
-[ -n "$found" ] || fail "no NVIDIA Maxwell or Pascal card found"
+BOOTARGS=" $(nvram boot-args 2>/dev/null | cut -f2-) "
+if [ -z "$found" ]; then
+  # WhateverGreen's -wegnoegpu takes every external GPU out of the registry, so the card is there but cannot be seen
+  case $BOOTARGS in *" -wegnoegpu "*) fail "no NVIDIA Maxwell or Pascal card visible: the boot-arg -wegnoegpu hides it. Remove it on a test system first";; esac
+  fail "no NVIDIA Maxwell or Pascal card found"
+fi
 echo "   $found"
+case $BOOTARGS in *" nvda_drv_vrl=1 "*) ;; *) echo "   NOTE: add nvda_drv_vrl=1 to boot-args in the OpenCore config, or NVIDIA's driver marks the card Unsupported";; esac
 
 step "2. the set"
 ( cd "$SET" && shasum -a 256 -c SHA256SUMS >/dev/null 2>&1 ) || fail "a file differs from SHA256SUMS; rebuild the set"
@@ -242,10 +249,12 @@ if [ -n "$DRV" ]; then
   done
   ditto "$NVK" "$GB/nvmtl/libvulkan_nouveau.dylib" || undo_place "place the legacy NVK"
   codesign -s - -f "$GB/nvmtl/libvulkan_nouveau.dylib" >/dev/null 2>&1 || undo_place "sign the legacy NVK"
-  chown -R root:wheel "$LE/NVAccel.kext" "$GB/NVMTLDriver.bundle" "$GB/NVIDIAShared.bundle" "$GB/nvmtl"
+  chown -R root:wheel "$LE/NVAccel.kext" "$GB/NVMTLDriver.bundle" "$GB/nvmtl"
+  [ ! -e "$DRV/Library/GPUBundles/NVIDIAShared.bundle" ] || chown -R root:wheel "$GB/NVIDIAShared.bundle"
   chmod -R go-w "$LE/NVAccel.kext" "$GB/nvmtl"
   ACCEL="-p $LE/NVAccel.kext"
   nvram boot-args 2>/dev/null | grep -q "nvaccel=1" || echo "   NOTE: add nvaccel=1 to boot-args in the OpenCore config, or NVAccel stays off"
+  case " $(nvram boot-args 2>/dev/null | cut -f2-) " in *" nvrmlchan="[12]" "*) ;; *) echo "   NOTE: without the boot-arg nvrmlchan=1 only root and the window server get GPU channels, so ordinary apps get no Metal. It lets every program on this Mac submit GPU work through a driver not proven to isolate them: test systems only";; esac
 fi
 placed_ok
 for k in $KEXTS; do chown -R root:wheel "$LE/$k.kext"; chmod -R go-w "$LE/$k.kext"; done

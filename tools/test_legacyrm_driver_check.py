@@ -78,8 +78,16 @@ def scenarios(text, report):
         report("a shipped kit (no pinned NVK) refuses --driver and --nvk", ok, out[-200:])
         p = pinned(t, text)
         rc, out = run(t, p, args)
+        shared = drv / "Library/GPUBundles/NVIDIAShared.bundle"
         res["good"] = ok = rc == 0 and "PRECHECK_OK" in out and f"DRV={t}/vt/nullmoth-kitset." in out and f"NVK={t}/vt/nullmoth-kitset." in out
         report("with the pinned NVK and a complete package, both are taken from the run's private copy", ok, out[-300:])
+        sums = (drv / "SHA256SUMS").read_text()
+        shutil.move(str(shared), str(t / "shared.aside"))
+        (drv / "SHA256SUMS").write_text("".join(l for l in sums.splitlines(True) if "NVIDIAShared" not in l))
+        rc, out = run(t, p, args)
+        report("a package without NVIDIAShared.bundle (current releases) is accepted", rc == 0 and "PRECHECK_OK" in out, out[-300:])
+        shutil.move(str(t / "shared.aside"), str(shared))
+        (drv / "SHA256SUMS").write_text(sums)
         rc, out = run(t, p, args[:3])
         report("--driver without --nvk is refused", rc != 0 and "go together" in out, out[-200:])
         rc, out = run(t, p, args, FAKE_UID="501")

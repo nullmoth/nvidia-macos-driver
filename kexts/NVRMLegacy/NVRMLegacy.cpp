@@ -3,7 +3,8 @@
 //
 // NVDAResmanWeb.kext exports the RM API to other kexts (NvRmAlloc, NvRmControl, NvRmMapMemory, ...). Each export is a
 // thin wrapper that fills the classic NVOS parameter block and calls the RM dispatcher with the same function numbers
-// the Linux escapes use, so the requests our userland driver already sends map onto them one to one.
+// the Linux escapes use. Object names, memory classes, channels and some controls follow other rules in this RM than in
+// the 610 one the userland driver is written for; nvrml_r387.h translates them. nvrml_accel.h serves NVAccel (Metal).
 //
 // This kext gives userland the same connection contract as NVRM.kext (selectors 0-3 and 6, escape payloads,
 // clientMemoryForType for mappings), so the userland driver needs no second transport.
@@ -11,7 +12,9 @@
 // Security: the RM trusts every pointer a kernel caller hands it. Userland pointers therefore never reach it:
 //   - controls and object classes are allow-listed, and only pointer-free parameter blocks pass through;
 //   - the few requests that carry pointers (V1 list controls, host memory import) are rebuilt here with kernel buffers;
-//   - each connection may only use RM clients it created itself;
+//   - each connection may only use RM clients it created itself, and copies another client's object only when NVAccel
+//     has just shared that very surface with it;
+//   - only memory and channel objects can be mapped, within their size;
 //   - CPU mappings are made into the caller's task here and torn down here (redirected, then unmapped) before the
 //     RM mapping or the memory object behind them is released, so no user mapping outlives its pages.
 
@@ -24,6 +27,7 @@
 #include <libkern/OSAtomic.h>
 #include <sys/proc.h>
 #include <sys/kauth.h>
+#include <kern/task.h>
 #include <pexpert/pexpert.h>
 #include "nvrml_policy.h"
 
@@ -76,6 +80,83 @@ ppnum_t pmap_find_phys(struct pmap *map, addr64_t va);
 
 #define LOG(fmt, ...) IOLog("NVRMLegacy: " fmt "\n", ##__VA_ARGS__)
 
+// What nvrml_r387.h and nvrml_accel.h need from the kernel.
+static inline void *nvrml_zalloc(size_t n) { return IOMallocZero(n); }
+static inline void nvrml_zfree(void *p, size_t n) { IOFree(p, n); }
+static NvU64 nvrml_phys(void *kva)
+{
+    const ppnum_t pn = pmap_find_phys(kernel_pmap, (addr64_t)(uintptr_t)kva);
+    return pn ? ptoa_64(pn) + ((uintptr_t)kva & PAGE_MASK) : 0;
+}
+// n 4 KB pages as physical ranges, neighbours joined. Two passes, so the list is exactly as long as it has to be.
+template <typename PageAt> static IOMemoryDescriptor *describePages(NvU64 n, PageAt pageAt)
+{
+    IOAddressRange *r = nullptr;
+    NvU64 ranges = 0;
+    for (int pass = 0; pass < 2; pass++) {
+        NvU64 k = 0, end = 0;
+        for (NvU64 i = 0; i < n; i++) {
+            const NvU64 pa = pageAt(i);
+            if (!pa || (pass && k > ranges)) { if (r) IOFree(r, ranges * sizeof *r); return nullptr; }
+            if (k && pa == end) { if (r) r[k - 1].length += PAGE_SIZE; }
+            else if (pass && k == ranges) { IOFree(r, ranges * sizeof *r); return nullptr; }
+            else { if (r) r[k] = IOAddressRange{ pa, PAGE_SIZE }; k++; }
+            end = pa + PAGE_SIZE;
+        }
+        if (pass) break;
+        ranges = k;
+        if (!ranges || !(r = (IOAddressRange *)IOMallocZero(ranges * sizeof *r))) return nullptr;
+    }
+    IOMemoryDescriptor *md = IOMemoryDescriptor::withAddressRanges(r, (UInt32)ranges, kIODirectionInOut | kIOMemoryMapperNone, nullptr);
+    IOFree(r, ranges * sizeof *r);      // the descriptor keeps its own copy
+    return md;
+}
+static bool nvrml_copy_out(const unsigned long long *pages, NvU64 count, const void *src, NvU64 length)
+{
+    IOMemoryDescriptor *md = describePages(count, [pages](NvU64 i) { return (NvU64)pages[i]; });
+    if (!md) return false;
+    const bool ok = md->writeBytes(0, src, (IOByteCount)length) == (IOByteCount)length;
+    md->release();
+    return ok;
+}
+#define NVRML_ALOG LOG
+#include "nvrml_accel.h"
+
+// nvrml_r387.h names constants and layouts itself so it can run on the host; these tie them to NVIDIA's headers.
+static_assert(N387_ERR_DUPLICATE_NAME == NV_ERR_INSERT_DUPLICATE_NAME && N387_ERR_RESOURCES == NV_ERR_INSUFFICIENT_RESOURCES &&
+              N387_ERR_ARGUMENT == NV_ERR_INVALID_ARGUMENT && N387_ERR_CLIENT == NV_ERR_INVALID_CLIENT &&
+              N387_ERR_LIMIT == NV_ERR_INVALID_LIMIT && N387_ERR_HANDLE == NV_ERR_INVALID_OBJECT_HANDLE &&
+              N387_ERR_PARENT == NV_ERR_INVALID_OBJECT_PARENT && N387_ERR_PARAM_STRUCT == NV_ERR_INVALID_PARAM_STRUCT &&
+              N387_ERR_STATE == NV_ERR_INVALID_STATE && N387_ERR_NO_MEMORY == NV_ERR_NO_MEMORY &&
+              N387_ERR_NOT_SUPPORTED == NV_ERR_NOT_SUPPORTED, "status codes");
+static_assert(N387_HEAP_IGNORE_BANK == NVOS32_ALLOC_FLAGS_IGNORE_BANK_PLACEMENT && N387_HEAP_FIXED == NVOS32_ALLOC_FLAGS_FIXED_ADDRESS_ALLOCATE &&
+              N387_HEAP_ALIGN_FORCE == NVOS32_ALLOC_FLAGS_ALIGNMENT_FORCE && N387_HEAP_NO_SCANOUT == NVOS32_ALLOC_FLAGS_NO_SCANOUT &&
+              N387_HEAP_HANDLE_PROVIDED == NVOS32_ALLOC_FLAGS_MEMORY_HANDLE_PROVIDED &&
+              N387_HEAP_MAP_NOT_REQUIRED == NVOS32_ALLOC_FLAGS_MAP_NOT_REQUIRED && N387_HEAP_VIRTUAL == NVOS32_ALLOC_FLAGS_VIRTUAL &&
+              N387_HEAP_ALLOC_SIZE == NVOS32_FUNCTION_ALLOC_SIZE, "heap flags");
+static_assert(N387_ATTR_PAGE_SIZE_MASK == DRF_SHIFTMASK(NVOS32_ATTR_PAGE_SIZE) && N387_ATTR_PAGE_SIZE_4KB == DRF_DEF(OS32, _ATTR, _PAGE_SIZE, _4KB) &&
+              N387_ATTR_LOCATION_MASK == DRF_SHIFTMASK(NVOS32_ATTR_LOCATION) && N387_ATTR_COHERENCY_MASK == DRF_SHIFTMASK(NVOS32_ATTR_COHERENCY) &&
+              N387_ATTR_CONTIGUOUS == DRF_DEF(OS32, _ATTR, _PHYSICALITY, _CONTIGUOUS) &&
+              N387_ATTR_COHERENCY_WC == DRF_DEF(OS32, _ATTR, _COHERENCY, _WRITE_COMBINE), "heap attributes");
+static_assert(N387_DMA_KEEP == (DRF_SHIFTMASK(NVOS46_FLAGS_ACCESS) | DRF_SHIFTMASK(NVOS46_FLAGS_CACHE_SNOOP)) &&
+              N387_DMA_KIND_VIRTUAL == DRF_DEF(OS46, _FLAGS, _PAGE_KIND, _VIRTUAL) &&
+              N387_DMA_FIXED == DRF_DEF(OS46, _FLAGS, _DMA_OFFSET_FIXED, _TRUE), "GPU mapping flags");
+#define SAME(a, fa, b, fb) static_assert(offsetof(a, fa) == offsetof(b, fb), #b "." #fb)
+SAME(N610Mem, type, NV_MEMORY_ALLOCATION_PARAMS, type); SAME(N610Mem, flags, NV_MEMORY_ALLOCATION_PARAMS, flags);
+SAME(N610Mem, width, NV_MEMORY_ALLOCATION_PARAMS, width); SAME(N610Mem, attr, NV_MEMORY_ALLOCATION_PARAMS, attr);
+SAME(N610Mem, attr2, NV_MEMORY_ALLOCATION_PARAMS, attr2); SAME(N610Mem, format, NV_MEMORY_ALLOCATION_PARAMS, format);
+SAME(N610Mem, comprCovg, NV_MEMORY_ALLOCATION_PARAMS, comprCovg); SAME(N610Mem, zcullCovg, NV_MEMORY_ALLOCATION_PARAMS, zcullCovg);
+SAME(N610Mem, size, NV_MEMORY_ALLOCATION_PARAMS, size); SAME(N610Mem, alignment, NV_MEMORY_ALLOCATION_PARAMS, alignment);
+SAME(N610Mem, offset, NV_MEMORY_ALLOCATION_PARAMS, offset); SAME(N610Mem, limit, NV_MEMORY_ALLOCATION_PARAMS, limit);
+SAME(N610Mem, ctagOffset, NV_MEMORY_ALLOCATION_PARAMS, ctagOffset);
+SAME(N610CtxDma, flags, NV_CONTEXT_DMA_ALLOCATION_PARAMS, flags); SAME(N610CtxDma, hMemory, NV_CONTEXT_DMA_ALLOCATION_PARAMS, hMemory);
+SAME(N610CtxDma, offset, NV_CONTEXT_DMA_ALLOCATION_PARAMS, offset); SAME(N610CtxDma, limit, NV_CONTEXT_DMA_ALLOCATION_PARAMS, limit);
+SAME(N610Channel, hObjectError, NV_CHANNEL_ALLOC_PARAMS, hObjectError); SAME(N610Channel, gpFifoOffset, NV_CHANNEL_ALLOC_PARAMS, gpFifoOffset);
+SAME(N610Channel, gpFifoEntries, NV_CHANNEL_ALLOC_PARAMS, gpFifoEntries); SAME(N610Channel, flags, NV_CHANNEL_ALLOC_PARAMS, flags);
+SAME(N610Channel, hContextShare, NV_CHANNEL_ALLOC_PARAMS, hContextShare);
+#undef SAME
+static_assert(sizeof(N610Mem) == sizeof(NV_MEMORY_ALLOCATION_PARAMS), "NV_MEMORY_ALLOCATION_PARAMS");
+
 static_assert(DRF_SHIFTMASK(NVOS04_FLAGS_PRIVILEGED_CHANNEL) == kNvrmlChanPrivileged, "nvrml_policy.h flag bit");
 static_assert(DRF_SHIFTMASK(NVOS04_FLAGS_CHANNEL_DENY_PHYSICAL_MODE_CE) == kNvrmlChanDenyPhysCE, "nvrml_policy.h flag bit");
 // boot-arg nvrmlchan: channels for accounts other than root and the window server (nvrml_channel_admit). Read once at start.
@@ -83,7 +164,8 @@ static uint32_t gChanValve = 0;
 
 // Connection types, as the userland driver opens them: 0 = control node, 1 = device node.
 enum { kTypeCtl = 0, kTypeDev = 1 };
-enum { kMaxClients = 16, kMaxMaps = 512, kMaxRanges = 64, kMaxHostMem = 256 };
+// A desktop keeps some thousands of buffers mapped (measured on the RTX path), so the mapping limit is far above that.
+enum { kMaxClients = 16, kMaxMaps = 16384, kMaxHostMem = 256 };
 // The connection, mapping and import tables are shared by every process. Without a reserve one ordinary process could
 // fill each of them and leave the window server unable to open a connection or map anything. Callers with uid >= 500
 // may use at most three quarters of each table, and one such process at most kConnsPerPid connections; system
@@ -95,8 +177,8 @@ class NVRMLegacy;
 
 // One host-memory import: user pages wired and mapped into the kernel for the RM, released on free or close.
 struct HostMem { NvU32 hClient, hMemory; IOMemoryDescriptor *md; IOMemoryMap *map; };
-// One CPU mapping the RM made: the user sees only `cookie`.
-struct MapRec { NvU64 cookie; NvU32 hClient, hDevice, hMemory; void *kva; NvU64 len;
+// One CPU mapping the RM made: the user sees only `cookie`. Kept by the connection that owns hClient.
+struct MapRec { MapRec *next; NvU64 cookie; NvU32 hClient, hDevice, hMemory; void *kva; NvU64 len;
                 IOMemoryDescriptor *md; IOMemoryMap *umap; };
 
 class NVRMLegacyClient : public IOUserClient {
@@ -131,49 +213,17 @@ public:
 
     // RM clients this connection created; nothing else may be named in its requests.
     NvU32 fClients[kMaxClients] = {};
-    // Class of every object this connection allocated successfully. A free stays narrow (only that object's own
-    // mappings) when the handle is positively known to be a leaf class; anything else - client, device, subdevice,
-    // or a handle not in this table - tears down all of the client's mappings first (fail safe).
-    struct Obj { NvU32 hClient, h, parent, cls; } fObjs[1024] = {};
-    bool hasRoom() const { for (const Obj &o : fObjs) if (!o.h) return true; return false; }
-    // A handle number recorded again (the RM reused it) replaces the old record.
-    bool recordObj(NvU32 c, NvU32 h, NvU32 parent, NvU32 cls) {
-        for (Obj &o : fObjs) if (o.h && o.hClient == c && o.h == h) { o = Obj{ c, h, parent, cls }; return true; }
-        for (Obj &o : fObjs) if (!o.h) { o = Obj{ c, h, parent, cls }; return true; }
-        return false;
-    }
-    // Drops h and every record that descends from it (h == 0: the whole client), so no stale child record can
-    // later make a free of a reused handle number look narrow.
-    void dropObjs(NvU32 c, NvU32 h) {
-        if (!h) { for (Obj &o : fObjs) if (o.hClient == c) o = Obj{}; return; }
-        // On the heap: 4 KB is too much for a kernel stack.
-        NvU32 *gone = (NvU32 *)IOMalloc(1024 * sizeof(NvU32));
-        if (!gone) { for (Obj &o : fObjs) if (o.hClient == c) o = Obj{}; return; }   // fail safe: forget the client
-        unsigned n = 0; gone[n++] = h;
-        for (bool more = true; more; ) {
-            more = false;
-            for (Obj &o : fObjs) {
-                if (!o.h || o.hClient != c) continue;
-                bool hit = o.h == h;
-                for (unsigned i = 0; !hit && i < n; i++) hit = o.parent == gone[i];
-                if (!hit) continue;
-                if (n < 1024 && o.h != h) gone[n++] = o.h;
-                o = Obj{}; more = true;
-            }
-        }
-        IOFree(gone, 1024 * sizeof(NvU32));
-    }
-    // Narrow only when exactly one record matches and it is not a device or subdevice.
-    bool isLeaf(NvU32 c, NvU32 h) const {
-        int hits = 0; bool container = false;
-        for (const Obj &o : fObjs) if (o.h && o.hClient == c && o.h == h) { hits++; container |= o.cls == 0x0080 || o.cls == 0x2080; }
-        return hits == 1 && !container;
-    }
+    // Every object of those clients, and the translation of their requests. A free is narrow (only that object's own
+    // mappings) when the handle is known and has no children; anything else - client, device, subdevice, or a handle
+    // with no record - tears down all of the client's mappings first (fail safe).
+    Nvrml387 fRm;
+    MapRec *fMaps = nullptr;
 
     bool ownsClient(NvU32 h) const { if (!h) return false; for (NvU32 c : fClients) if (c == h) return true; return false; }
     bool addClient(NvU32 h) { for (NvU32 &c : fClients) if (!c) { c = h; return true; } return false; }
     void dropClient(NvU32 h) { for (NvU32 &c : fClients) if (c == h) c = 0; }
     IOReturn esc(uint32_t cmd, void *data, uint32_t size);
+    IOReturn surfaceEsc(uint32_t cmd, void *data, uint32_t size);
     NV_STATUS control(NVOS54_PARAMETERS *p, void *userParams);
     NV_STATUS alloc(NVOS21_PARAMETERS *p);
     NV_STATUS allocMemory(nv_ioctl_nvos02_parameters_with_fd *p);
@@ -181,6 +231,7 @@ public:
     NV_STATUS unmapMemory(NVOS34_PARAMETERS *p);
     void releaseHostMem(NvU32 hClient, NvU32 hMemory);
     void releaseMaps(NvU32 hClient, NvU32 hMemory);
+    NV_STATUS dropMap(MapRec **link);
 };
 
 class NVRMLegacy : public IOService {
@@ -194,8 +245,12 @@ public:
     IOPCIDevice *fPci = nullptr;
     IOLock *fLock = nullptr;
     NVRMLegacyClient *fConns[kConnSlots] = {};
-    MapRec fMaps[kMaxMaps] = {};
+    unsigned fMapCount = 0;
     HostMem fHost[kMaxHostMem] = {};
+    // The accelerator's side. Its own lock: NVAccel calls in while it holds its own, and must never wait for a
+    // connection that is waiting for NVAccel. Order: fLock, then fAccelLock; nothing takes them the other way round.
+    NvrmlAccel fAccel;
+    IOLock *fAccelLock = nullptr;
 };
 
 OSDefineMetaClassAndStructors(NVRMLegacy, IOService)
@@ -213,7 +268,8 @@ bool NVRMLegacy::start(IOService *provider)
     for (int i = 0; i < 300 && !NvRmIsInitialized(); i++) IOSleep(100);
     if (!NvRmIsInitialized()) { LOG("NVIDIA's RM did not come up in 30 s; not starting"); return false; }
     fLock = IOLockAlloc();
-    if (!fLock) return false;
+    fAccelLock = IOLockAlloc();
+    if (!fLock || !fAccelLock) return false;
     if (!PE_parse_boot_argn("nvrmlchan", &gChanValve, sizeof gChanValve)) gChanValve = 0;
     if (gChanValve) LOG("nvrmlchan=%u: GPU channels for every account (%s)", gChanValve,
                         gChanValve == 1 ? "physical-mode copies denied" : "the RM's own channel privilege");
@@ -222,11 +278,15 @@ bool NVRMLegacy::start(IOService *provider)
     // NVAccel waits for this before it starts on the card (the same handshake NVRM.kext gives it).
     fPci->setProperty("nvrm-claimed", kOSBooleanTrue);
     LOG("ready on %04x:%04x", fPci->configRead16(kIOPCIConfigVendorID), fPci->configRead16(kIOPCIConfigDeviceID));
+    // NVAccel's wait for nvrm-claimed can hold up this start() on the same matching thread until it gives up (#777), so
+    // the card is offered again now that it is claimed. A driver already running on it keeps its match category.
+    fPci->registerService();
     return true;
 }
 
 void NVRMLegacy::stop(IOService *provider)
 {
+    if (fAccelLock) { IOLockLock(fAccelLock); fAccel.stop(); IOLockUnlock(fAccelLock); IOLockFree(fAccelLock); fAccelLock = nullptr; }
     if (fLock) { IOLockFree(fLock); fLock = nullptr; }
     IOService::stop(provider);
 }
@@ -252,7 +312,7 @@ IOReturn NVRMLegacy::newUserClient(task_t owningTask, void *securityID, UInt32 t
 }
 
 // NVAccel's requests. nvNewAccelClient vends the same connection newUserClient does; NVAccel attaches it to a carrier.
-// The GPU-VA and surface-sharing calls NVRM.kext also serves are not offered.
+// The memory, GPU-address and surface calls that NullMoth's framebuffer and NVRM.kext serve on an RTX card go to fAccel.
 IOReturn NVRMLegacy::callPlatformFunction(const OSSymbol *fn, bool wait, void *p1, void *p2, void *p3, void *p4)
 {
     if (fn && fn->isEqualTo("nvNewAccelClient")) {
@@ -267,7 +327,31 @@ IOReturn NVRMLegacy::callPlatformFunction(const OSSymbol *fn, bool wait, void *p
         *out = c;
         return kIOReturnSuccess;
     }
-    // Anything else (nvGpuVaAlloc/Map/Free, nvSurfShareRm, nvSurfPageoff, ...) gets IOService's answer: unsupported.
+    enum { kAllocVram, kFreeVram, kHandles, kVaAlloc, kVaMap, kVaFree, kShare, kPageOff };
+    static const char *const names[] = { NVRM_VRAM_FN_ALLOC, NVRM_VRAM_FN_FREE, NVRM_GPUVA_FN_HANDLES, NVRM_GPUVA_FN_ALLOC,
+                                         NVRM_GPUVA_FN_MAP, NVRM_GPUVA_FN_FREE, NVRM_SS_FN_RM, NVRM_SS_FN_PAGEOFF };
+    for (unsigned i = 0; fn && p1 && fAccelLock && i < sizeof names / sizeof names[0]; i++) {
+        if (!fn->isEqualTo(names[i])) continue;
+        IOReturn r = kIOReturnNotReady;
+        IOLockLock(fAccelLock);
+        if (fAccel.ready(fPci->getBusNumber())) {
+            bool ok = true;
+            switch (i) {
+            case kAllocVram: ok = fAccel.allocVram((struct NVRMVramRequest *)p1); break;
+            case kFreeVram:  ok = fAccel.freeVram((struct NVRMVramRequest *)p1); break;
+            case kHandles:   ok = fAccel.handles((struct NVRMRmHandles *)p1); break;
+            case kVaAlloc:   ok = fAccel.vaAlloc((struct NVRMGpuVaRequest *)p1); break;
+            case kVaMap:     ok = fAccel.vaMap((struct NVRMGpuVaRequest *)p1); break;
+            case kVaFree:    ok = fAccel.vaFree((struct NVRMGpuVaRequest *)p1); break;
+            case kShare:     fAccel.share((struct NVRMSurfShareRm *)p1); break;        // these two answer in ->status
+            case kPageOff:   fAccel.pageOff((struct NVRMSurfPageoff *)p1); break;
+            }
+            r = ok ? kIOReturnSuccess : i == kAllocVram ? kIOReturnNoMemory : kIOReturnError;
+        }
+        IOLockUnlock(fAccelLock);
+        return r;
+    }
+    // Anything else (nvFlipToSurface, nvScanoutInfo, ...) gets IOService's answer: unsupported.
     return IOService::callPlatformFunction(fn, wait, p1, p2, p3, p4);
 }
 
@@ -318,14 +402,23 @@ void NVRMLegacyClient::releaseHostMem(NvU32 hClient, NvU32 hMemory)
 // mapping of the pages is redirected away and unmapped first, then the RM's kernel mapping is released.
 void NVRMLegacyClient::releaseMaps(NvU32 hClient, NvU32 hMemory)
 {
-    for (MapRec &m : fOwner->fMaps) {
-        if (!m.cookie || m.hClient != hClient || (hMemory && m.hMemory != hMemory)) continue;
-        if (m.md) m.md->redirect(nullptr, true);
-        if (m.umap) { m.umap->unmap(); m.umap->release(); }
-        if (m.md) m.md->release();
-        NvRmUnmapMemory(m.hClient, m.hDevice, m.hMemory, m.kva, 0);
-        m = MapRec{};
+    for (MapRec **l = &fMaps; *l; ) {
+        if ((*l)->hClient != hClient || (hMemory && (*l)->hMemory != hMemory)) l = &(*l)->next;
+        else dropMap(l);
     }
+}
+
+NV_STATUS NVRMLegacyClient::dropMap(MapRec **link)
+{
+    MapRec *m = *link;
+    *link = m->next;
+    m->md->redirect(nullptr, true);
+    m->umap->unmap(); m->umap->release();
+    m->md->release();
+    NV_STATUS st = NvRmUnmapMemory(m->hClient, m->hDevice, m->hMemory, m->kva, 0);
+    IOFree(m, sizeof *m);
+    fOwner->fMapCount--;
+    return st;
 }
 
 IOReturn NVRMLegacyClient::clientClose(void)
@@ -337,8 +430,8 @@ IOReturn NVRMLegacyClient::clientClose(void)
             if (!h) continue;
             releaseMaps(h, 0);
             releaseHostMem(h, 0);
-            NvRmFree(h, h, h);
-            dropObjs(h, 0);
+            IOLockLock(fOwner->fAccelLock); fOwner->fAccel.forget(h); IOLockUnlock(fOwner->fAccelLock);
+            fRm.free(h, h, h);
             h = 0;
         }
         for (NVRMLegacyClient *&s : fOwner->fConns) if (s == this) s = nullptr;
@@ -350,6 +443,7 @@ IOReturn NVRMLegacyClient::clientClose(void)
 
 void NVRMLegacyClient::free(void)
 {
+    fRm.destroy();
     if (fLock) { IOLockFree(fLock); fLock = nullptr; }
     IOUserClient::free();
 }
@@ -411,7 +505,7 @@ IOReturn NVRMLegacyClient::sEsc(OSObject *target, void *, IOExternalMethodArgume
         args->structureInputDescriptor->readBytes(0, buf, size);
         args->structureInputDescriptor->complete();
     } else bcopy(args->structureInput, buf, size);
-    IOReturn r = me->esc(cmd, buf, size);
+    IOReturn r = cmd == NVRM_ESC_SURF_VRAM || cmd == NVRM_ESC_SURF_DIRTY ? me->surfaceEsc(cmd, buf, size) : me->esc(cmd, buf, size);
     if (args->structureOutputDescriptor) {
         if (args->structureOutputDescriptor->prepare() == kIOReturnSuccess) {
             args->structureOutputDescriptor->writeBytes(0, buf, size);
@@ -435,7 +529,6 @@ static bool passThroughControl(NvU32 cmd)
     switch (cmd) {
     case NV0080_CTRL_CMD_FIFO_GET_ENGINE_CONTEXT_PROPERTIES:
     case NV2080_CTRL_CMD_GPU_GET_ENGINE_PARTNERLIST:
-    case NV2080_CTRL_CMD_GPU_GET_NAME_STRING:
     case NV2080_CTRL_CMD_GPU_GET_SHORT_NAME_STRING:
     case NV2080_CTRL_CMD_GR_CTXSW_PREEMPTION_BIND:
     case NV2080_CTRL_CMD_GR_CTXSW_ZCULL_BIND:
@@ -444,8 +537,6 @@ static bool passThroughControl(NvU32 cmd)
     case NV2080_CTRL_CMD_PERF_BOOST:
     case NV2080_CTRL_CMD_TIMER_GET_TIME:
     case NV906F_CTRL_CMD_GET_MMU_FAULT_INFO:
-    case NVA06F_CTRL_CMD_BIND:
-    case NVA06F_CTRL_CMD_GPFIFO_SCHEDULE:
         return true;
     }
     return false;
@@ -472,11 +563,36 @@ NV_STATUS NVRMLegacyClient::control(NVOS54_PARAMETERS *p, void *kparams)
     case NV0080_CTRL_CMD_GR_GET_INFO_V2: {
         if (p->paramsSize != sizeof(NV0080_CTRL_GR_GET_INFO_V2_PARAMS)) return NV_ERR_INVALID_PARAM_STRUCT;
         auto *v2 = (NV0080_CTRL_GR_GET_INFO_V2_PARAMS *)kparams;
-        NV0080_CTRL_GR_GET_INFO_PARAMS v1 = {};
-        v1.grInfoListSize = NV_MIN(v2->grInfoListSize, (NvU32)NV0080_CTRL_GR_INFO_MAX_SIZE);
-        v1.grInfoList = NV_PTR_TO_NvP64(v2->grInfoList);
-        return NvRmControl(p->hClient, p->hObject, NV0080_CTRL_CMD_GR_GET_INFO, &v1, sizeof v1);
+        if (v2->grInfoListSize > NV0080_CTRL_GR_INFO_MAX_SIZE) return NV_ERR_INVALID_ARGUMENT;
+        for (NvU32 i = 0; i < v2->grInfoListSize; i++) {
+            NvU32 data = 0;
+            NV_STATUS st = fRm.grInfo(p->hClient, p->hObject, v2->grInfoList[i].index, &data);
+            if (st != NV_OK) return st;
+            v2->grInfoList[i].data = data;
+        }
+        return NV_OK;
     }
+    case NV2080_CTRL_CMD_GR_GET_GPC_MASK:
+    case NV2080_CTRL_CMD_GR_GET_TPC_MASK: {
+        const bool gpc = p->cmd == NV2080_CTRL_CMD_GR_GET_GPC_MASK;
+        if (p->paramsSize != (gpc ? sizeof(NV2080_CTRL_GR_GET_GPC_MASK_PARAMS) : sizeof(NV2080_CTRL_GR_GET_TPC_MASK_PARAMS)))
+            return NV_ERR_INVALID_PARAM_STRUCT;
+        NvU32 gpcs = 0, perGpc = 0, tpcs = 0;
+        NV_STATUS st = fRm.topology(p->hClient, p->hObject, &gpcs, &perGpc, &tpcs);
+        if (st != NV_OK) return st;
+        if (gpc) ((NV2080_CTRL_GR_GET_GPC_MASK_PARAMS *)kparams)->gpcMask = Nvrml387::lowBits(gpcs);
+        else {
+            auto *t = (NV2080_CTRL_GR_GET_TPC_MASK_PARAMS *)kparams;
+            t->tpcMask = Nvrml387::lowBits(Nvrml387::tpcsInGpc(t->gpcId, gpcs, perGpc, tpcs));
+        }
+        return NV_OK;
+    }
+    case NV2080_CTRL_CMD_GPU_GET_NAME_STRING:
+        return fRm.nameString(p->hClient, p->hObject, kparams, p->paramsSize);
+    case NVA06F_CTRL_CMD_GPFIFO_SCHEDULE:
+        return fRm.schedule(p->hClient, p->hObject, *(const NvU8 *)kparams != 0);
+    case NVA06F_CTRL_CMD_BIND:
+        return NV_OK;          // this RM ties a channel to its engine when the engine object is made
     case NV2080_CTRL_CMD_FB_GET_INFO_V2: {
         if (p->paramsSize != sizeof(NV2080_CTRL_FB_GET_INFO_V2_PARAMS)) return NV_ERR_INVALID_PARAM_STRUCT;
         auto *v2 = (NV2080_CTRL_FB_GET_INFO_V2_PARAMS *)kparams;
@@ -515,9 +631,8 @@ static int allocParamsSize(NvU32 cls)
     switch (cls) {
     case 0x0080: return 56;    // NV01_DEVICE_0
     case 0x2080: return 4;     // NV20_SUBDEVICE_0
-    case 0x90f1: return 56;    // FERMI_VASPACE_A
+    case 0x90f1: return 0;     // FERMI_VASPACE_A: the device's own address space, whatever is asked for
     case 0x0002: return 32;    // NV01_CONTEXT_DMA
-    case 0xa06c: return 20;    // KEPLER_CHANNEL_GROUP_A
     case 0xa06f: case 0xa16f: case 0xb06f: case 0xc06f: return 376;   // Kepler / Maxwell / Pascal GPFIFO channels
     case 0x0040: case 0x003e: case 0x50a0: return 128;  // local / system / virtual memory (NV_MEMORY_ALLOCATION_PARAMS)
     case 0xa0b5: case 0xb0b5: case 0xc0b5: case 0xc1b5: return 8;     // copy engines
@@ -534,9 +649,9 @@ NV_STATUS NVRMLegacyClient::alloc(NVOS21_PARAMETERS *p)
 {
     if (p->hClass == NV01_ROOT_CLIENT || p->hClass == NV01_ROOT || p->hClass == NV01_ROOT_NON_PRIV) {
         NvU32 h = 0;
-        NV_STATUS st = NvRmAllocRoot(&h);
+        NV_STATUS st = fRm.allocRoot(&h);
         if (st != NV_OK) return st;
-        if (!addClient(h)) { NvRmFree(h, h, h); return NV_ERR_INSUFFICIENT_RESOURCES; }
+        if (!addClient(h)) { fRm.free(h, h, h); return NV_ERR_INSUFFICIENT_RESOURCES; }
         p->hObjectNew = h;
         return NV_OK;
     }
@@ -554,14 +669,8 @@ NV_STATUS NVRMLegacyClient::alloc(NVOS21_PARAMETERS *p)
         }
         if (NvP64_VALUE(p->pAllocParms) == NULL) return NV_ERR_INVALID_ARGUMENT;
     }
-    // Room is checked before the RM call and the record is written only after it succeeds, so a failed or
-    // duplicate allocation never touches the table.
-    if (!hasRoom()) return NV_ERR_INSUFFICIENT_RESOURCES;
-    if (sz == 0 || NvP64_VALUE(p->pAllocParms) == NULL) {
-        NV_STATUS st0 = NvRmAlloc(p->hRoot, p->hObjectParent, p->hObjectNew, p->hClass, NULL);
-        if (st0 == NV_OK) recordObj(p->hRoot, p->hObjectNew, p->hObjectParent, p->hClass);
-        return st0;
-    }
+    if (sz == 0 || NvP64_VALUE(p->pAllocParms) == NULL)
+        return fRm.alloc(p->hRoot, p->hObjectParent, &p->hObjectNew, p->hClass, NULL);
     void *k = IOMallocZero(sz);
     if (!k) return NV_ERR_NO_MEMORY;
     if (copyin((user_addr_t)NvP64_VALUE(p->pAllocParms), k, sz)) { IOFree(k, sz); return NV_ERR_INVALID_ARGUMENT; }
@@ -579,9 +688,12 @@ NV_STATUS NVRMLegacyClient::alloc(NVOS21_PARAMETERS *p)
     } else if (sz == 128) {
         NV_MEMORY_ALLOCATION_PARAMS *m = (NV_MEMORY_ALLOCATION_PARAMS *)k;
         m->address = NvP64_NULL;
+    } else if (p->hClass == NV01_DEVICE_0) {   // whose address space the device shares: only one of the caller's own
+        NV0080_ALLOC_PARAMETERS *d = (NV0080_ALLOC_PARAMETERS *)k;
+        if (d->hClientShare && !ownsClient(d->hClientShare)) { IOFree(k, sz); return NV_ERR_INVALID_CLIENT; }
     }
-    NV_STATUS st = NvRmAlloc(p->hRoot, p->hObjectParent, p->hObjectNew, p->hClass, k);
-    if (st == NV_OK) { recordObj(p->hRoot, p->hObjectNew, p->hObjectParent, p->hClass); copyout(k, (user_addr_t)NvP64_VALUE(p->pAllocParms), sz); }
+    NV_STATUS st = fRm.alloc(p->hRoot, p->hObjectParent, &p->hObjectNew, p->hClass, k);
+    if (st == NV_OK) copyout(k, (user_addr_t)NvP64_VALUE(p->pAllocParms), sz);
     IOFree(k, sz);
     return st;
 }
@@ -600,7 +712,10 @@ NV_STATUS NVRMLegacyClient::allocMemory(nv_ioctl_nvos02_parameters_with_fd *w)
     unsigned usedHost = 0;
     for (HostMem &h : fOwner->fHost) { if (h.md) usedHost++; else if (!slot) slot = &h; }
     if (!fSystem && userShareFull(usedHost, kMaxHostMem)) return NV_ERR_INSUFFICIENT_RESOURCES;
-    if (!slot || !hasRoom()) return NV_ERR_INSUFFICIENT_RESOURCES;
+    if (!slot || !fRm.room()) return NV_ERR_INSUFFICIENT_RESOURCES;
+    if (!fRm.deviceOf(p->hRoot, p->hObjectParent)) return NV_ERR_INVALID_OBJECT_PARENT;
+    if (!p->hObjectNew) p->hObjectNew = fRm.newHandle(p->hRoot);
+    else if (fRm.find(p->hRoot, p->hObjectNew)) return NV_ERR_INSERT_DUPLICATE_NAME;
     IOMemoryDescriptor *md = IOMemoryDescriptor::withAddressRange(ua, len, kIODirectionInOut, fTask);
     if (!md) return NV_ERR_NO_MEMORY;
     if (md->prepare() != kIOReturnSuccess) { md->release(); return NV_ERR_INVALID_ADDRESS; }
@@ -611,7 +726,7 @@ NV_STATUS NVRMLegacyClient::allocMemory(nv_ioctl_nvos02_parameters_with_fd *w)
     NV_STATUS st = NvRmAllocMemory64(p->hRoot, p->hObjectParent, p->hObjectNew, p->hClass, p->flags, &kva, &limit);
     if (st != NV_OK) { map->release(); md->complete(); md->release(); return st; }
     *slot = HostMem{ p->hRoot, p->hObjectNew, md, map };
-    recordObj(p->hRoot, p->hObjectNew, p->hObjectParent, p->hClass);
+    fRm.record(p->hRoot, p->hObjectNew, p->hObjectParent, p->hClass, kObjHostmem)->size = len;
     return NV_OK;
 }
 
@@ -634,36 +749,36 @@ NV_STATUS NVRMLegacyClient::mapMemory(nv_ioctl_nvos33_parameters_with_fd *w)
     NVOS33_PARAMETERS *p = &w->params;
     if (!ownsClient(p->hClient)) return NV_ERR_INVALID_CLIENT;
     if (!p->length || p->length > (1ULL << 32)) return NV_ERR_INVALID_ARGUMENT;
-    MapRec *slot = nullptr;
-    unsigned usedMaps = 0;
-    for (MapRec &m : fOwner->fMaps) { if (m.cookie) usedMaps++; else if (!slot) slot = &m; }
-    if (!fSystem && userShareFull(usedMaps, kMaxMaps)) return NV_ERR_INSUFFICIENT_RESOURCES;
-    if (!slot) return NV_ERR_INSUFFICIENT_RESOURCES;
+    // Memory within its size, or a channel's control page. Never a device or subdevice: those map the register aperture.
+    const NvrmlObj *o = fRm.find(p->hClient, p->hMemory);
+    if (!o) return NV_ERR_INVALID_OBJECT_HANDLE;
+    const NvU64 size = o->kind == kObjChannel ? (NvU64)PAGE_SIZE
+                     : o->kind == kObjVram || o->kind == kObjSysmem || o->kind == kObjHostmem ? o->size : 0;
+    if (p->offset > size || p->length > size - p->offset) return NV_ERR_INVALID_LIMIT;
+    if (fOwner->fMapCount >= kMaxMaps || (!fSystem && userShareFull(fOwner->fMapCount, kMaxMaps))) return NV_ERR_INSUFFICIENT_RESOURCES;
+    MapRec *m = (MapRec *)IOMallocZero(sizeof(MapRec));
+    if (!m) return NV_ERR_NO_MEMORY;
+    // The caller's choice for framebuffer memory. System memory is write-combined in this RM, and a second mapping of
+    // the same page with another cache type is undefined on x86.
+    const IOOptionBits cache = o->kind == kObjSysmem ? (IOOptionBits)kIOMapWriteCombineCache : (IOOptionBits)cachingOf(p->flags);
     void *kva = nullptr;
-    NV_STATUS st = NvRmMapMemory(p->hClient, p->hDevice, p->hMemory, p->offset, p->length, &kva, p->flags);
-    if (st != NV_OK) return st;
-    IOAddressRange r[kMaxRanges];
-    UInt32 n = 0;
+    NV_STATUS st = NvRmMapMemory(p->hClient, p->hDevice, p->hMemory, p->offset, p->length, &kva, p->flags & DRF_SHIFTMASK(NVOS33_FLAGS_ACCESS));
+    if (st != NV_OK) { IOFree(m, sizeof *m); return st; }
     const uintptr_t base = (uintptr_t)kva & ~(uintptr_t)PAGE_MASK;
-    const NvU64 off = (uintptr_t)kva & PAGE_MASK, len = round_page(p->length + off);
-    for (NvU64 o = 0; o < len; o += PAGE_SIZE) {
-        ppnum_t pn = pmap_find_phys(kernel_pmap, (addr64_t)(base + o));
-        if (!pn) { n = 0; break; }
-        NvU64 pa = ptoa_64(pn);
-        if (n && r[n - 1].address + r[n - 1].length == pa) r[n - 1].length += PAGE_SIZE;
-        else if (n < kMaxRanges) r[n++] = IOAddressRange{ pa, PAGE_SIZE };
-        else { n = 0; break; }
-    }
-    IOMemoryDescriptor *md = n ? IOMemoryDescriptor::withAddressRanges(r, n, kIODirectionInOut | kIOMemoryMapperNone, nullptr)
-                               : nullptr;
-    IOMemoryMap *umap = md ? md->createMappingInTask(fTask, 0, kIOMapAnywhere | cachingOf(p->flags)) : nullptr;
+    const NvU64 off = (uintptr_t)kva & PAGE_MASK;
+    IOMemoryDescriptor *md = describePages(round_page(p->length + off) / PAGE_SIZE,
+                                           [base](NvU64 i) { return nvrml_phys((void *)(base + i * PAGE_SIZE)); });
+    IOMemoryMap *umap = md ? md->createMappingInTask(fTask, 0, kIOMapAnywhere | cache) : nullptr;
     if (!umap) {
-        if (md) md->release();
         NvRmUnmapMemory(p->hClient, p->hDevice, p->hMemory, kva, 0);
-        return n ? NV_ERR_NO_MEMORY : NV_ERR_INVALID_ADDRESS;
+        IOFree(m, sizeof *m);
+        if (!md) return NV_ERR_INVALID_ADDRESS;
+        md->release();
+        return NV_ERR_NO_MEMORY;
     }
     const NvU64 uva = umap->getVirtualAddress() + off;
-    *slot = MapRec{ uva, p->hClient, p->hDevice, p->hMemory, kva, p->length, md, umap };
+    *m = MapRec{ fMaps, uva, p->hClient, p->hDevice, p->hMemory, kva, p->length, md, umap };
+    fMaps = m; fOwner->fMapCount++;
     p->pLinearAddress = (NvP64)uva;
     return NV_OK;
 }
@@ -671,15 +786,8 @@ NV_STATUS NVRMLegacyClient::mapMemory(nv_ioctl_nvos33_parameters_with_fd *w)
 NV_STATUS NVRMLegacyClient::unmapMemory(NVOS34_PARAMETERS *p)
 {
     if (!ownsClient(p->hClient)) return NV_ERR_INVALID_CLIENT;
-    for (MapRec &m : fOwner->fMaps) {
-        if (!m.cookie || m.cookie != (NvU64)p->pLinearAddress || m.hClient != p->hClient) continue;
-        if (m.md) m.md->redirect(nullptr, true);
-        if (m.umap) { m.umap->unmap(); m.umap->release(); }
-        if (m.md) m.md->release();
-        NV_STATUS st = NvRmUnmapMemory(m.hClient, m.hDevice, m.hMemory, m.kva, p->flags);
-        m = MapRec{};
-        return st;
-    }
+    for (MapRec **l = &fMaps; *l; l = &(*l)->next)
+        if ((*l)->cookie == (NvU64)p->pLinearAddress && (*l)->hClient == p->hClient) return dropMap(l);
     return NV_ERR_INVALID_ARGUMENT;
 }
 
@@ -689,9 +797,38 @@ IOReturn NVRMLegacyClient::clientMemoryForType(UInt32, IOOptionBits *, IOMemoryD
 // ---------------------------------------------------------------------------------------------------------------
 // Escape dispatch
 
+// A surface's VRAM for the caller, or a mark on it: NVAccel's to answer. Outside fLock, because NVAccel calls back into
+// this kext and may be waited for by a thread that holds its own lock.
+IOReturn NVRMLegacyClient::surfaceEsc(uint32_t cmd, void *data, uint32_t size)
+{
+    if (size != sizeof(struct NVRMSurfShareEsc)) return kIOReturnBadArgument;
+    struct NVRMSurfShareEsc *ss = (struct NVRMSurfShareEsc *)data;
+    ss->status = NVRM_SS_OFF;
+    if (cmd == NVRM_ESC_SURF_VRAM) {
+        IOLockLock(fOwner->fLock);
+        const bool own = !fClosed && ownsClient(ss->hClient);
+        IOLockUnlock(fOwner->fLock);
+        ss->hSrcClient = ss->hSrcMemory = 0;
+        if (!own) return kIOReturnSuccess;
+    }
+    static IOService *accel;       // NVAccel is never unloaded; NVRM.kext keeps it the same way
+    if (!accel) {
+        OSDictionary *m = IOService::serviceMatching("NVAccel");
+        if (m) { accel = IOService::waitForMatchingService(m, 100ULL * 1000 * 1000); m->release(); }
+        if (!accel) return kIOReturnSuccess;
+    }
+    const OSSymbol *sym = OSSymbol::withCStringNoCopy(NVACCEL_SS_FN);
+    if (sym) {
+        accel->callPlatformFunction(sym, false, ss, (void *)current_task(), (void *)(uintptr_t)cmd, nullptr);
+        sym->release();
+    }
+    return kIOReturnSuccess;
+}
+
 IOReturn NVRMLegacyClient::esc(uint32_t cmd, void *data, uint32_t size)
 {
     IOLockLock(fOwner->fLock);
+    if (fClosed) { IOLockUnlock(fOwner->fLock); return kIOReturnNotAttached; }   // nothing would free what it makes now
     IOReturn r = kIOReturnSuccess;
     switch (cmd) {
     case NV_ESC_CHECK_VERSION_STR: {
@@ -710,7 +847,9 @@ IOReturn NVRMLegacyClient::esc(uint32_t cmd, void *data, uint32_t size)
         ci->pci_info.slot = d->getDeviceNumber(); ci->pci_info.function = d->getFunctionNumber();
         ci->pci_info.vendor_id = d->configRead16(kIOPCIConfigVendorID);
         ci->pci_info.device_id = d->configRead16(kIOPCIConfigDeviceID);
-        ci->gpu_id = (NvU32)((ci->pci_info.bus << 8) | (ci->pci_info.slot << 3) | ci->pci_info.function);
+        IOLockLock(fOwner->fAccelLock);      // the RM's own number for the card
+        ci->gpu_id = fOwner->fAccel.ready(d->getBusNumber()) ? fOwner->fAccel.gpuId() : (NvU32)((ci->pci_info.bus << 8) | ci->pci_info.slot);
+        IOLockUnlock(fOwner->fAccelLock);
         break;
     }
     case NV_ESC_REGISTER_FD:
@@ -739,14 +878,12 @@ IOReturn NVRMLegacyClient::esc(uint32_t cmd, void *data, uint32_t size)
         // device or subdevice, so freeing the client or one of those tears down all of the client's mappings;
         // freeing anything else tears down the mappings of that object only. Done before the free, and kept done
         // if the free then fails: losing a mapping is safe, a mapping that outlives its pages is not.
-        const bool wide = p->hObjectOld == p->hRoot || !isLeaf(p->hRoot, p->hObjectOld);
+        const bool wide = p->hObjectOld == p->hRoot || !fRm.isLeaf(p->hRoot, p->hObjectOld);
         releaseMaps(p->hRoot, wide ? 0 : p->hObjectOld);
         releaseHostMem(p->hRoot, wide ? 0 : p->hObjectOld);
-        p->status = NvRmFree(p->hRoot, p->hObjectParent, p->hObjectOld);
-        if (p->status == NV_OK) {
-            if (p->hObjectOld == p->hRoot) { dropObjs(p->hRoot, 0); dropClient(p->hRoot); }
-            else dropObjs(p->hRoot, p->hObjectOld);
-        }
+        if (p->hObjectOld == p->hRoot) { IOLockLock(fOwner->fAccelLock); fOwner->fAccel.forget(p->hRoot); IOLockUnlock(fOwner->fAccelLock); }
+        p->status = fRm.free(p->hRoot, p->hObjectParent, p->hObjectOld);
+        if (p->status == NV_OK && p->hObjectOld == p->hRoot) dropClient(p->hRoot);
         break;
     }
     case NV_ESC_RM_CONTROL: {
@@ -783,8 +920,8 @@ IOReturn NVRMLegacyClient::esc(uint32_t cmd, void *data, uint32_t size)
         NVOS46_PARAMETERS *p = (NVOS46_PARAMETERS *)data;
         if (!ownsClient(p->hClient)) { p->status = NV_ERR_INVALID_CLIENT; break; }
         NvU64 dmaOffset = p->dmaOffset;
-        p->status = NvRmMapMemoryDma(p->hClient, p->hDevice, p->hDma, p->hMemory, p->offset, p->length, p->flags,
-                                     &dmaOffset);
+        p->status = fRm.mapDma(p->hClient, p->hDevice, p->hDma, p->hMemory, p->offset, p->length, p->flags, p->dmaOffset,
+                               &dmaOffset);
         p->dmaOffset = dmaOffset;
         break;
     }
@@ -792,21 +929,24 @@ IOReturn NVRMLegacyClient::esc(uint32_t cmd, void *data, uint32_t size)
         if (size != sizeof(NVOS47_PARAMETERS)) { r = kIOReturnBadArgument; break; }
         NVOS47_PARAMETERS *p = (NVOS47_PARAMETERS *)data;
         if (!ownsClient(p->hClient)) { p->status = NV_ERR_INVALID_CLIENT; break; }
-        p->status = NvRmUnmapMemoryDma(p->hClient, p->hDevice, p->hDma, p->hMemory, p->flags, p->dmaOffset);
+        p->status = fRm.unmapDma(p->hClient, p->hDevice, p->hDma, p->dmaOffset);
         break;
     }
     case NV_ESC_RM_DUP_OBJECT: {
         if (size != sizeof(NVOS55_PARAMETERS)) { r = kIOReturnBadArgument; break; }
         NVOS55_PARAMETERS *p = (NVOS55_PARAMETERS *)data;
-        if (!ownsClient(p->hClient) || !ownsClient(p->hClientSrc)) { p->status = NV_ERR_INVALID_CLIENT; break; }
-        if (!hasRoom()) { p->status = NV_ERR_INSUFFICIENT_RESOURCES; break; }
-        p->status = NvRmDupObject(p->hClient, p->hParent, p->hObject, p->hClientSrc, p->hObjectSrc, p->flags);
-        // A duplicate carries its source's class; an unknown source is recorded as a device so its free stays wide.
-        if (p->status == NV_OK) {
-            NvU32 cls = 0x0080;
-            for (const Obj &o : fObjs) if (o.h && o.hClient == p->hClientSrc && o.h == p->hObjectSrc) cls = o.cls;
-            recordObj(p->hClient, p->hObject, p->hParent, cls);
+        if (!ownsClient(p->hClient)) { p->status = NV_ERR_INVALID_CLIENT; break; }
+        if (ownsClient(p->hClientSrc)) {
+            const NvrmlObj *o = fRm.find(p->hClientSrc, p->hObjectSrc);
+            const bool memory = o && (o->kind == kObjVram || o->kind == kObjSysmem);
+            p->status = memory ? fRm.dup(p->hClient, p->hParent, &p->hObject, p->hClientSrc, p->hObjectSrc, p->flags,
+                                         (NvrmlKind)o->kind, o->size, o->cls) : NV_ERR_INVALID_OBJECT_HANDLE;
+            break;
         }
+        IOLockLock(fOwner->fAccelLock);
+        p->status = p->hClientSrc == fOwner->fAccel.client()
+                  ? fOwner->fAccel.dupGranted(fRm, p->hClient, p->hParent, &p->hObject, p->hObjectSrc, p->flags) : NV_ERR_INVALID_CLIENT;
+        IOLockUnlock(fOwner->fAccelLock);
         break;
     }
     default:

@@ -1,0 +1,186 @@
+diff -ruN a/src/nouveau/vulkan/nvkmd/nvrm/nvkmd_nvrm_ctx.c b/src/nouveau/vulkan/nvkmd/nvrm/nvkmd_nvrm_ctx.c
+--- a/src/nouveau/vulkan/nvkmd/nvrm/nvkmd_nvrm_ctx.c
++++ b/src/nouveau/vulkan/nvkmd/nvrm/nvkmd_nvrm_ctx.c
+@@ -598,8 +598,13 @@
+  * on Hopper+ (nvk_cmd_buffer.c, INVALIDATE_MME_DATA).
+  * NVK_L2_TAIL=0 skips it - the stale-read control the coherence oracle must catch. */
+ static void
+-write_l2_sysmem_tail(struct nv_push *push)
++write_l2_sysmem_tail(struct nv_push *push, uint32_t channelClass)
+ {
++   /* Kepler..Pascal: those MEM_OP forms do not exist there, and NVRMLegacy's system memory is write-combined for the CPU
++    * and snooped by the GPU. The release's wait-for-idle flushes. */
++   if (channelClass < VOLTA_CHANNEL_GPFIFO_A)
++      return;
++
+    static int tail = -1;
+    if (tail < 0) {
+       const char *e = nvmtl_cfg_getenv("NVK_L2_TAIL");
+@@ -630,9 +635,36 @@
+    }
+ }
+ 
++/* The host semaphore of Kepler..Pascal channels (cla16f.h SEMAPHOREA..D). Volta's SEM_ADDR_LO..SEM_EXECUTE do not exist
++ * on them. The payload has 32 bits: the upper half of the 64-bit value the CPU reads stays 0, which holds for the first
++ * 2^32 submissions of a channel. */
++#define NVRM_HOST_SEMAPHOREA               0x0010
++#define NVRM_HOST_NON_STALL_INTERRUPT      0x0020
++#define NVRM_HOST_SEMD_RELEASE             0x00000002
++#define NVRM_HOST_SEMD_ACQ_GEQ             0x00000004
++#define NVRM_HOST_SEMD_ACQUIRE_SWITCH      (1u << 12)
++#define NVRM_HOST_SEMD_RELEASE_WFI_DIS     (1u << 20)
++#define NVRM_HOST_SEMD_RELEASE_SIZE_4BYTE  (1u << 24)
+ static void
+-write_semaphore_release(struct nv_push *push, uint64_t adrGpu, uint64_t value, bool waitForIdle)
++write_host_semaphore(struct nv_push *push, uint64_t adrGpu, uint64_t value, uint32_t semaphoreD)
+ {
++   __push_mthd(push, SUBC_NVC36F, NVRM_HOST_SEMAPHOREA);
++   P_INLINE_DATA(push, (uint32_t)(adrGpu >> 32) & 0xff);
++   P_INLINE_DATA(push, (uint32_t)adrGpu & ~3u);
++   P_INLINE_DATA(push, (uint32_t)value);
++   P_INLINE_DATA(push, semaphoreD);
++}
++
++static void
++write_semaphore_release(struct nv_push *push, uint32_t channelClass, uint64_t adrGpu, uint64_t value, bool waitForIdle)
++{
++   if (channelClass < VOLTA_CHANNEL_GPFIFO_A) {
++      write_host_semaphore(push, adrGpu, value, NVRM_HOST_SEMD_RELEASE | NVRM_HOST_SEMD_RELEASE_SIZE_4BYTE |
++                                                (waitForIdle ? 0 : NVRM_HOST_SEMD_RELEASE_WFI_DIS));
++      __push_mthd(push, SUBC_NVC36F, NVRM_HOST_NON_STALL_INTERRUPT);
++      P_INLINE_DATA(push, 0);
++      return;
++   }
+    P_MTHD(push, NVC36F, SEM_ADDR_LO);
+    P_NVC36F_SEM_ADDR_LO(push, (uint32_t)adrGpu >> 2);
+    P_NVC36F_SEM_ADDR_HI(push, (uint32_t)(adrGpu >> 32));
+@@ -649,8 +681,12 @@
+ }
+ 
+ static void
+-write_semaphore_acquire(struct nv_push *push, uint64_t adrGpu, uint64_t value)
++write_semaphore_acquire(struct nv_push *push, uint32_t channelClass, uint64_t adrGpu, uint64_t value)
+ {
++   if (channelClass < VOLTA_CHANNEL_GPFIFO_A) {
++      write_host_semaphore(push, adrGpu, value, NVRM_HOST_SEMD_ACQ_GEQ | NVRM_HOST_SEMD_ACQUIRE_SWITCH);
++      return;
++   }
+    P_MTHD(push, NVC36F, SEM_ADDR_LO);
+    P_NVC36F_SEM_ADDR_LO(push, (uint32_t)adrGpu >> 2);
+    P_NVC36F_SEM_ADDR_HI(push, (uint32_t)(adrGpu >> 32));
+@@ -809,8 +845,11 @@
+ 		fprintf(stderr, "nvrm: gq channel 0x%x engineType %u (own internal TSG)\n",
+ 		        (unsigned)ctx->hChannel, (unsigned)engineType);
+ 
++	/* The legacy RM picks a channel's runlist when its first engine object is made, so there the channel is scheduled
++	 * after the objects (below). */
+ 	NVA06F_CTRL_GPFIFO_SCHEDULE_PARAMS scheduleParams = {.bEnable = NV_TRUE};
+-	NV_CHECK(nvRmApiControl(&rm, ctx->hChannel, NVA06F_CTRL_CMD_GPFIFO_SCHEDULE, &scheduleParams, sizeof(scheduleParams)));
++	if (!nvrm_xnu_is_legacy())
++		NV_CHECK(nvRmApiControl(&rm, ctx->hChannel, NVA06F_CTRL_CMD_GPFIFO_SCHEDULE, &scheduleParams, sizeof(scheduleParams)));
+ 
+ 	if (nvrm_xnu_is_legacy()) {
+ 		/* USERD = the channel's control page, mapped from the channel object as NVIDIA's own driver does
+@@ -837,6 +876,15 @@
+ 	));
+ legacy_channel_ready: ;   /* a label must precede a statement before C23 */
+ 
++   /* On the legacy RM the first object decides the engine: the 3D object first makes this a graphics channel. With the
++    * copy object first it would become a copy channel, and 3D would be refused. */
++   if (nvrm_xnu_is_legacy()) {
++      NV_CHECK(nvRmApiAlloc(&rm, ctx->hChannel, &ctx->subchannels.hEng3d, pdev->base.dev_info.cls_eng3d, NULL));
++      NV_CHECK(nvRmApiAlloc(&rm, ctx->hChannel, &ctx->subchannels.hCompute, pdev->base.dev_info.cls_compute, NULL));
++      NV_CHECK(nvRmApiAlloc(&rm, ctx->hChannel, &ctx->subchannels.hEng2d, pdev->base.dev_info.cls_eng2d, NULL));
++      NV_CHECK(nvRmApiAlloc(&rm, ctx->hChannel, &ctx->subchannels.hM2mf, pdev->base.dev_info.cls_m2mf, NULL));
++   }
++
+    /* GTX 1650 (TU117),: the copy object on a GRAPHICS channel failed here (VK_ERROR_UNKNOWN) and no queue came up.
+     * Ampere+ RM pairs a CE object on a GR channel with the GR engine's partner CE itself (channel_descendant.c, "GRCE
+     * case"); Turing takes the legacy path, where the CE engine comes from NVB0B5_ALLOCATION_PARAMETERS
+@@ -866,7 +914,10 @@
+               (unsigned)pdev->base.dev_info.cls_copy, (unsigned)first, (unsigned)ps, (unsigned)pl.numPartners, (unsigned)ceEngine, (unsigned)cs);
+    }
+    NV_CHECK(cs);
+-   if (!ctx->ceOnly) {   /* b81: a copy-engine channel carries the copy class only (610 trace 242-246) */
++   if (nvrm_xnu_is_legacy()) {
++      *(volatile uint64_t *)ctx->sem->map = 0;   /* the GPU only writes the lower half */
++      NV_CHECK(nvRmApiControl(&rm, ctx->hChannel, NVA06F_CTRL_CMD_GPFIFO_SCHEDULE, &scheduleParams, sizeof(scheduleParams)));
++   } else if (!ctx->ceOnly) {   /* b81: a copy-engine channel carries the copy class only (610 trace 242-246) */
+    NV_CHECK(nvRmApiAlloc(&rm, ctx->hChannel, &ctx->subchannels.hEng2d, pdev->base.dev_info.cls_eng2d, NULL));
+    NV_CHECK(nvRmApiAlloc(&rm, ctx->hChannel, &ctx->subchannels.hEng3d, pdev->base.dev_info.cls_eng3d, NULL));
+    NV_CHECK(nvRmApiAlloc(&rm, ctx->hChannel, &ctx->subchannels.hM2mf, pdev->base.dev_info.cls_m2mf, NULL));
+@@ -1063,8 +1114,8 @@
+       return r;
+ 
+    ctx->wSeq++;
+-   write_l2_sysmem_tail(&ctx->push);
+-   write_semaphore_release(&ctx->push, ctx->sem->va->addr, ctx->wSeq, true);
++   write_l2_sysmem_tail(&ctx->push, pdev->channelClass);
++   write_semaphore_release(&ctx->push, pdev->channelClass, ctx->sem->va->addr, ctx->wSeq, true);
+    const struct nvkmd_ctx_exec seg = {
+       .addr = ctx->cmdBuf->va->addr + 4 * (uint64_t)(ctx->segStart - (uint32_t *)ctx->cmdBuf->map),
+       .size_B = 4 * (uint32_t)(ctx->push.end - ctx->segStart),
+@@ -1123,7 +1174,7 @@
+       if (k == 0)
+          continue;
+       if (k > 0 && ctx->push.limit - ctx->push.end >= 6 + 32) {   // the acquire + the tail (<= 30 dw) still fit
+-         write_semaphore_acquire(&ctx->push, semVA, seq);
++         write_semaphore_acquire(&ctx->push, nvkmd_nvrm_pdev(ctx->base.dev->pdev)->channelClass, semVA, seq);
+          nvkmd_nvrm_gsub_count(NVRM_GS_ACQUIRE);
+          pthread_mutex_lock(&nvkmd_nvrm_gsub_mtx);   /* r3-diag */
+          nvkmd_nvrm_slots[ctx->slot1 - 1].acqVA = semVA; nvkmd_nvrm_slots[ctx->slot1 - 1].acqSeq = seq;
+@@ -1247,8 +1298,8 @@
+ 
+    ctx->wSeq++;
+ 
+-   write_l2_sysmem_tail(&ctx->push);
+-   write_semaphore_release(&ctx->push, semAdrGpu, ctx->wSeq, true);
++   write_l2_sysmem_tail(&ctx->push, pdev->channelClass);
++   write_semaphore_release(&ctx->push, pdev->channelClass, semAdrGpu, ctx->wSeq, true);
+ 
+    struct nvkmd_ctx_exec semExec = {
+    	.addr = ctx->cmdBuf->va->addr,
+diff -ruN a/src/nouveau/vulkan/nvkmd/nvrm/nvkmd_nvrm_va.c b/src/nouveau/vulkan/nvkmd/nvrm/nvkmd_nvrm_va.c
+--- a/src/nouveau/vulkan/nvkmd/nvrm/nvkmd_nvrm_va.c
++++ b/src/nouveau/vulkan/nvkmd/nvrm/nvkmd_nvrm_va.c
+@@ -64,7 +64,39 @@
+ 		params.rangeLo = 0x200000000ull;
+ 		params.rangeHi = 0xffffffffffull;
+ 	}
+-	switch (pte_kind) {
++	if (nvrm_xnu_is_legacy() && pte_kind != 0) {
++		/* Maxwell's and Pascal's page kinds (NIL picks them): other numbers than Turing's, and each names its layout in
++		 * full. The RM is told the kind and a surface description that agrees with it. */
++		params.attr = DRF_DEF(OS32, _ATTR, _FORMAT, _BLOCK_LINEAR) | DRF_DEF(OS32, _ATTR, _COMPR, _NONE);
++		params.format = pte_kind;
++		if (pte_kind != 0xfe) params.type = NVOS32_TYPE_DEPTH;
++		switch (pte_kind) {
++			case 0xfe: break;   /* GENERIC_16BX2: every color format */
++			case 0x01:          /* Z16 */
++				params.attr |= DRF_DEF(OS32, _ATTR, _DEPTH, _16) | DRF_DEF(OS32, _ATTR, _ZS_PACKING, _Z16);
++				break;
++			case 0x2a:          /* S8 */
++				params.attr |= DRF_DEF(OS32, _ATTR, _DEPTH, _8) | DRF_DEF(OS32, _ATTR, _ZS_PACKING, _S8);
++				break;
++			case 0x11:          /* S8Z24 */
++				params.attr |= DRF_DEF(OS32, _ATTR, _DEPTH, _32) | DRF_DEF(OS32, _ATTR, _ZS_PACKING, _S8Z24);
++				break;
++			case 0x46:          /* Z24S8 */
++				params.attr |= DRF_DEF(OS32, _ATTR, _DEPTH, _32) | DRF_DEF(OS32, _ATTR, _ZS_PACKING, _Z24S8);
++				break;
++			case 0x7b:          /* ZF32 */
++				params.attr |= DRF_DEF(OS32, _ATTR, _DEPTH, _32) | DRF_DEF(OS32, _ATTR, _Z_TYPE, _FLOAT) |
++				               DRF_DEF(OS32, _ATTR, _ZS_PACKING, _Z32);
++				break;
++			case 0xc3:          /* ZF32_X24S8 */
++				params.attr |= DRF_DEF(OS32, _ATTR, _DEPTH, _64) | DRF_DEF(OS32, _ATTR, _Z_TYPE, _FLOAT) |
++				               DRF_DEF(OS32, _ATTR, _ZS_PACKING, _Z32_X24S8);
++				break;
++			default:
++				FREE(va);
++				return vk_errorf(log_obj, VK_ERROR_UNKNOWN, "NV50_MEMORY_VIRTUAL: unsupported Maxwell pte_kind %#x", pte_kind);
++		}
++	} else switch (pte_kind) {
+ 		case 0x1:
+ 			params.type = NVOS32_TYPE_DEPTH;
+ 			params.attr |= DRF_DEF(OS32, _ATTR, _DEPTH, _16);

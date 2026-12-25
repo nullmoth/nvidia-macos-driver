@@ -5,7 +5,7 @@ Its default log is /tmp/nvmtl.log, a fixed name in a folder every local user can
 link planted there by one user sent the log lines of another user's process (one that had opted into logging) into any
 file that user could write. The release wrapper nvmtl_rel_fopen is lifted from plugin/NVMTLDevice.m and run; the
 control is plain fopen, which writes through the link."""
-import pathlib, shutil, subprocess, sys, tempfile
+import os, pathlib, shutil, subprocess, sys, tempfile
 
 R = pathlib.Path(__file__).resolve().parents[1]
 src = (R / "plugin/NVMTLDevice.m").read_text()
@@ -46,7 +46,7 @@ with tempfile.TemporaryDirectory() as d:
     arm("reading is unchanged (a link may be read)", run("rel", link, "r") == "opened")
     arm("a developer request path stays refused in a release build", run("rel", "/tmp/nvmtl-dump-request", "a") == "refused")
     # O_NOFOLLOW does not see a hard link: a second name for a file is refused before a byte is written or truncated
-    other = d / "other"; other.write_text("keep\n"); hard = d / "hard.log"; hard.hardlink_to(other)
+    other = d / "other"; other.write_text("keep\n"); hard = d / "hard.log"; os.link(other, hard)
     arm("an append through a planted hard link is refused and the file is untouched", run("rel", hard, "a") == "refused" and other.read_text() == "keep\n")
     arm("a truncating write through a planted hard link is refused and nothing is truncated", run("rel", hard, "w") == "refused" and other.read_text() == "keep\n")
     arm("control: plain fopen writes through the hard link", run("plain", hard, "a") == "opened" and other.read_text() == "keep\nline\n")
