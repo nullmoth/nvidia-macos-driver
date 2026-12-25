@@ -55,7 +55,405 @@ diff -ruN a/src/vulkan/meson.build b/src/vulkan/meson.build
    vulkan_wsi_deps += dependency(
      'appleframeworks',
 -    modules : ['QuartzCore', 'Metal']
-+    modules : ['QuartzCore', 'Metal', 'CoreGraphics']
++    modules : ['QuartzCore', 'Metal', 'CoreGraphics', 'IOSurface']
    )
  endif
  
+--- a/src/vulkan/wsi/wsi_common.c
++++ b/src/vulkan/wsi/wsi_common.c
+@@ -2445,4 +2445,6 @@
+    uint32_t current_frame = p_atomic_fetch_add(&dev->current_frame, 1);
+    VkResult final_result = handle_trace(queue, dev, current_frame);
++   const VkSwapchainPresentModeInfoKHR *present_mode_info =
++      vk_find_struct_const(pPresentInfo->pNext, SWAPCHAIN_PRESENT_MODE_INFO_KHR);
+
+    STACK_ARRAY(VkResult, results, pPresentInfo->swapchainCount);
+@@ -2752,8 +2754,17 @@
+
+          if (swapchain->blit.type != WSI_SWAPCHAIN_NO_BLIT) {
++            VkCommandBuffer cmd = image->blit.cmd_buffers[queue->queue_family_index];
++#ifdef VK_USE_PLATFORM_METAL_EXT
++            if (wsi->sw && swapchain->blit.type == WSI_SWAPCHAIN_BUFFER_BLIT) {
++               VkPresentModeKHR mode = swapchain->present_mode;
++               if (present_mode_info && present_mode_info->pPresentModes &&
++                   wsi->override_present_mode == VK_PRESENT_MODE_MAX_ENUM_KHR)
++                  mode = present_mode_info->pPresentModes[i];
++               cmd = wsi_metal_select_blit(swapchain, image, mode, cmd);
++            }
++#endif
+             command_buffer_infos[command_buffer_count++] = (VkCommandBufferSubmitInfo) {
+                .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO,
+-               .commandBuffer =
+-                  image->blit.cmd_buffers[queue->queue_family_index],
++               .commandBuffer = cmd,
+             };
+          }
+@@ -2846,6 +2857,4 @@
+    const VkPresentRegionsKHR *regions =
+       vk_find_struct_const(pPresentInfo->pNext, PRESENT_REGIONS_KHR);
+-   const VkSwapchainPresentModeInfoKHR *present_mode_info =
+-      vk_find_struct_const(pPresentInfo->pNext, SWAPCHAIN_PRESENT_MODE_INFO_KHR);
+
+    for (uint32_t i = 0; i < pPresentInfo->swapchainCount; i++) {
+@@ -2888,6 +2897,8 @@
+
+       if (wsi->sw) {
+-         wsi->WaitForFences(vk_device_to_handle(dev),
+-                            1, &swapchain->fences[image_index], true, ~0ull);
++         results[i] = wsi->WaitForFences(vk_device_to_handle(dev), 1,
++                                        &swapchain->fences[image_index], true, ~0ull);
++         if (results[i] != VK_SUCCESS)
++            continue;
+       }
+
+@@ -3223,10 +3234,10 @@
+ }
+
+-static void
++void
+ wsi_cmd_blit_image_to_buffer(VkCommandBuffer cmd_buffer,
+                              const struct wsi_device *wsi,
+                              const struct wsi_image_info *info,
+                              struct wsi_image *image,
+-                             uint32_t qfi)
++                             uint32_t qfi, VkBuffer dst, uint32_t stride)
+ {
+    assert(info->image_type == WSI_IMAGE_TYPE_CPU ||
+@@ -3261,5 +3272,5 @@
+    struct VkBufferImageCopy buffer_image_copy = {
+       .bufferOffset = 0,
+-      .bufferRowLength = info->linear_stride /
++      .bufferRowLength = stride /
+                          vk_format_get_blocksize(info->create.format),
+       .bufferImageHeight = 0,
+@@ -3276,5 +3287,5 @@
+                              image->image,
+                              VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+-                             image->blit.buffer,
++                             dst,
+                              1, &buffer_image_copy);
+
+@@ -3294,5 +3305,5 @@
+                                 ? VK_QUEUE_FAMILY_FOREIGN_EXT
+                                 : VK_QUEUE_FAMILY_IGNORED,
+-      .buffer = image->blit.buffer,
++      .buffer = dst,
+       .offset = 0,
+       .size = VK_WHOLE_SIZE,
+@@ -3451,5 +3462,6 @@
+          wsi_cmd_blit_image_to_buffer(
+             cmd_buffer, wsi, info, image,
+-            chain->blit.queue ? chain->blit.queue->queue_family_index : i);
++            chain->blit.queue ? chain->blit.queue->queue_family_index : i,
++            image->blit.buffer, info->linear_stride);
+          break;
+       }
+--- a/src/vulkan/wsi/wsi_common_metal.c
++++ b/src/vulkan/wsi/wsi_common_metal.c
+@@ -20,4 +20,16 @@
+
+ #include <assert.h>
++#include <fcntl.h>
++#include <stdlib.h>
++#include <unistd.h>
++
++struct nvmtl_nvk_share {
++   uint32_t version, surfaceID, plane, pad;
++   uint64_t size_B;
++};
++
++extern void nvmtl_nvk_stage_import(const struct nvmtl_nvk_share *);
++extern uint32_t nvmtl_nvk_surface_dirty(VkDevice, uint32_t, uint32_t);
++static int surface_publish_failed;
+
+ struct wsi_metal {
+@@ -335,7 +347,17 @@
+ }
+
++struct wsi_metal_target {
++   struct wsi_metal_surface_ref surface;
++   VkBuffer buffer;
++   VkDeviceMemory memory;
++   VkCommandBuffer cmd;
++};
++
+ struct wsi_metal_image {
+    struct wsi_image base;
+    CAMetalDrawable *drawable;
++   struct wsi_metal_target targets[3];
++   unsigned next_target;
++   uint32_t direct_id;
+ };
+
+@@ -363,4 +385,5 @@
+
+    uint32_t current_image_index;
++   bool direct;
+
+    /* VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR */
+@@ -668,4 +691,5 @@
+    struct wsi_metal_swapchain *chain = (struct wsi_metal_swapchain *)wsi_chain;
+    const bool immediate_mode = mode == VK_PRESENT_MODE_IMMEDIATE_KHR;
++   wsi_chain->present_mode = mode;
+    wsi_metal_layer_set_immediate(chain->surface->pLayer, immediate_mode);
+ }
+@@ -698,4 +722,13 @@
+
+    struct wsi_metal_image *image = &chain->images[image_index];
++
++   uint32_t id = image->direct_id;
++   image->direct_id = 0;
++   if (id && nvmtl_nvk_surface_dirty(wsi_chain->device, id, 0) != 0) {
++      p_atomic_set(&surface_publish_failed, 1);
++      wsi_metal_release_drawable(image->drawable);
++      image->drawable = NULL;
++      return VK_ERROR_OUT_OF_DATE_KHR;
++   }
+
+    if (present_id && wsi_chain->present_wait_enabled) {
+@@ -706,5 +739,5 @@
+    }
+
+-   if (wsi_chain->wsi->sw) {
++   if (wsi_chain->wsi->sw && !id) {
+       wsi_metal_layer_blit_and_present(chain->blit_context,
+          &image->drawable,
+@@ -723,4 +756,132 @@
+ }
+
++static void
++wsi_metal_free_target(const struct wsi_swapchain *chain, struct wsi_metal_target *t)
++{
++   const struct wsi_device *wsi = chain->wsi;
++   if (t->cmd)
++      wsi->FreeCommandBuffers(chain->device, chain->cmd_pools[0], 1, &t->cmd);
++   if (t->buffer)
++      wsi->DestroyBuffer(chain->device, t->buffer, NULL);
++   if (t->memory)
++      wsi->FreeMemory(chain->device, t->memory, NULL);
++   wsi_metal_surface_put(t->surface);
++   *t = (struct wsi_metal_target){0};
++}
++
++static bool
++wsi_metal_init_target(struct wsi_swapchain *chain, struct wsi_image *image,
++                      struct wsi_metal_target *t)
++{
++   const struct wsi_device *wsi = chain->wsi;
++   const struct wsi_image_info *info = &chain->image_info;
++   VkDevice dev = chain->device;
++   const VkExternalMemoryBufferCreateInfo external = {
++      .sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO,
++      .handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT,
++   };
++   const VkBufferCreateInfo buffer = {
++      .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
++      .pNext = &external,
++      .size = (uint64_t)t->surface.stride * info->create.extent.height,
++      .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT,
++   };
++   if (wsi->CreateBuffer(dev, &buffer, NULL, &t->buffer) != VK_SUCCESS)
++      return false;
++
++   VkMemoryRequirements req;
++   wsi->GetBufferMemoryRequirements(dev, t->buffer, &req);
++   if (req.size > t->surface.size)
++      return false;
++   uint32_t type = 0;
++   for (; type < wsi->memory_props.memoryTypeCount; type++) {
++      if ((req.memoryTypeBits & (1u << type)) &&
++          (wsi->memory_props.memoryTypes[type].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT))
++         break;
++   }
++   if (type == wsi->memory_props.memoryTypeCount)
++      return false;
++
++   const VkImportMemoryFdInfoKHR fd = {
++      .sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR,
++      .handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT,
++      .fd = open("/dev/null", O_RDONLY | O_CLOEXEC),
++   };
++   if (fd.fd < 0)
++      return false;
++   const VkMemoryAllocateInfo alloc = {
++      .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
++      .pNext = &fd,
++      .allocationSize = req.size,
++      .memoryTypeIndex = type,
++   };
++   const struct nvmtl_nvk_share share = {
++      .version = 3, .surfaceID = t->surface.id, .size_B = req.size,
++   };
++   nvmtl_nvk_stage_import(&share);
++   VkResult result = wsi->AllocateMemory(dev, &alloc, NULL, &t->memory);
++   nvmtl_nvk_stage_import(NULL);
++   if (result != VK_SUCCESS) {
++      close(fd.fd);
++      return false;
++   }
++   if (wsi->BindBufferMemory(dev, t->buffer, t->memory, 0) != VK_SUCCESS)
++      return false;
++
++   const VkCommandBufferAllocateInfo ai = {
++      .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
++      .commandPool = chain->cmd_pools[0],
++      .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
++      .commandBufferCount = 1,
++   };
++   if (wsi->AllocateCommandBuffers(dev, &ai, &t->cmd) != VK_SUCCESS)
++      return false;
++   const VkCommandBufferBeginInfo begin = {
++      .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
++   };
++   if (wsi->BeginCommandBuffer(t->cmd, &begin) != VK_SUCCESS)
++      return false;
++   wsi_cmd_blit_image_to_buffer(t->cmd, wsi, info, image, 0, t->buffer, t->surface.stride);
++   return wsi->EndCommandBuffer(t->cmd) == VK_SUCCESS;
++}
++
++VkCommandBuffer
++wsi_metal_select_blit(struct wsi_swapchain *base, struct wsi_image *image,
++                      VkPresentModeKHR mode, VkCommandBuffer fallback)
++{
++   if (base->queue_present != wsi_metal_swapchain_queue_present)
++      return fallback;
++   struct wsi_metal_swapchain *chain = (struct wsi_metal_swapchain *)base;
++   struct wsi_metal_image *mi = container_of(image, struct wsi_metal_image, base);
++   mi->direct_id = 0;
++   if (!chain->direct || mode != VK_PRESENT_MODE_IMMEDIATE_KHR ||
++       image->blit.to_foreign_queue || p_atomic_read(&surface_publish_failed))
++      return fallback;
++
++   struct wsi_metal_surface_ref s = wsi_metal_surface_get(mi->drawable, chain->extent,
++                                                         chain->vk_format);
++   if (!s.object)
++      return fallback;
++   for (unsigned i = 0; i < ARRAY_SIZE(mi->targets); i++) {
++      struct wsi_metal_target *t = &mi->targets[i];
++      if (t->surface.id == s.id && t->surface.stride == s.stride && t->surface.size == s.size) {
++         wsi_metal_surface_put(s);
++         mi->direct_id = s.id;
++         return t->cmd;
++      }
++   }
++
++   struct wsi_metal_target *t = &mi->targets[mi->next_target++ % ARRAY_SIZE(mi->targets)];
++   wsi_metal_free_target(base, t);
++   t->surface = s;
++   if (!wsi_metal_init_target(base, image, t)) {
++      wsi_metal_free_target(base, t);
++      chain->direct = false;
++      return fallback;
++   }
++   mi->direct_id = s.id;
++   return t->cmd;
++}
++
+ static VkResult
+ wsi_metal_swapchain_wait_for_present(struct wsi_swapchain *wsi_chain,
+@@ -784,4 +945,6 @@
+    /* Software backends can just call common and return */
+    if (wsi->sw) {
++      for (unsigned i = 0; i < ARRAY_SIZE(metal_image->targets); i++)
++         wsi_metal_free_target(chain, &metal_image->targets[i]);
+       wsi_destroy_image(chain, image);
+       return;
+@@ -948,4 +1111,13 @@
+    chain->extent = pCreateInfo->imageExtent;
+    chain->vk_format = pCreateInfo->imageFormat;
++   const char *direct = getenv("NVK_METAL_DIRECT");
++   chain->direct = is_sw_driver && (!direct || strcmp(direct, "0") != 0) &&
++                   !getenv("NVK_ACCEL_ID") && !getenv("NVMTL_HEADLESS") &&
++                   !getenv("NVMTL_NO_SURFACE_SHARE") && !getenv("NVMTL_NO_SURFACE_PAGEOFF") &&
++                   wsi_device->queue_family_count == 1 && !chain->base.blit.queue &&
++                   pCreateInfo->imageArrayLayers == 1 &&
++                   !(pCreateInfo->flags & VK_SWAPCHAIN_CREATE_PROTECTED_BIT_KHR) &&
++                   (chain->vk_format == VK_FORMAT_B8G8R8A8_UNORM ||
++                    chain->vk_format == VK_FORMAT_B8G8R8A8_SRGB);
+    chain->surface = metal_surface;
+    chain->current_image_index = 0;
+--- a/src/vulkan/wsi/wsi_common_metal_layer.h
++++ b/src/vulkan/wsi/wsi_common_metal_layer.h
+@@ -15,4 +15,15 @@
+
+ typedef void CAMetalDrawable;
++
++struct wsi_metal_surface_ref {
++   void *object;
++   uint32_t id, stride;
++   uint64_t size;
++};
++
++struct wsi_metal_surface_ref
++wsi_metal_surface_get(CAMetalDrawable *drawable, VkExtent2D extent, VkFormat format);
++
++void wsi_metal_surface_put(struct wsi_metal_surface_ref ref);
+
+ void
+--- a/src/vulkan/wsi/wsi_common_metal_layer.m
++++ b/src/vulkan/wsi/wsi_common_metal_layer.m
+@@ -11,4 +11,5 @@
+ #import <QuartzCore/CAMetalLayer.h>
+ #import <Metal/Metal.h>
++#import <IOSurface/IOSurface.h>
+
+ void
+@@ -136,4 +137,43 @@
+ }
+
++struct wsi_metal_surface_ref
++wsi_metal_surface_get(CAMetalDrawable *drawable, VkExtent2D extent, VkFormat format)
++{
++   struct wsi_metal_surface_ref ref = {0};
++   @autoreleasepool {
++      id<MTLTexture> tex = [(id<CAMetalDrawable>)drawable texture];
++      MTLPixelFormat pf;
++      if (get_mtl_pixel_format(format, &pf) != VK_SUCCESS || tex.pixelFormat != pf ||
++          tex.width != extent.width || tex.height != extent.height || tex.sampleCount != 1 ||
++          ![tex respondsToSelector:@selector(iosurface)] || tex.iosurfacePlane != 0)
++         return ref;
++
++      IOSurfaceRef s = tex.iosurface;
++      if (!s || IOSurfaceGetPlaneCount(s) > 1 || IOSurfaceGetWidth(s) != extent.width ||
++          IOSurfaceGetHeight(s) != extent.height || IOSurfaceGetBytesPerElement(s) != 4 ||
++          IOSurfaceGetPixelFormat(s) != 'BGRA' || !IOSurfaceGetID(s))
++         return ref;
++
++      size_t stride = IOSurfaceGetBytesPerRow(s);
++      size_t size = IOSurfaceGetAllocSize(s);
++      if (stride < 4ull * extent.width || stride > UINT32_MAX || stride % 32 ||
++          size < stride * extent.height)
++         return ref;
++
++      ref.object = (void *)CFRetain(s);
++      ref.id = IOSurfaceGetID(s);
++      ref.stride = stride;
++      ref.size = size;
++   }
++   return ref;
++}
++
++void
++wsi_metal_surface_put(struct wsi_metal_surface_ref ref)
++{
++   if (ref.object)
++      CFRelease(ref.object);
++}
++
+ void
+ wsi_metal_layer_set_immediate(const CAMetalLayer *metal_layer,
+--- a/src/vulkan/wsi/wsi_common_private.h
++++ b/src/vulkan/wsi/wsi_common_private.h
+@@ -562,4 +562,12 @@
+                           const VkAllocationCallbacks *alloc);
+
++VkCommandBuffer wsi_metal_select_blit(struct wsi_swapchain *chain, struct wsi_image *image,
++                                      VkPresentModeKHR mode, VkCommandBuffer fallback);
++void wsi_cmd_blit_image_to_buffer(VkCommandBuffer cmd_buffer,
++                                  const struct wsi_device *wsi,
++                                  const struct wsi_image_info *info,
++                                  struct wsi_image *image, uint32_t qfi,
++                                  VkBuffer dst, uint32_t stride);
++
+
+ VkResult
