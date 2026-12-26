@@ -1,0 +1,71 @@
+diff -ruN a/src/nouveau/compiler/nak_nir.c b/src/nouveau/compiler/nak_nir.c
+--- a/src/nouveau/compiler/nak_nir.c
++++ b/src/nouveau/compiler/nak_nir.c
+@@ -2800,6 +2800,58 @@
+    return nir_shader_intrinsics_pass(nir, split_wide_global_load, nir_metadata_control_flow, NULL);
+ }
+ 
++/* Maxwell and Pascal do not keep system memory in L2, so an ordinary global load of it crosses the bus every time, and loads
++ * of one address wait for each other: a kernel that reads 20 words of settings per pixel took 1.8 s for 2144x2144 pixels.
++ * Loads the front end knows to be read-only go through the texture cache. Core Image's stitched kernels reach their settings
++ * through pointers the front end cannot trace, so look at the finished shader instead: when nothing in it can write a buffer
++ * and it has no barrier, no load can tell the difference. Image stores are allowed: Metal needs a fence before memory
++ * written through a texture may be read again. This runs last, so the flag only picks the cache and nothing is reordered.
++ * NVMTL_NAK_NO_ROCACHE=1 turns it off. */
++static bool
++nak_nir_cache_read_only_loads(nir_shader *nir, const struct nak_compiler *nak)
++{
++   if (nak->sm < 50 || nak->sm >= 70 || nir->info.stage != MESA_SHADER_COMPUTE)
++      return false;
++   const char *e = getenv("NVMTL_NAK_NO_ROCACHE");
++   if (e && e[0] == '1')
++      return false;
++
++   nir_foreach_function_impl(impl, nir) {
++      nir_foreach_block(block, impl) {
++         nir_foreach_instr(instr, block) {
++            if (instr->type == nir_instr_type_call)
++               return false;
++            if (instr->type != nir_instr_type_intrinsic)
++               continue;
++            const nir_intrinsic_op op = nir_instr_as_intrinsic(instr)->intrinsic;
++            if (!(nir_intrinsic_infos[op].flags & NIR_INTRINSIC_CAN_ELIMINATE) &&
++                op != nir_intrinsic_bindless_image_store)
++               return false;
++         }
++      }
++   }
++
++   bool progress = false;
++   nir_foreach_function_impl(impl, nir) {
++      nir_foreach_block(block, impl) {
++         nir_foreach_instr(instr, block) {
++            if (instr->type != nir_instr_type_intrinsic)
++               continue;
++            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
++            if (intr->intrinsic != nir_intrinsic_load_global_nv)
++               continue;
++            const enum gl_access_qualifier access = nir_intrinsic_access(intr);
++            if (access & (ACCESS_COHERENT | ACCESS_VOLATILE | ACCESS_ATOMIC | ACCESS_CAN_REORDER))
++               continue;
++            nir_intrinsic_set_access(intr, access | ACCESS_CAN_REORDER);
++            progress = true;
++         }
++      }
++      nir_progress(progress, impl, nir_metadata_all);
++   }
++   return progress;
++}
++
+ void
+ nak_postprocess_nir(nir_shader *nir,
+                     const struct nak_compiler *nak,
+@@ -3131,6 +3183,8 @@
+    /* speed267: after GCM, sink_loop_incs and ldsink, which can move a uniform TEX handle back under the branch */
+    if (nak->sm >= 100 && getenv("NAK_TEX_UHANDLE") && getenv("NAK_TEX_UHANDLE")[0] == '1')
+       OPT(nir, nak_nir_rehoist_tex_uhandle);
++
++   OPT(nir, nak_nir_cache_read_only_loads, nak);
+ 
+    OPT(nir, nak_nir_remove_barriers);
+ 
