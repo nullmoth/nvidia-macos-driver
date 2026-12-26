@@ -49,10 +49,10 @@ WRITABLE = {"nvrmfb_backlight_restore", "nvaccel_igpu", "nvaccel_iop", "nvaccelf
             # Reviewed for Phase 3B-2 idle backing release (default off): root-only pressure switch (1 = reclaim idle
             # surface backings after a refused VIDMEM grant and retry) and manual trigger for one pass (write 1).
             "nvaccel_vm_reclaim_backing", "nvaccel_vm_release_idle",
-            # Reviewed for Phase 3C12 plugin-side surface VRAM lease (default off): root-only switch the Metal plugin
+            # Reviewed for Phase 3C12 plugin-side surface VRAM lease (default on, pressure-gated): root-only switch the Metal plugin
             # polls; 1 = drop idle surface VRAM imports so NVAccel can release idle backings.
             "nvaccel_vm_surface_lease",
-            # Reviewed for P4 pressure-gated lease/auto release (default off): NVRMFB high/low watermarks (percent,
+            # Reviewed for P4 pressure-gated lease/auto release (default on, watermarks 75/60): NVRMFB high/low watermarks (percent,
             # clamped by consumers) and NVAccel's automatic idle-backing release switch; all root-only.
             "nvrmfb_vram_pressure_high_pct", "nvrmfb_vram_pressure_low_pct", "nvaccel_vm_auto_release"}
 # Read-only diagnostics that print physical addresses or memory: registered only with boot-arg nvrmdiag=1, root only.

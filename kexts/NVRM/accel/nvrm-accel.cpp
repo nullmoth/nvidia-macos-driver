@@ -153,14 +153,15 @@ static volatile SInt64 gCntVmReleased, gCntVmReleasedBytes, gCntVmReleaseSkipped
 static volatile SInt32 gLastReleaseCount;
 static volatile SInt64 gLastReleaseBytes;
 static int gNvVmReclaimBacking = 0;
-// Phase 3C12: root-only opt-in for the Metal plugin's idle surface-VRAM import release (the plugin polls this sysctl
-// and, while 1, drops idle surface imports back to private images so NVAccel can release the backing). Default 0 = off.
-static int gNvVmSurfaceLease = 0;
-// P4: opt-in automatic idle backing release under VRAM pressure (default 0 = off). Works with surface_lease=1; the
+// Phase 3C12: root-only switch for the Metal plugin's idle surface-VRAM import release (the plugin polls this sysctl
+// and, while 1, drops idle surface imports back to private images so NVAccel can release the backing). Default 1 = on;
+// the plugin still gates conversions on NVRMFB pressure (default high 75 / low 60).
+static int gNvVmSurfaceLease = 1;
+// P4: automatic idle backing release under VRAM pressure (default 1 = on). Works with surface_lease=1; the
 // pressure/high/low watermarks come from NVRMFB's read-only nvVramPressure query. Hysteresis keeps the loop from
 // flipping between release and shared state at the threshold; the existing 5 s idle threshold and all release guards
 // (RM refs, pending marks, scanout, GPU mapping, busy family) stay in nvVmReclaimIdleBackings.
-static int gNvVmAutoRelease = 0;
+static int gNvVmAutoRelease = 1;
 static volatile SInt32 gNvVmAutoReleaseHigh = 0;
 static volatile SInt64 gCntVmAutoReleasePasses, gCntVmAutoReleaseState;
 // Legacy submitSwapCopy flips hand a VM's KAPI memory directly to KMS (nvAccelFlipTo) without the display-pipe
@@ -2212,9 +2213,9 @@ SYSCTL_PROC(_debug, OID_AUTO, nvaccel_vm_unmap_idle, CTLTYPE_INT | CTLFLAG_RW | 
 SYSCTL_INT(_debug, OID_AUTO, nvaccel_vm_reclaim_backing, CTLFLAG_RW | CTLFLAG_LOCKED, &gNvVmReclaimBacking, 0,
            "Phase 3B-2: 1 = when a new VIDMEM grant is refused, release idle surface backings (no RM refs/pending) and retry (default 0 = off)");
 SYSCTL_INT(_debug, OID_AUTO, nvaccel_vm_surface_lease, CTLFLAG_RW | CTLFLAG_LOCKED, &gNvVmSurfaceLease, 0,
-           "Phase 3C12: 1 = allow the Metal plugin to drop idle surface VRAM imports so idle backings can be released (default 0 = off)");
+           "Phase 3C12: 1 = allow the Metal plugin to drop idle surface VRAM imports so idle backings can be released (default 1 = on; pressure-gated 75/60)");
 SYSCTL_INT(_debug, OID_AUTO, nvaccel_vm_auto_release, CTLFLAG_RW | CTLFLAG_LOCKED, &gNvVmAutoRelease, 0,
-           "P4: 1 = with surface_lease=1, release idle surface backings when NVRMFB VRAM pressure is above its high watermark (default 0 = off)");
+           "P4: 1 = with surface_lease=1, release idle surface backings when NVRMFB VRAM pressure is above its high watermark (default 1 = on)")
 NVACCEL_CNT(nvaccel_vm_auto_release_passes, gCntVmAutoReleasePasses, "P4 auto release passes run while pressure was high");
 NVACCEL_CNT(nvaccel_vm_auto_release_state, gCntVmAutoReleaseState, "P4 auto release pressure hysteresis state (0 low, 1 high)");
 static int nvaccel_vm_release_idle_sysctl SYSCTL_HANDLER_ARGS

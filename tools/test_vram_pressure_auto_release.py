@@ -4,7 +4,7 @@
 NVRMFB exposes live VIDMEM bytes, total VRAM (VRAM,totalsize), a 0..100 pressure value and root-only high/low
 watermark percentages. The Metal plugin only leases idle surface VRAM imports while pressure is at/above the high
 watermark (with low-watermark hysteresis; a missing pressure signal keeps the pre-P4 behaviour). NVAccel's periodic
-utilization timer runs an opt-in (default off) auto-release loop that requires surface_lease=1, queries the same
+utilization timer runs an automatic (default on, pressure-gated) auto-release loop that requires surface_lease=1, queries the same
 pressure through the nvVramPressure platform function, applies the same hysteresis and calls the existing guarded
 nvVmReclaimIdleBackings. Page-in on the next import is the existing nvAccelSurfVram path.
 """
@@ -76,8 +76,8 @@ check('NVRMFB nvVramPressure platform call validates the ABI version and fills t
 
 # ---- NVAccel auto release ------------------------------------------------------------------------------------------
 tick = member_bounds(acc, '    void autoReleaseTick() {')
-check('NVAccel auto release is default off and its sysctl/counters are registered and allowlisted',
-      'static int gNvVmAutoRelease = 0;' in acc and
+check('NVAccel auto release is default on and its sysctl/counters are registered and allowlisted',
+      'static int gNvVmAutoRelease = 1;' in acc and
       'SYSCTL_INT(_debug, OID_AUTO, nvaccel_vm_auto_release, CTLFLAG_RW | CTLFLAG_LOCKED, &gNvVmAutoRelease, 0,' in acc and
       'sysctl_register_oid(&sysctl__debug_nvaccel_vm_auto_release)' in acc and
       'NVACCEL_CNT(nvaccel_vm_auto_release_passes, gCntVmAutoReleasePasses' in acc and
@@ -179,7 +179,7 @@ def pressure_problems(f, a, d):
     if 'if (ns < 5000ull * 1000000ull) return;' not in tfn: p.append('auto release throttle missing')
     if 'nvVmReclaimIdleBackings(nullptr, "auto", false)' not in tfn: p.append('auto release does not call reclaim')
     if 'return 1;' not in pfn or 'sysctlbyname("debug.nvrmfb_vram_pressure"' not in pfn: p.append('plugin pressure fallback/poll missing')
-    if 'static int gNvVmAutoRelease = 0;' not in a: p.append('auto release not default off')
+    if 'static int gNvVmAutoRelease = 1;' not in a: p.append('auto release not default on')
     if ('const int pressureOk = lease ? nvmtl_sv_pressure_allow() : 0;' not in d or
             'if (!__atomic_load_n(&t->_vramOn, __ATOMIC_ACQUIRE) || !lease || !pressureOk) continue;' not in d):
         p.append('plugin pressure gate missing')
@@ -193,7 +193,7 @@ for label, f, a, d in [
     ('without live = mapped + unmapped', fb.replace('const unsigned long long live = mapped + unmapped;', 'const unsigned long long live = mapped;'), acc, dev),
     ('without pressure clamp', fb.replace('if (pressure > 100u) pressure = 100u;', ''), acc, dev),
     ('without low-watermark clamp', fb.replace('if (low >= high) low = high - 1;', ''), acc, dev),
-    ('with auto release default on', fb, acc.replace('static int gNvVmAutoRelease = 0;', 'static int gNvVmAutoRelease = 1;'), dev),
+    ('with auto release default off', fb, acc.replace('static int gNvVmAutoRelease = 1;', 'static int gNvVmAutoRelease = 0;'), dev),
     ('without surface_lease coupling', fb, acc.replace(' ||\n            !__atomic_load_n(&gNvVmSurfaceLease, __ATOMIC_ACQUIRE)', ''), dev),
     ('without auto-release hysteresis', fb, acc.replace('else if (pr.pressure <= low) state = 0;', ''), dev),
     ('without auto-release throttle', fb, acc.replace('if (ns < 5000ull * 1000000ull) return;', ''), dev),

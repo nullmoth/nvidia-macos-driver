@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Phase 3C12: plugin-side revocable surface VRAM imports (idle lease drop), default off.
+"""Phase 3C12: plugin-side revocable surface VRAM imports (idle lease drop), default on (pressure-gated).
 
 The Metal plugin imports a surface's family VRAM through NVK (an RM duplicate). While a live wrapper holds that import,
 NVAccel's idle-backing release correctly refuses it. With debug.nvaccel_vm_surface_lease=1 the plugin's background
@@ -37,9 +37,9 @@ def bounds(src, start, end='\n}\n'):
     return src[i:src.index(end, i)]
 
 
-# kernel switch, default off, root-only RW on allowlist
-check('NVAccel exposes debug.nvaccel_vm_surface_lease default 0, registered and allowlisted',
-      'static int gNvVmSurfaceLease = 0;' in acc and
+# kernel switch, default on, root-only RW on allowlist
+check('NVAccel exposes debug.nvaccel_vm_surface_lease default 1, registered and allowlisted',
+      'static int gNvVmSurfaceLease = 1;' in acc and
       'SYSCTL_INT(_debug, OID_AUTO, nvaccel_vm_surface_lease, CTLFLAG_RW | CTLFLAG_LOCKED, &gNvVmSurfaceLease, 0,' in acc and
       'sysctl_register_oid(&sysctl__debug_nvaccel_vm_surface_lease)' in acc and
       '"nvaccel_vm_surface_lease"' in allow)
