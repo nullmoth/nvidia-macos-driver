@@ -76,6 +76,9 @@ NvU32 NvRmMapMemoryDma(NvU32 hClient, NvU32 hDevice, NvU32 hDma, NvU32 hMemory, 
 NvU32 NvRmUnmapMemoryDma(NvU32 hClient, NvU32 hDevice, NvU32 hDma, NvU32 hMemory, NvU32 flags, NvU64 dmaOffset);
 NvU32 NvRmDupObject(NvU32 hClient, NvU32 hParent, NvU32 hObjectDest, NvU32 hClientSrc, NvU32 hObjectSrc,
                     NvU32 flags);
+NvU32 NvRmIdleChannels(NvU32 hClient, NvU32 hDevice, NvU32 hChannel, NvU32 count, void *clients, void *devices, void *channels,
+                       NvU32 flags, NvU32 timeoutUs);                                               // nvrml_sleep.h
+NvU32 NvRmPowerManagement(NvU32 hClient, NvU32 hDevice, NvU8 screen, NvU32 action, void *unused);   // nvrml_sleep.h
 NvU8 NvRmIsInitialized(void);      // sets only the low byte of the register: read as 32 bits it is true at random
 
 extern struct pmap *kernel_pmap;
@@ -256,7 +259,45 @@ public:
     // connection that is waiting for NVAccel. Order: fLock, then fAccelLock; nothing takes them the other way round.
     NvrmlAccel fAccel;
     IOLock *fAccelLock = nullptr;
+
+    // System sleep. Everything that reaches the RM for an app or for NVAccel holds one of the two locks and passes its
+    // gate first; the state changes only with both held. So once it says asleep, the sleep thread has the card to itself.
+    IOReturn setPowerState(unsigned long ordinal, IOService *device) override;
+    bool gate(IOLock *held);            // true: the card may be used until `held` is released. May wait for a wake.
+    bool lost() const { return fPm == kPmLost; }
+    // nvrml_sleep.h's steps
+    bool saveBus();
+    bool restoreBus();
+    bool answers();
+    bool markMemory() { return fAccel.markMemory(); }
+    bool memoryKept() { return fAccel.memoryKept(); }
+    bool canPower();
+    bool channelsIdle();
+    bool channelsStart();
+    NvU32 rmPower(char screen, unsigned action);
 private:
+    static void sleepThread(void *self, wait_result_t);
+    static void wakeThread(void *self, wait_result_t);
+    void joinPower();
+    void cardSleep();
+    void cardWake();
+    IOReturn practice();
+    bool setPm(NvrmlPm s, const char *text, UInt32 turn);
+    void holdApps(bool on);
+    bool waitForStep(unsigned seconds);
+    bool startStep(thread_continue_t step);
+    volatile NvrmlPm fPm = kPmRunning;
+    volatile UInt32 fStep = 0;          // 1 while a sleep or wake step runs on its thread
+    volatile UInt32 fPmTurn = 0;        // counts the steps; one that was given up on finds another number here
+    volatile UInt32 fPractice = 0;
+    bool fPmJoined = false;
+    unsigned fSleeps = 0;
+    IOMemoryMap *fRegs = nullptr;
+    UInt32 fBoot0 = 0, fBar[6] = {};
+    UInt16 fCmd = 0;
+    NvrmlChannel *fRun = nullptr;
+    NvU32 fRunCount = 0;
+
     static void waitForRm(void *self, wait_result_t);
     void claim(NvU32 gpu);
     IOReturn releaseScreens();
@@ -388,6 +429,7 @@ void NVRMLegacy::claim(NvU32 gpu)
 {
     LOG("NVIDIA's RM started the card, GPU id 0x%x", gpu);
     fPci->setProperty("nvrml-gpu-id", gpu, 32);
+    joinPower();
     fReady = true;
     registerService();
     // NVAccel starts only on a card with this property (the same handshake NVRM.kext gives it).
@@ -396,6 +438,244 @@ void NVRMLegacy::claim(NvU32 gpu)
     // NVAccel was refused while the card was not claimed, so the card is offered again (#777). A driver already running on
     // it keeps its match category.
     fPci->registerService();
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// System sleep (nvrml_sleep.h)
+
+// Under the card's IOPCIDevice, so this driver goes down before the slot loses power and comes back after it has power again.
+void NVRMLegacy::joinPower()
+{
+    static IOPMPowerState states[2] = {
+        { kIOPMPowerStateVersion1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 },
+        { kIOPMPowerStateVersion1, kIOPMPowerOn | kIOPMDeviceUsable, kIOPMPowerOn, kIOPMPowerOn, 0, 0, 0, 0, 0, 0, 0, 0 },
+    };
+    uint32_t on = 1;
+    PE_parse_boot_argn("nvrmlsleep", &on, sizeof on);
+    if (!on) { setProperty("nvrml-sleep", "off (nvrmlsleep=0)"); LOG("sleep: off, the card is lost when the Mac sleeps"); return; }
+    PMinit();
+    fPci->joinPMtree(this);
+    registerPowerDriver(this, states, 2);
+    changePowerStateTo(1);
+    fPmJoined = true;
+    setProperty("nvrml-sleep", "ready");
+    LOG("sleep: the card is saved before the Mac sleeps and restored after it wakes");
+}
+
+// The apps' own mappings of the card. While held, an access waits in the kernel's page fault until the card is back, instead
+// of reading a card that is half restored. (System memory that is not one contiguous run stays usable, which does no harm.)
+void NVRMLegacy::holdApps(bool on)
+{
+    for (NVRMLegacyClient *c : fConns)
+        for (MapRec *m = c ? c->fMaps : nullptr; m; m = m->next) m->md->redirect(nullptr, on);
+}
+
+// Never waits without a limit: a request that hangs inside the RM keeps its lock, and must not take the Mac's sleep along.
+// False when the state was not set: a lock was not to be had, or `turn` is over (this step was given up on).
+bool NVRMLegacy::setPm(NvrmlPm s, const char *text, UInt32 turn)
+{
+    bool a = false, b = false;
+    for (int i = 0; i < (s == kPmLost ? 200 : 1000) && !b; i++) {
+        if (!a) a = IOLockTryLock(fLock);
+        if (a) b = IOLockTryLock(fAccelLock);
+        if (!b) IOSleep(10);
+    }
+    const bool mine = turn == fPmTurn, set = mine && (b || s == kPmLost);
+    if (b && mine) holdApps(s == kPmAsleep);
+    if (set) { fPm = s; IOLockWakeup(fLock, (void *)&fPm, false); }
+    if (b) IOLockUnlock(fAccelLock);
+    if (a) IOLockUnlock(fLock);
+    if (set) setProperty("nvrml-sleep", text);
+    return set;
+}
+
+bool NVRMLegacy::gate(IOLock *held)
+{
+    AbsoluteTime until = 0;
+    for (bool late = false;;) {
+        const NvrmlGateStep g = nvrml_gate(fPm, late);
+        if (g != kGateWait) return g == kGateGo;
+        if (!until) clock_interval_to_deadline(45, kSecondScale, &until);      // does not run while the Mac sleeps
+        late = IOLockSleepDeadline(held, (void *)&fPm, until, THREAD_UNINT) == THREAD_TIMED_OUT;
+    }
+}
+
+bool NVRMLegacy::startStep(thread_continue_t step)
+{
+    thread_t t = nullptr;
+    OSIncrementAtomic((volatile SInt32 *)&fPmTurn);
+    fStep = 1;
+    retain();
+    if (kernel_thread_start(step, this, &t) != KERN_SUCCESS) { fStep = 0; release(); return false; }
+    thread_deallocate(t);
+    return true;
+}
+
+bool NVRMLegacy::waitForStep(unsigned seconds)
+{
+    for (unsigned i = 0; fStep && i < seconds * 100; i++) IOSleep(10);
+    return !fStep;
+}
+
+// Each step runs on a thread of its own. Going to sleep waits for it, for a limited time: an RM that hangs costs the card,
+// not the Mac. Waking does not wait at all, so the Mac's screen never depends on this card.
+IOReturn NVRMLegacy::setPowerState(unsigned long ordinal, IOService *)
+{
+    if (!fPmJoined || fStop) return kIOPMAckImplied;
+    if (ordinal == 0) cardSleep(); else cardWake();
+    return kIOPMAckImplied;
+}
+
+void NVRMLegacy::cardSleep()
+{
+    const bool idle = waitForStep(40);                  // a wake that is still being worked on
+    if (lost() || (idle && fPm == kPmAsleep)) return;
+    const char *why = !idle ? "lost: waking took too long" : nullptr;
+    if (idle && (!startStep(sleepThread) || !waitForStep(30))) why = "lost: saving the card took too long";
+    if (why) { OSIncrementAtomic((volatile SInt32 *)&fPmTurn); LOG("sleep: %s", why); setPm(kPmLost, why, fPmTurn); }
+}
+
+void NVRMLegacy::cardWake()
+{
+    if (fPm == kPmAsleep && !fStep && !startStep(wakeThread)) setPm(kPmLost, "lost: no thread to wake the card", fPmTurn);
+}
+
+// The same two steps while the Mac stays awake and the card keeps its power, so a fault shows on a working screen first.
+IOReturn NVRMLegacy::practice()
+{
+    if (!fPmJoined) return kIOReturnUnsupported;
+    if (!OSCompareAndSwap(0, 1, &fPractice)) return kIOReturnBusy;
+    LOG("practice: saving and restoring the card, the Mac stays awake");
+    cardSleep();
+    IOSleep(1000);
+    cardWake();
+    if (!waitForStep(40)) { OSIncrementAtomic((volatile SInt32 *)&fPmTurn); setPm(kPmLost, "lost: waking took too long", fPmTurn); }
+    fPractice = 0;
+    return fPm == kPmRunning ? kIOReturnSuccess : kIOReturnDeviceError;
+}
+
+void NVRMLegacy::sleepThread(void *self, wait_result_t)
+{
+    NVRMLegacy *me = (NVRMLegacy *)self;
+    const UInt32 turn = me->fPmTurn;
+    const uint64_t t0 = mach_absolute_time();
+    IOLockLock(me->fAccelLock);
+    const bool up = me->fAccel.ready(me->fPci->getBusNumber());
+    IOLockUnlock(me->fAccelLock);
+    me->fSleeps++;
+    LOG("sleep #%u: saving the card", me->fSleeps);
+    const char *why = !up ? "the RM gives no access to the card" : !me->setPm(kPmAsleep, "asleep", turn) ? "a request to the card did not end" : nullptr;
+    if (!why) {
+        IOSleep(200);                   // no more work comes in; this lets the card finish what it has
+        why = nvrml_card_sleep(*me);
+    }
+    uint64_t ns = 0; absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
+    LOG("sleep #%u: %s, %llu ms, %u channels", me->fSleeps, why ? why : "saved", ns / 1000000ULL, me->fRunCount);
+    // Not saved: the RM must not be asked to restore it.
+    if (why) me->setPm(kPmLost, why, turn);
+    me->fStep = 0;
+    me->release();
+    thread_terminate(current_thread());
+}
+
+void NVRMLegacy::wakeThread(void *self, wait_result_t)
+{
+    NVRMLegacy *me = (NVRMLegacy *)self;
+    const UInt32 turn = me->fPmTurn;
+    const uint64_t t0 = mach_absolute_time();
+    LOG("wake #%u: restoring the card", me->fSleeps);
+    const char *why = nvrml_card_wake(*me);
+    uint64_t ns = 0; absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
+    LOG("wake #%u: %s, %llu ms", me->fSleeps, why ? why : "the card is back, its memory was kept", ns / 1000000ULL);
+    if (!why) me->setProperty("nvrml-sleep-count", me->fSleeps, 32);
+    me->setPm(why ? kPmLost : kPmRunning, why ? why : "ready", turn);
+    me->fStep = 0;
+    me->release();
+    thread_terminate(current_thread());
+}
+
+NvU32 NVRMLegacy::rmPower(char screen, unsigned action)
+{
+    return NvRmPowerManagement(fAccel.client(), fAccel.device(), (NvU8)screen, action, nullptr);
+}
+
+bool NVRMLegacy::saveBus()
+{
+    if (!fRegs) fRegs = fPci->mapDeviceMemoryWithRegister(kIOPCIConfigBaseAddress0, kIOMapInhibitCache);
+    if (!fRegs) return false;
+    fCmd = fPci->configRead16(kIOPCIConfigCommand);
+    for (unsigned i = 0; i < 6; i++) fBar[i] = fPci->configRead32(kIOPCIConfigBaseAddress0 + i * 4);
+    fBoot0 = *(volatile UInt32 *)fRegs->getVirtualAddress();        // PMC_BOOT_0: the chip's own name
+    return fBoot0 && fBoot0 != 0xFFFFFFFFu;
+}
+
+bool NVRMLegacy::canPower()
+{
+    const IOVirtualAddress r = fRegs->getVirtualAddress();
+    return !nvrml_no_display(fBoot0, *(volatile UInt32 *)(r + 0x021c04));
+}
+
+// IOPCIFamily restores the card's configuration. Checked, and put right where it differs, before the RM touches a register.
+bool NVRMLegacy::restoreBus()
+{
+    for (int i = 0; i < 60 && fPci->configRead16(kIOPCIConfigVendorID) != 0x10de; i++) IOSleep(50);
+    if (fPci->configRead16(kIOPCIConfigVendorID) != 0x10de) return false;
+    unsigned moved = 0;
+    for (unsigned i = 0; i < 6; i++) if (fPci->configRead32(kIOPCIConfigBaseAddress0 + i * 4) != fBar[i]) moved++;
+    if (moved) {
+        fPci->configWrite16(kIOPCIConfigCommand, fPci->configRead16(kIOPCIConfigCommand) & ~kIOPCICommandMemorySpace);
+        for (unsigned i = 0; i < 6; i++) fPci->configWrite32(kIOPCIConfigBaseAddress0 + i * 4, fBar[i]);
+    }
+    const UInt16 want = kIOPCICommandMemorySpace | kIOPCICommandBusMaster, cmd = fPci->configRead16(kIOPCIConfigCommand);
+    if ((cmd & want) != (fCmd & want)) fPci->configWrite16(kIOPCIConfigCommand, cmd | (fCmd & want));
+    bool ok = true;
+    for (unsigned i = 0; i < 6; i++) if (fPci->configRead32(kIOPCIConfigBaseAddress0 + i * 4) != fBar[i]) ok = false;
+    LOG("wake #%u: on the bus, %u address registers put back, command 0x%04x", fSleeps, moved, fPci->configRead16(kIOPCIConfigCommand));
+    return ok;
+}
+
+bool NVRMLegacy::answers()
+{
+    UInt32 v = 0;
+    for (int i = 0; i < 40; i++) {
+        if ((v = *(volatile UInt32 *)fRegs->getVirtualAddress()) == fBoot0) return true;
+        IOSleep(50);
+    }
+    LOG("wake #%u: the chip reads 0x%08x, was 0x%08x", fSleeps, v, fBoot0);
+    return false;
+}
+
+// Remembers every running channel and waits until it has done its work. By handle: the connections' records are not touched.
+bool NVRMLegacy::channelsIdle()
+{
+    if (fRun) IOFree(fRun, fRunCount * sizeof *fRun);
+    fRun = nullptr; fRunCount = 0;
+    NvU32 n = 0, k = 0;
+    IOLockLock(fLock);
+    for (NVRMLegacyClient *s : fConns) if (s) n += s->fRm.runningChannels(nullptr, 0);
+    if (n && (fRun = (NvrmlChannel *)IOMallocZero(n * sizeof *fRun)))
+        for (NVRMLegacyClient *s : fConns) if (s) k += s->fRm.runningChannels(fRun + k, n - k);
+    IOLockUnlock(fLock);
+    if (n && !fRun) return false;
+    fRunCount = n;
+    for (NvU32 i = 0; i < n; i++) {
+        const NvrmlChannel &c = fRun[i];
+        const NvU32 st = NvRmIdleChannels(c.client, c.device, c.h, 1, nullptr, nullptr, nullptr, kNvrmlIdleFlags, kNvrmlIdleWait);
+        if (st != NV_OK) { LOG("channel 0x%x of 0x%x: still busy, 0x%x", c.h, c.client, st); return false; }
+    }
+    return true;
+}
+
+// The RM brings the channels back itself. This starts one that it left out, and changes nothing on one that runs.
+bool NVRMLegacy::channelsStart()
+{
+    bool ok = true;
+    for (NvU32 i = 0; i < fRunCount; i++) {
+        NvU8 q[8] = { 1 };
+        const NvU32 st = NvRmControl(fRun[i].client, fRun[i].h, 0xA06F0103, q, 1);      // as Nvrml387::schedule
+        if (st != NV_OK) { ok = false; LOG("channel 0x%x of 0x%x: start refused, 0x%x", fRun[i].h, fRun[i].client, st); }
+    }
+    return ok;
 }
 
 // Two members of IOGraphicsFamily that its headers do not declare. Both are exported.
@@ -465,14 +745,16 @@ IOReturn NVRMLegacy::releaseScreens()
 // Root only. {"nvrml-metal" = 1 or 2} starts NVAccel on the running card, as the boot-args nvaccel=1 and nvrmlchan=1 or 2
 // would. It lasts until the next restart, so a crash in the Metal path does not come back at every start.
 // {"nvrml-screens" = 1} takes the card's empty screens out of the display power vote, also until the next restart.
+// {"nvrml-sleep" = 1} saves and restores the card once, as system sleep does, while the Mac stays awake.
 IOReturn NVRMLegacy::setProperties(OSObject *props)
 {
     OSDictionary *d = OSDynamicCast(OSDictionary, props);
     OSNumber *n = d ? OSDynamicCast(OSNumber, d->getObject("nvrml-metal")) : nullptr;
     OSNumber *w = d ? OSDynamicCast(OSNumber, d->getObject("nvrml-screens")) : nullptr;
-    if (!n && !w) return IOService::setProperties(props);
+    OSNumber *p = d ? OSDynamicCast(OSNumber, d->getObject("nvrml-sleep")) : nullptr;
+    if (!n && !w && !p) return IOService::setProperties(props);
     if (IOUserClient::clientHasPrivilege(current_task(), kIOClientPrivilegeAdministrator) != kIOReturnSuccess) return kIOReturnNotPrivileged;
-    if (!fReady) return kIOReturnNotReady;
+    if (!fReady || lost()) return kIOReturnNotReady;
     if (w) {
         if (w->unsigned32BitValue() != 1) return kIOReturnBadArgument;
         IOLockLock(fLock);
@@ -483,7 +765,11 @@ IOReturn NVRMLegacy::setProperties(OSObject *props)
             const IOReturn r = releaseScreens();
             if (r != kIOReturnSuccess) { IOLockLock(fLock); fScreensOut = false; IOLockUnlock(fLock); return r; }
         }
-        if (!n) return kIOReturnSuccess;
+        if (!n && !p) return kIOReturnSuccess;
+    }
+    if (p) {
+        const IOReturn r = p->unsigned32BitValue() == 1 ? practice() : kIOReturnBadArgument;
+        if (r != kIOReturnSuccess || !n) return r;
     }
     const uint32_t v = n->unsigned32BitValue();
     if (v != 1 && v != 2) return kIOReturnBadArgument;
@@ -498,7 +784,11 @@ void NVRMLegacy::stop(IOService *provider)
 {
     fStop = true;
     while (fWaiting) IOSleep(10);
-    if (fAccelLock) { IOLockLock(fAccelLock); fAccel.stop(); IOLockUnlock(fAccelLock); IOLockFree(fAccelLock); fAccelLock = nullptr; }
+    if (fPmJoined) { PMstop(); fPmJoined = false; }
+    waitForStep(40);
+    OSSafeReleaseNULL(fRegs);
+    if (fRun) { IOFree(fRun, fRunCount * sizeof *fRun); fRun = nullptr; fRunCount = 0; }
+    if (fAccelLock) { IOLockLock(fAccelLock); if (!lost()) fAccel.stop(); IOLockUnlock(fAccelLock); IOLockFree(fAccelLock); fAccelLock = nullptr; }
     if (fLock) { IOLockFree(fLock); fLock = nullptr; }
     IOService::stop(provider);
 }
@@ -507,7 +797,7 @@ IOReturn NVRMLegacy::newUserClient(task_t owningTask, void *securityID, UInt32 t
                                    IOUserClient **handler)
 {
     if (type != kTypeCtl && type != kTypeDev) return kIOReturnBadArgument;
-    if (!fReady) return kIOReturnNotReady;
+    if (!fReady || lost()) return kIOReturnNotReady;
     // nvrml_policy.h: no connection for ordinary accounts (mapping, allocation and control requests are passed to the
     // RM with kernel privilege and are not filtered per request yet)
     const uint32_t uid = kauth_getuid();
@@ -533,7 +823,7 @@ IOReturn NVRMLegacy::callPlatformFunction(const OSSymbol *fn, bool wait, void *p
         const UInt32 type = (UInt32)(uintptr_t)p2;
         if (!out || !p1 || (type != kTypeCtl && type != kTypeDev)) return kIOReturnBadArgument;
         *out = nullptr;
-        if (!fReady) return kIOReturnNotReady;
+        if (!fReady || lost()) return kIOReturnNotReady;
         NVRMLegacyClient *c = OSTypeAlloc(NVRMLegacyClient);
         if (!c) return kIOReturnNoMemory;
         c->setOwner(this);
@@ -549,7 +839,7 @@ IOReturn NVRMLegacy::callPlatformFunction(const OSSymbol *fn, bool wait, void *p
         IOReturn r = kIOReturnNotReady;
         if (!fReady) return r;
         IOLockLock(fAccelLock);
-        if (fAccel.ready(fPci->getBusNumber())) {
+        if (gate(fAccelLock) && fAccel.ready(fPci->getBusNumber())) {
             bool ok = true;
             switch (i) {
             case kAllocVram: ok = fAccel.allocVram((struct NVRMVramRequest *)p1); break;
@@ -630,7 +920,7 @@ NV_STATUS NVRMLegacyClient::dropMap(MapRec **link)
     m->md->redirect(nullptr, true);
     m->umap->unmap(); m->umap->release();
     m->md->release();
-    NV_STATUS st = NvRmUnmapMemory(m->hClient, m->hDevice, m->hMemory, m->kva, 0);
+    NV_STATUS st = fOwner->lost() ? NV_ERR_GPU_IS_LOST : NvRmUnmapMemory(m->hClient, m->hDevice, m->hMemory, m->kva, 0);
     IOFree(m, sizeof *m);
     fOwner->fMapCount--;
     return st;
@@ -640,13 +930,16 @@ IOReturn NVRMLegacyClient::clientClose(void)
 {
     if (OSCompareAndSwap(0, 1, &fClosed) && fOwner) {
         IOLockLock(fOwner->fLock);
+        // With the card lost after sleep the RM is not called again: the app's mappings go, but what the RM holds (and the
+        // host memory it may still point at) stays until the next restart.
+        const bool card = fOwner->gate(fOwner->fLock);
         // Freeing an RM client frees every object under it; drop its CPU mappings and host imports first.
         for (NvU32 &h : fClients) {
             if (!h) continue;
             releaseMaps(h, 0);
-            releaseHostMem(h, 0);
+            if (card) releaseHostMem(h, 0);
             IOLockLock(fOwner->fAccelLock); fOwner->fAccel.forget(h); IOLockUnlock(fOwner->fAccelLock);
-            fRm.free(h, h, h);
+            if (card) fRm.free(h, h, h);
             h = 0;
         }
         for (NVRMLegacyClient *&s : fOwner->fConns) if (s == this) s = nullptr;
@@ -1043,7 +1336,9 @@ IOReturn NVRMLegacyClient::surfaceEsc(uint32_t cmd, void *data, uint32_t size)
 IOReturn NVRMLegacyClient::esc(uint32_t cmd, void *data, uint32_t size)
 {
     IOLockLock(fOwner->fLock);
+    const bool card = fOwner->gate(fOwner->fLock);       // may wait, so before the look at fClosed
     if (fClosed) { IOLockUnlock(fOwner->fLock); return kIOReturnNotAttached; }   // nothing would free what it makes now
+    if (!card) { IOLockUnlock(fOwner->fLock); return kIOReturnNotReady; }
     IOReturn r = kIOReturnSuccess;
     switch (cmd) {
     case NV_ESC_CHECK_VERSION_STR: {

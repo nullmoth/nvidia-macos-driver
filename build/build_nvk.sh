@@ -78,6 +78,8 @@ git -C "$MESA_GIT" cat-file -e "$BASE^{commit}" || { echo "STOP: $MESA_GIT has n
 mkdir -p "$OUT"; OUT=$(cd "$OUT" && pwd)
 S=$OUT/mesa; rm -rf "$S" "$OUT/ogkm"; mkdir -p "$S"
 git -C "$MESA_GIT" archive "$BASE" | tar -x -C "$S"
+# NVK_PACKAGECACHE: the subprojects/packagecache of an earlier build, so that meson downloads nothing (it checks the hashes)
+[ -z "${NVK_PACKAGECACHE:-}" ] || cp -R "$NVK_PACKAGECACHE" "$S/subprojects/packagecache"
 
 # Headers: NVK compiles against the 610 open kernel module headers with the 620 nvos.h change applied.
 cp -R "$OGKM" "$OUT/ogkm"

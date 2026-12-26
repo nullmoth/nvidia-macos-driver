@@ -31,6 +31,7 @@
 
 #pragma once
 #include <stddef.h>
+#include "nvrml_sleep.h"
 
 // Status codes and constants of the RM interface. NVRMLegacy.cpp checks each against NVIDIA's headers when it compiles.
 enum : NvU32 {
@@ -92,9 +93,12 @@ struct NvrmlObj {
     NvU32 maps;                // kObjVirt: head of its mapping list (index + 1)
     unsigned char kind;
     bool inRm;                 // false: exists only here (address spaces and plain reservations)
+    bool running;              // kObjChannel: scheduled, so it has to be idle before sleep
     bool reserved;             // kObjVirt: [va, va + size) was taken from the device's range allocator
     NvU64 va, size;
 };
+
+struct NvrmlChannel { NvU32 client, device, h; };
 
 class Nvrml387 {
 public:
@@ -183,7 +187,7 @@ public:
     NvU32 allocVram(NvU32 c, NvU32 device, NvU32 h, N610Mem *p) {
         N387HeapAlloc v = {};
         v.hRoot = c; v.hParent = device; v.function = N387_HEAP_ALLOC_SIZE;
-        v.owner = 0x4e4d4c47; v.hMemory = h; v.type = p->type;
+        v.owner = kNvrmlOwnerKept; v.hMemory = h; v.type = p->type;       // kept through system sleep
         v.flags = (p->flags & N387_HEAP_ALIGN_FORCE) | N387_HEAP_NO_SCANOUT | N387_HEAP_IGNORE_BANK | N387_HEAP_HANDLE_PROVIDED;
         // 4 KB pages: with 128 KB ones the RM refuses a mapping smaller than, or not aligned to, 128 KB, and the
         // userland driver makes those for small textures and heap slices.
@@ -351,7 +355,21 @@ public:
     }
     NvU32 schedule(NvU32 c, NvU32 channel, bool on) {     // the 387 block is the one enable byte
         unsigned char q[8] = { (unsigned char)(on ? 1 : 0) };
-        return NvRmControl(c, channel, 0xA06F0103, q, 1);
+        const NvU32 st = NvRmControl(c, channel, 0xA06F0103, q, 1);
+        NvrmlObj *o = st == N387_OK ? find(c, channel) : nullptr;
+        if (o && o->kind == kObjChannel) o->running = on;
+        return st;
+    }
+    // The running channels, up to `max` into `out` (may be null); returns how many there are.
+    NvU32 runningChannels(NvrmlChannel *out, NvU32 max) const {
+        NvU32 n = 0;
+        for (NvU32 i = 0; i < fObjCap; i++) {
+            const NvrmlObj &o = fObjs[i];
+            if (o.kind != kObjChannel || !o.running) continue;
+            if (out && n < max) out[n] = NvrmlChannel{ o.client, o.device, o.h };
+            n++;
+        }
+        return n;
     }
     // 610 block: flags + 64 ASCII (some versions reserve 128 for UTF-16). 387: always flags + 128.
     NvU32 nameString(NvU32 c, NvU32 sub, void *p, NvU32 size) {

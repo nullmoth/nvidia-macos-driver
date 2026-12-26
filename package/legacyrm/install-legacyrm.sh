@@ -252,6 +252,8 @@ if [ -n "$DRV" ]; then
   place "$DRV/Library/NullMoth/kexts/$MAJ/NVAccel.kext" "$LE/NVAccel.kext"; mf="$LE/NVAccel.kext"
   for b in NVMTLDriver.bundle NVIDIAShared.bundle nvmtl nvmtl-allow.txt; do
     [ -e "$DRV/Library/GPUBundles/$b" ] || continue
+    # the app list is the user's once it is there: a reinstall must not take their apps off it
+    [ "$b" = nvmtl-allow.txt ] && [ -f "$GB/$b" ] && { mf="$mf $GB/$b"; continue; }
     place "$DRV/Library/GPUBundles/$b" "$GB/$b"; mf="$mf $GB/$b"
   done
   ditto "$NVK" "$GB/nvmtl/libvulkan_nouveau.dylib" || undo_place "place the legacy NVK"

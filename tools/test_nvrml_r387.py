@@ -90,6 +90,7 @@ NvU32 NvRmVidHeapControl(void *v) {
     RULE(!(va & 0x1ffff));
     for (auto &e : R) if (e.first.first == a->hRoot && e.second.cls == 0x50a0 && device(a->hRoot, e.first.second) == a->hParent) RULE(va + a->size <= e.second.va || va >= e.second.va + e.second.size);
     a->offset = va; R[K(a->hRoot, a->hMemory)] = O{ a->hParent, 0x50a0, va, a->size, false }; return 0; }
+  RULE(a->owner == 0xDEAF000B);                          // the tag this RM keeps through system sleep
   RULE((a->attr & (3u << 25)) == 0); RULE((a->attr >> 29) == 2); RULE(((a->attr >> 23) & 3) == 1);
   a->offset = 0x100000; a->limit = a->size - 1; R[K(a->hRoot, a->hMemory)] = O{ a->hParent, 0x40, 0, a->size, false }; return 0; }
 NvU32 NvRmFree(NvU32 c, NvU32 p, NvU32 h) {
@@ -166,7 +167,9 @@ static void userland() {                                 // what the Vulkan driv
   CHECK(rm.alloc(c, ch, &e[0], 0xb097, nullptr) == 0); CHECK(rm.alloc(c, ch, &e[1], 0xb0c0, nullptr) == 0);
   CHECK(rm.alloc(c, ch, &e[2], 0x902d, nullptr) == 0); CHECK(rm.alloc(c, ch, &e[3], 0xa140, nullptr) == 0);
   CHECK(rm.alloc(c, ch, &e[4], 0xb0b5, nullptr) == 0);
+  NvrmlChannel run[2] = {}; CHECK(rm.runningChannels(run, 2) == 0);
   CHECK(rm.schedule(c, ch, true) == 0 && gScheduled == 1);
+  CHECK(rm.runningChannels(run, 2) == 1 && run[0].client == c && run[0].device == rm.find(c, ch)->device && run[0].device && run[0].h == ch && rm.runningChannels(nullptr, 0) == 1);
   NvU32 bad = 0; CHECK(rm.alloc(c, d, &bad, 0xa06c, nullptr) == N387_ERR_NOT_SUPPORTED && !bad);
   bad = sys; CHECK(rm.alloc(c, d, &bad, 0x3e, &p) == N387_ERR_DUPLICATE_NAME);
   CHECK(rm.isLeaf(c, sys) && !rm.isLeaf(c, d) && !rm.isLeaf(c, 0x1234));
@@ -229,6 +232,9 @@ static void accelerator() {
   static NvrmlAccel ac; CHECK(ac.ready(3) && ac.gpuId() == 0x300);
   NVRMVramRequest r = {}; r.version = NVRM_VRAM_ABI_VERSION; r.size = 100000; CHECK(ac.allocVram(&r));
   CHECK(r.handle && r.kva && r.phys == (NvU64)r.kva && r.actualSize == 0x20000 && r.mappedTotal == 0x20000 && r.allocationCookie);
+  CHECK(!ac.memoryKept() && ac.markMemory() && ac.memoryKept());                       // the sleep check sees a single wrong word
+  { NvU32 *m = nullptr; for (auto &e : Cpu) if (((NvU32 *)e.first)[1]) m = (NvU32 *)e.first; CHECK(m); const NvU32 was = m ? m[77] : 0;
+    if (m) { m[77] ^= 1; CHECK(!ac.memoryKept()); m[77] = was; CHECK(ac.memoryKept()); CHECK(ac.markMemory() && m[77] != was && ac.memoryKept()); } }
   gScattered = true; NVRMVramRequest q = {}; q.version = NVRM_VRAM_ABI_VERSION; q.size = 0x20000; const size_t n = R.size(); CHECK(!ac.allocVram(&q) && !q.handle && R.size() == n); gScattered = false;
   q.size = 1ull << 40; CHECK(!ac.allocVram(&q)); q.size = 0; CHECK(!ac.allocVram(&q)); q.size = 160ull << 20; CHECK(!ac.allocVram(&q)); q.version = 1; q.size = 4096; CHECK(!ac.allocVram(&q));
   NVRMRmHandles h = {}; h.version = NVRM_GPUVA_ABI_VERSION; CHECK(ac.handles(&h) && h.kapiDevice);
@@ -270,6 +276,8 @@ MUTANTS = {
     "no bound on a mapping": ("nvrml_r387.h", "if (!len || off > v->size || len > v->size - off) return N387_ERR_LIMIT;", ""),
     "mappings outlive a reservation": ("nvrml_r387.h", "if (o->kind == kObjVirt) unmapAll(o);", ""),
     "neighbouring ranges not joined": ("nvrml_r387.h", "const bool left = i && s.r[i - 1].end == base,", "const bool left = false,"),
+    "card memory without the kept tag": ("nvrml_r387.h", "v.owner = kNvrmlOwnerKept;", "v.owner = 1;"),
+    "running channel not noted": ("nvrml_r387.h", "o->running = on;", "(void)0;"),
     "schedule with the 610 size": ("nvrml_r387.h", "0xA06F0103, q, 1)", "0xA06F0103, q, 4)"),
     "records of freed children kept": ("nvrml_r387.h", "kind == kObjChannel) dropOrphans(c);", "false) dropOrphans(c);"),
     "grant reusable": ("nvrml_accel.h", "g = Grant{};\n            const NvrmlObj *o", "const NvrmlObj *o"),
@@ -284,7 +292,7 @@ def run(mutant=None):
         os.mkdir(leg); os.mkdir(rm)
         for h in ("nvrm_vram_abi.h", "nvrm_gpuva_abi.h", "nvrm_surfshare_abi.h"):
             shutil.copy(os.path.join(ROOT, "kexts/NVRM", h), rm)
-        for h in ("nvrml_r387.h", "nvrml_accel.h"):
+        for h in ("nvrml_sleep.h", "nvrml_r387.h", "nvrml_accel.h"):
             with open(os.path.join(ROOT, "kexts/NVRMLegacy", h)) as f:
                 s = f.read()
             if mutant and mutant[0] == h:

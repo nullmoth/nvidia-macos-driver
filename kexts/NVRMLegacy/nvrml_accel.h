@@ -52,11 +52,13 @@ public:
     }
     NvU32 gpuId() const { return fSub ? fGpuId : 0; }
     NvU32 client() const { return fClient; }
+    NvU32 device() const { return fDevice; }
 
     void stop() {
         while (fVram) { Vram *v = fVram; fVram = v->next; NvRmUnmapMemory(fClient, fDevice, v->h, v->kva, 0); nvrml_zfree(v, sizeof *v); }
         if (fClient) fRm.free(fClient, fClient, fClient);
         fRm.destroy();
+        fMark = nullptr;
         fClient = fDevice = fSub = 0; fMapped = 0;
     }
 
@@ -105,6 +107,27 @@ public:
             return true;
         }
         return false;
+    }
+
+    // ------------------------------------------------------------------ system sleep
+    // A pattern in a surface like any other, written before sleep. Reading it back after waking shows whether the RM kept
+    // the card's memory. A new pattern each time, so what an earlier sleep left there cannot pass.
+    bool markMemory() {
+        if (!fMark) {
+            struct NVRMVramRequest r = {};
+            r.version = NVRM_VRAM_ABI_VERSION; r.size = kGranule;
+            if (!allocVram(&r)) return false;
+            fMark = (volatile NvU32 *)r.kva;
+        }
+        fMarkSeed += 0x9E3779B9u;
+        for (NvU32 i = 0; i < kGranule / 4; i++) fMark[i] = fMarkSeed ^ (i * 0x01000193u);
+        __sync_synchronize();
+        return memoryKept();
+    }
+    bool memoryKept() const {
+        if (!fMark) return false;
+        for (NvU32 i = 0; i < kGranule / 4; i++) if (fMark[i] != (fMarkSeed ^ (i * 0x01000193u))) return false;
+        return true;
     }
 
     // ------------------------------------------------------------------ handles and GPU addresses
@@ -188,6 +211,8 @@ private:
     Vram *fVram = nullptr;
     NvU64 fMapped = 0, fCookie = 0;
     Grant fGrant[kGrants] = {};
+    volatile NvU32 *fMark = nullptr;
+    NvU32 fMarkSeed = 0;
     NvU32 fNextGrant = 0, fRefused = 0, fFailed = 0;
 
     const Vram *vram(const void *h) const { for (const Vram *v = fVram; v; v = v->next) if (v == h) return v; return nullptr; }
