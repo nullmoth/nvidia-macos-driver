@@ -495,6 +495,19 @@ public:
         }
         return found;
     }
+    // true when macOS attached a display to this framebuffer
+    static bool framebufferHasDisplay(IOService *fb) {
+        bool found = false;
+        if (OSIterator *it = fb->getChildIterator(gIOServicePlane)) {
+            while (!found) {
+                IORegistryEntry *c = OSDynamicCast(IORegistryEntry, it->getNextObject());
+                if (!c) break;
+                found = c->metaCast("IODisplayConnect") != nullptr;
+            }
+            it->release();
+        }
+        return found;
+    }
     // the first framebuffer that is not one of this driver's heads; *other is set when it sits on another vendor's GPU
     // that can give WindowServer a Metal device
     static void headlessDisplayOwner(char *owner, size_t len, bool *other) {
@@ -505,6 +518,10 @@ public:
             IOService *s = OSDynamicCast(IOService, o);
             if (!s || s->metaCast("NVRMNVDAFramebuffer")) continue;
             strlcpy(owner, s->getMetaClass()->getClassName(), len);
+            // NVIDIA's web driver (Maxwell and Pascal, NVRMLegacy) publishes a framebuffer of class NVDA for every output,
+            // connected or not. On a laptop whose panel is on the Intel GPU none of them has a display; stopping at one
+            // would hide the GPU that shows the desktop, and the plugin name would stay withheld.
+            if (s->metaCast("NVDA") && !framebufferHasDisplay(s)) { strlcat(owner, " with no display", len); continue; }
             // the Intel panel driver publishes as a head of this accelerator, so it is not another GPU's desktop here
             if (s->metaCast("NMIntelFB")) break;
             // the same for the firmware-framebuffer panel provider (an AMD integrated GPU's panel), with the switch on
@@ -719,13 +736,24 @@ public:
         return false;
     }
     const OSSymbol *fSymAlloc = nullptr, *fSymFree = nullptr;
+    // Who gives this accelerator VRAM and RM handles: this driver's framebuffer. NVRMLegacy's cards have none (NVIDIA's
+    // web driver owns their outputs, and a laptop's second GPU has no output at all), so there the bridge serves them.
+    IOService *memoryProvider() {
+        if (fFB) return fFB;
+#ifdef NMX_ACCEL
+        return nullptr;     // an AMD or Intel accelerator: no NVIDIA service to look for
+#endif
+        IOService *rm = locateNVRM();
+        return rm && !strcmp(rm->getMetaClass()->getClassName(), "NVRMLegacy") ? rm : nullptr;
+    }
     IOReturn askFramebufferForVram(struct NVRMVramRequest *r, bool alloc) {
-        if (!fFB) return kIOReturnNotAttached;
+        IOService *const mem = memoryProvider();
+        if (!mem) return kIOReturnNotAttached;
         if (!fSymAlloc) fSymAlloc = OSSymbol::withCStringNoCopy(NVRM_VRAM_FN_ALLOC);
         if (!fSymFree)  fSymFree  = OSSymbol::withCStringNoCopy(NVRM_VRAM_FN_FREE);
         const OSSymbol *fn = alloc ? fSymAlloc : fSymFree;
         if (!fn) return kIOReturnNoMemory;
-        return fFB->callPlatformFunction(fn, false, r, nullptr, nullptr, nullptr);
+        return mem->callPlatformFunction(fn, false, r, nullptr, nullptr, nullptr);
     }
     IOReturn askFramebufferForScanout(struct NVRMVramRequest *r, IOService *fb = nullptr) {
         if (!fb) fb = fFB;
@@ -865,9 +893,18 @@ public:
         }
 #else
         uint32_t gate = 0;
-        if (!PE_parse_boot_argn("nvaccel", &gate, sizeof gate) || !gate) { ALOG("boot-arg nvaccel=1 absent: NOT starting (boot-loop guard)"); return false; }
+        // NVRMLegacy sets nvrml-metal when root asks for Metal on the running card, until the next restart
+        const bool asked = provider && provider->getProperty("nvrml-metal") == kOSBooleanTrue;
+        if (!asked && (!PE_parse_boot_argn("nvaccel", &gate, sizeof gate) || !gate)) { ALOG("boot-arg nvaccel=1 absent: NOT starting (boot-loop guard)"); return false; }
         if (IOPCIDevice *pci = OSDynamicCast(IOPCIDevice, provider)) {
             unsigned waited = 0;
+            // On NVIDIA's web driver (NVRMLegacy) the RM comes up only once WindowServer runs, and WindowServer waits for
+            // this start() to return. NVRMLegacy offers the card again when the RM has it.
+            if (pci->getProperty("nvrml-rom") && pci->getProperty("nvrm-claimed") != kOSBooleanTrue) {
+                ALOG("NVRMLegacy has not claimed %04x:%04x yet - not starting now; offered again when it does",
+                     pci->configRead16(0x00), pci->configRead16(0x02));
+                return false;
+            }
             while (pci->getProperty("nvrm-claimed") != kOSBooleanTrue && waited < 300) { IOSleep(100); waited++; }
             if (pci->getProperty("nvrm-claimed") != kOSBooleanTrue) {
                 ALOG("NVRM never claimed %04x:%04x in 30 s - NOT starting the accelerator on a GPU with no RM",
@@ -1935,7 +1972,8 @@ static bool nvAccelRmHandles(NVAccel *owner, struct NVRMRmHandles *out)
             ALOG("nvAccelRmHandles: no NVAccel instance yet -- too early"); }
         return false;
     }
-    if (!a->fFB) {
+    IOService *const mem = a->memoryProvider();
+    if (!mem) {
         if (nvRmHandlesLogged < 8) { nvRmHandlesLogged++;
             ALOG("nvAccelRmHandles: no framebuffer has published yet -- will retry"); }
         return false;
@@ -1949,7 +1987,7 @@ static bool nvAccelRmHandles(NVAccel *owner, struct NVRMRmHandles *out)
     struct NVRMRmHandles h;
     nvAccelZero(&h, sizeof h);
     h.version = NVRM_GPUVA_ABI_VERSION;
-    IOReturn r = a->fFB->callPlatformFunction(sym, false, &h, nullptr, nullptr, nullptr);
+    IOReturn r = mem->callPlatformFunction(sym, false, &h, nullptr, nullptr, nullptr);
     sym->release();
     if (r != kIOReturnSuccess || !h.kapiDevice) {
         if (nvRmHandlesLogged < 8) { nvRmHandlesLogged++;

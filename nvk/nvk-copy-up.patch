@@ -1,0 +1,79 @@
+diff -ruN a/src/nouveau/vulkan/nvk_cmd_meta.c b/src/nouveau/vulkan/nvk_cmd_meta.c
+--- a/src/nouveau/vulkan/nvk_cmd_meta.c
++++ b/src/nouveau/vulkan/nvk_cmd_meta.c
+@@ -15,6 +15,10 @@
+ #include "nv_push_cl9097.h"
+ #include "nv_push_cl90c0.h"
+ #include "nv_push_clb197.h"
++#include "nv_push_clc097.h"
++
++#include "util/u_atomic.h"
++#include "nvmtl_cfg.h"
+ 
+ static VkResult
+ nvk_cmd_bind_map_buffer(struct vk_command_buffer *vk_cmd,
+@@ -345,6 +349,26 @@
+    return true;
+ }
+ 
++/* Which uploads the copy engine does on a graphics queue: bit 0 memory to image, bit 1 memory to memory. The shaders for
++ * memory to image load one texel at a time, and system memory is not cached on the GPU, so each load is a bus request of its
++ * own. NVK_COPY_ENGINE=0..3 overrides the default. */
++static unsigned
++nvk_copy_engine_uploads(struct nvk_cmd_buffer *cmd)
++{
++   const struct nvk_physical_device *pdev =
++      nvk_device_physical(nvk_cmd_buffer_device(cmd));
++   static int over = -2;
++   int v = p_atomic_read(&over);
++   if (v == -2) {
++      const char *e = nvmtl_cfg_getenv("NVK_COPY_ENGINE");
++      v = e && e[0] >= '0' && e[0] <= '3' && !e[1] ? e[0] - '0' : -1;
++      p_atomic_set(&over, v);
++   }
++   if (v >= 0)
++      return v;
++   return pdev->info.cls_eng3d < PASCAL_A ? 1 : 0;
++}
++
+ static inline
+ uint32_t extent_size(VkExtent3D e) {
+    return e.width * e.height * e.depth;
+@@ -463,7 +487,11 @@
+    VK_FROM_HANDLE(nvk_image, dst, pCopyMemoryInfo->image);
+ 
+    VkQueueFlags queue_flags = nvk_cmd_buffer_queue_flags(cmd);
+-   if ((queue_flags & VK_QUEUE_GRAPHICS_BIT) &&
++   if ((nvk_copy_engine_uploads(cmd) & 1) &&
++       dst->vk.samples == VK_SAMPLE_COUNT_1_BIT &&
++       nvk_meta_image_copy_compute_supported(dst)) {
++      nvk_cmd_copy_memory_to_image_ce(cmd, pCopyMemoryInfo);
++   } else if ((queue_flags & VK_QUEUE_GRAPHICS_BIT) &&
+        nvk_meta_image_copy_gfx_supported(dst)) {
+       nvk_cmd_copy_memory_to_image_meta(cmd, pCopyMemoryInfo,
+                                         VK_PIPELINE_BIND_POINT_GRAPHICS);
+@@ -554,7 +582,8 @@
+    VK_FROM_HANDLE(nvk_cmd_buffer, cmd, commandBuffer);
+ 
+    VkQueueFlags queue_flags = nvk_cmd_buffer_queue_flags(cmd);
+-   if (queue_flags & VK_QUEUE_COMPUTE_BIT) {
++   if ((queue_flags & VK_QUEUE_COMPUTE_BIT) &&
++       !(nvk_copy_engine_uploads(cmd) & 2)) {
+       nvk_cmd_copy_memory_meta(cmd, pCopyMemoryInfo);
+    } else {
+       nvk_cmd_copy_memory_ce(cmd, pCopyMemoryInfo);
+diff -ruN a/src/vulkan/runtime/vk_meta_copy_fill_update.c b/src/vulkan/runtime/vk_meta_copy_fill_update.c
+--- a/src/vulkan/runtime/vk_meta_copy_fill_update.c
++++ b/src/vulkan/runtime/vk_meta_copy_fill_update.c
+@@ -2503,7 +2503,10 @@
+    nir_def *dst_addr = nir_load_push_constant(b, 1, 64, nir_imm_int(b, 8));
+    nir_def *data = nir_load_global(b, chunk_comp_count, chunk_bit_size,
+                                          nir_iadd(b, src_addr, offset),
+-                                         .align_mul = chunk_bit_size / 8);
++                                         /* The chunk's alignment, as for the store below. With the alignment of one
++                                          * component a backend splits a 16-byte load into four, and each of them is
++                                          * a request of its own on the bus when the source is system memory. */
++                                         .align_mul = key->chunk_size);
+ 
+    nir_store_global(b, data, nir_iadd(b, dst_addr, offset),
+                           .align_mul = key->chunk_size);

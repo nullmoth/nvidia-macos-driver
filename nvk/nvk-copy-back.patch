@@ -1,0 +1,16 @@
+diff -ruN a/src/vulkan/runtime/vk_meta_copy_fill_update.c b/src/vulkan/runtime/vk_meta_copy_fill_update.c
+--- a/src/vulkan/runtime/vk_meta_copy_fill_update.c
++++ b/src/vulkan/runtime/vk_meta_copy_fill_update.c
+@@ -1072,8 +1072,11 @@
+     * that's fine because we pass a write_mask to store_global.
+     */
+    assert(texel->num_components >= comp_count);
++   /* Buffer offsets and strides are whole texels. Without this the store is split into one per component, and on hardware
++    * that does not cache system memory each of them is a bus request of its own. */
+    nir_store_global(b, texel, copy_img_buf_addr(b, buf_pfmt, copy_id),
+-                    .write_mask = nir_component_mask(comp_count));
++                    .write_mask = nir_component_mask(comp_count),
++                    .align_mul = 1 << (ffs(blk_sz) - 1));
+ 
+    nir_pop_if(b, NULL);
+ 
