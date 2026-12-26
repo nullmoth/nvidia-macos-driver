@@ -111,6 +111,24 @@ used.
 The 12-byte desktop-size override (md5 425f9fe2...) + nvfbhidpi=1 is what is installed now; with the
 stock 679-byte override WindowServer has only one hidden HiDPI mode (1152x648).
 
+## Boot-time black screen with only the cursor (BAR1 mapping failed inside the budget)
+
+At boot WindowServer rebuilds its display pipes after applying the saved display layout. With both displays up, the
+framebuffer's scanout/cursor mappings hold about 192 MB of the 256 MB BAR1, leaving a surface budget of about 59.4 MB.
+After the reconfigure releases the old display pipes, a 33.2 MB surface request can fit the budget again, so `vramGrant`
+takes the normal `allocateMemory` + `mapMemory(KERNEL)` path. RM's BAR1 mapping database can still return
+`NV_ERR_NO_MEMORY` (`dmaAllocMapping_GM107: can't alloc VA space for mapping`,
+`reusemappingdbMap(&pBar1VaInfo->reuseDb, ...)`) even while a 193 MB hole exists. `vramGrant` used to try the mode 6
+GPU-VA grant only when the byte budget was spent, so an in-budget `mapMemory` failure was refused:
+`IOAccelResource2::prepare()` failed, WindowServer logged `Fallback GPU Display Pipe transaction submission failed` on
+every frame, and the external display stayed black except for the hardware cursor. A reboot cleared it, which made it
+look intermittent.
+
+The fix calls the same mode 6 GPU-VA grant when the normal allocation/mapping path fails (`if (!mem)`) as well as when
+the budget is spent. Logged values on the test machine with the 4K 152 Hz external display and 2560x1440 internal
+display: `debug.nvrmfb_vram_budget_bytes` 59441152, `debug.nvrmfb_vram_display_bytes` 192217088,
+`debug.nvrmfb_vram_sysmem` 6.
+
 ## Related issues
 
 * #1405 / #1667: cold-boot DSC caps never read -> DSC-only modes pruned

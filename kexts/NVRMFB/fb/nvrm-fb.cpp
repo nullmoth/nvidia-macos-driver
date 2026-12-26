@@ -4994,6 +4994,72 @@ bool NVRMNVDAFramebuffer::vramGrant(struct NVRMVramRequest *r)
     gVramBudgetBytes = budget;
     // Parked blocks keep their BAR1 mapping (see below), so they count against the budget. On a 256 MB BAR1 (every
     // GTX 16, boards without Resizable BAR) the park ceiling is the smaller one, so surfaces keep most of the budget.
+    // Mode 6 fallback: grant from real video memory mapped through the GPU's page tables (NVRM GPU-VA ABI)
+    // instead of the CPU BAR1 window.  It is tried when the BAR1 budget is spent AND when the normal path
+    // fails inside allocateMemory/mapMemory while the budget still shows room: RM's own BAR1 mapping
+    // database (pBar1VaInfo->reuseDb) can return NV_ERR_NO_MEMORY even though the driver's byte budget
+    // allows the request.  Without the second fallback WindowServer's display-pipe allocation is refused
+    // and the screen stays black with only the cursor (2026-12-26: 52.1 MB of 59.4 MB budget yet
+    // mapMemory(KERNEL) failed with NV_ERR_NO_MEMORY from reusemappingdbMap()).
+    auto grantMode6 = [&]() -> bool {
+        if (gVramSysmem != 6) return false;
+        // Allocate real video memory and map it through the GPU's page tables (NVRM GPU-VA ABI) instead of the CPU
+        // window: no BAR1 mapping is held for the surface's life, so the 256 MB window stops being the ceiling.
+        // If anything fails, fall through to the refusal.
+        struct NvKmsKapiAllocateMemoryParams vp; nvu_zero(&vp, sizeof vp);
+        NvU8 vc = 0;
+        vp.layout = NvKmsSurfaceMemoryLayoutPitch;
+        vp.type   = NVKMS_KAPI_ALLOCATION_TYPE_SCANOUT;
+        vp.size   = want;
+        vp.useVideoMemory = NV_TRUE;
+        vp.compressible   = &vc;
+        struct NvKmsKapiMemory *vm = fKms->allocateMemory(fDev, &vp);
+        NvU64 gpuva = 0;
+        if (vm && fProvider) {
+            struct NVRMGpuVaRequest a; nvu_zero(&a, sizeof a);
+            a.version = NVRM_GPUVA_ABI_VERSION; a.kapiDevice = fDev; a.kapiMemory = vm;
+            a.size = want; a.isVidmem = 1; a.align = 0x10000;
+            const OSSymbol *fnA = OSSymbol::withCStringNoCopy(NVRM_GPUVA_FN_ALLOC);
+            const OSSymbol *fnM = OSSymbol::withCStringNoCopy(NVRM_GPUVA_FN_MAP);
+            if (fnA && fnM) {
+                fProvider->callPlatformFunction(fnA, false, &a, nullptr, nullptr, nullptr);
+                if (a.hVirt) { gMode6Last = a;
+                    struct NVRMGpuVaRequest m; nvu_zero(&m, sizeof m);
+                    m.version = NVRM_GPUVA_ABI_VERSION; m.kapiDevice = fDev; m.kapiMemory = vm;
+                    m.size = want; m.isVidmem = 1; m.hVirt = a.hVirt; m.hClient = a.hClient; m.hDevice = a.hDevice;
+                    if (fProvider->callPlatformFunction(fnM, false, &m, nullptr, nullptr, nullptr) == kIOReturnSuccess)
+                        gpuva = m.gpuva;
+                    if (!gpuva) {
+                        const OSSymbol *fnF = OSSymbol::withCStringNoCopy(NVRM_GPUVA_FN_FREE);
+                        if (fnF) { fProvider->callPlatformFunction(fnF, false, &a, nullptr, nullptr, nullptr); fnF->release(); }
+                    }
+                }
+                fnA->release(); fnM->release();
+            }
+        }
+        const UInt64 c6 = (vm && gpuva) ? gAllocations.insert(vm, want) : 0;
+        if (c6) {
+            gCntMode6++;
+            OSAddAtomic64((SInt64)want, &gMode6Bytes);
+            r->handle = vm; r->actualSize = want; r->phys = gpuva; r->kva = nullptr;
+            r->mappedTotal = (unsigned long long)gVramMappedBytes;
+            r->allocationCookie = c6;
+            if (gCntMode6 <= 8 || (gCntMode6 & 63) == 0)
+                FBLOG("nvAllocVram(%llu): granted in VIDEO MEMORY with GPU VA 0x%llx (mode 6, #%d) -- no CPU window",
+                      (unsigned long long)want, (unsigned long long)gpuva, gCntMode6);
+            { struct NVRMGpuVaRequest rec; nvu_zero(&rec, sizeof rec);
+              // reuse the alloc answer kept above for its hVirt/hClient/hDevice
+              extern struct NVRMGpuVaRequest gMode6Last; rec = gMode6Last; mode6VaAdd(c6, rec, gpuva, want); }
+            return true;
+        }
+        if (vm) fKms->freeMemory(fDev, vm);
+        gCntMode6Fail++;
+        if (gCntMode6Fail <= 8)
+            FBLOG("nvAllocVram(%llu): mode 6 GPU-VA mapping failed (#%d) -- falling back to the refusal",
+                  (unsigned long long)want, gCntMode6Fail);
+        return false;
+    };
+
     SInt64 before = OSAddAtomic64((SInt64)want, &gVramMappedBytes) + gVramParkedBytes;
     if (before + (SInt64)want > budget) {
         OSAddAtomic64(-(SInt64)want, &gVramMappedBytes);
@@ -5014,62 +5080,7 @@ bool NVRMNVDAFramebuffer::vramGrant(struct NVRMVramRequest *r)
                   (long long)gCntGrant, (long long)gCntGrantBytes, (long long)gCntRelease, (long long)gCntReleaseBytes,
                   (long long)gVramMappedBytes, (long long)gVramParkedBytes, gNParkedForever, (long long)gVramDisplayBytes,
                   (long long)budget, (unsigned long long)fBarLen);
-        if (gVramSysmem == 6) {
-            // Allocate real video memory and map it through the GPU's page tables (NVRM GPU-VA ABI) instead of the CPU
-            // window: no BAR1 mapping is held for the surface's life, so the 256 MB window stops being the ceiling.
-            // If anything fails, fall through to the normal refusal.
-            struct NvKmsKapiAllocateMemoryParams vp; nvu_zero(&vp, sizeof vp);
-            NvU8 vc = 0;
-            vp.layout = NvKmsSurfaceMemoryLayoutPitch;
-            vp.type   = NVKMS_KAPI_ALLOCATION_TYPE_SCANOUT;
-            vp.size   = want;
-            vp.useVideoMemory = NV_TRUE;
-            vp.compressible   = &vc;
-            struct NvKmsKapiMemory *vm = fKms->allocateMemory(fDev, &vp);
-            NvU64 gpuva = 0;
-            if (vm && fProvider) {
-                struct NVRMGpuVaRequest a; nvu_zero(&a, sizeof a);
-                a.version = NVRM_GPUVA_ABI_VERSION; a.kapiDevice = fDev; a.kapiMemory = vm;
-                a.size = want; a.isVidmem = 1; a.align = 0x10000;
-                const OSSymbol *fnA = OSSymbol::withCStringNoCopy(NVRM_GPUVA_FN_ALLOC);
-                const OSSymbol *fnM = OSSymbol::withCStringNoCopy(NVRM_GPUVA_FN_MAP);
-                if (fnA && fnM) {
-                    fProvider->callPlatformFunction(fnA, false, &a, nullptr, nullptr, nullptr);
-                    if (a.hVirt) { gMode6Last = a;
-                        struct NVRMGpuVaRequest m; nvu_zero(&m, sizeof m);
-                        m.version = NVRM_GPUVA_ABI_VERSION; m.kapiDevice = fDev; m.kapiMemory = vm;
-                        m.size = want; m.isVidmem = 1; m.hVirt = a.hVirt; m.hClient = a.hClient; m.hDevice = a.hDevice;
-                        if (fProvider->callPlatformFunction(fnM, false, &m, nullptr, nullptr, nullptr) == kIOReturnSuccess)
-                            gpuva = m.gpuva;
-                        if (!gpuva) {
-                            const OSSymbol *fnF = OSSymbol::withCStringNoCopy(NVRM_GPUVA_FN_FREE);
-                            if (fnF) { fProvider->callPlatformFunction(fnF, false, &a, nullptr, nullptr, nullptr); fnF->release(); }
-                        }
-                    }
-                    fnA->release(); fnM->release();
-                }
-            }
-            const UInt64 c6 = (vm && gpuva) ? gAllocations.insert(vm, want) : 0;
-            if (c6) {
-                gCntMode6++;
-                OSAddAtomic64((SInt64)want, &gMode6Bytes);
-                r->handle = vm; r->actualSize = want; r->phys = gpuva; r->kva = nullptr;
-                r->mappedTotal = (unsigned long long)gVramMappedBytes;
-                r->allocationCookie = c6;
-                if (gCntMode6 <= 8 || (gCntMode6 & 63) == 0)
-                    FBLOG("nvAllocVram(%llu): granted in VIDEO MEMORY with GPU VA 0x%llx (mode 6, #%d) -- no CPU window",
-                          (unsigned long long)want, (unsigned long long)gpuva, gCntMode6);
-                { struct NVRMGpuVaRequest rec; nvu_zero(&rec, sizeof rec);
-                  // reuse the alloc answer kept above for its hVirt/hClient/hDevice
-                  extern struct NVRMGpuVaRequest gMode6Last; rec = gMode6Last; mode6VaAdd(c6, rec, gpuva, want); }
-                return true;
-            }
-            if (vm) fKms->freeMemory(fDev, vm);
-            gCntMode6Fail++;
-            if (gCntMode6Fail <= 8)
-                FBLOG("nvAllocVram(%llu): mode 6 GPU-VA mapping failed (#%d) -- falling back to the refusal",
-                      (unsigned long long)want, gCntMode6Fail);
-        }
+        if (grantMode6()) return true;
         return false;
     }
 
@@ -5172,6 +5183,10 @@ bool NVRMNVDAFramebuffer::vramGrant(struct NVRMVramRequest *r)
     }
     if (!mem) {
         OSAddAtomic64(-(SInt64)want, &gVramMappedBytes);
+        // The byte budget had room, but the normal allocation or RM's BAR1 mapping failed (for example
+        // reusemappingdbMap() returned NV_ERR_NO_MEMORY while a hole existed).  Fall back to the same
+        // GPU-VA grant the budget-spent path uses instead of leaving WindowServer without a surface.
+        if (grantMode6()) return true;
         // Who holds the window, once per boot: a 256 MB BAR1 that fills up cannot be told apart from a leak by the
         // failure lines alone; grants against releases can.
         static volatile SInt32 said = 0;
