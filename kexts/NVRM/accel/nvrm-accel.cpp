@@ -2123,8 +2123,13 @@ static bool nvAccelRestoreParkedForDirty(NVResource *res, NVVidMemory *vm, unsig
     const unsigned flags = *(const volatile unsigned *)(r + kNvResFlags);
     const volatile unsigned short *valid = *(unsigned short *volatile const *)(r + kNvResValid);
     const unsigned long long want = *(const volatile unsigned long long *)((const unsigned char *)vm + 0x40);
+    // A mode-6 grant (NVRMFB vramGrant: video memory through the GPU's page tables, no CPU window) is parked with
+    // fParkKva NULL by design: kva only ever existed for BAR1-window grants. Requiring it here refused every parked
+    // restore for those surfaces, so the dirty mark was refused (NO_CACHE), the flip saw "VRAM newest but the plugin
+    // never wrote it" and the display pipe copied the frame on the CPU instead of flipping it. kva is not needed to
+    // restore the backing: allocPhysical's parked branch hands the same handle/phys/cookie back.
     if (vm->fScanout || r[kNvResType] != 0xc0 || (flags & 0x8000) || !valid || plane > 15 ||
-        !want || vm->fParkBytes < want || !vm->fParkPhys || !vm->fParkKva)
+        !want || vm->fParkBytes < want || !vm->fParkPhys)
         return true;  // Preserve the original refusal and CPU-copy fallback.
     void *const handle = vm->fParkHandle;
     void *const mapping = vm->fParkKva;

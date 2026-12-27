@@ -32,3 +32,24 @@ poll event in `kern_fsp.c`. `tools/test_patch_chain.sh` runs the whole chain aga
 
 The check is `tools/test_patch_chain.py` (SKIP without a pristine tree) and an optional step of `build/build_nvrm.sh`:
 `NVRM_PRISTINE_OGKM=<pristine 620.70.06 tree> bash build/build_nvrm.sh ...` stops before building if any patch no longer applies.
+
+## R7000 (TU117) 4K 152 Hz DSC and the Turing vblank fallback
+
+`620-dsc-handshake-workaround.patch` applies to `src/common/displayport/src/dp_connectorimpl.cpp` and
+`src/common/displayport/src/dp_deviceimpl.cpp` of 620.70.06. It reads the sink's DSC caps on every link
+assessment (not only after an HPD long pulse), forces DSC decompression support when the DPCD 0x60 read
+fails or returns zero, logs the parsed caps, adds three 150 ms retries at the max link configuration in
+`assessLink()`, drops the NLT/FLT pre-try in `train()`, and caps the external (non-eDP) link at HBR2:
+HBR3 channel equalization fails on this sink under the macOS port (`err 0x80000620`,
+CHANNEL_EQUALIZATION_ERR), and at HBR2 the DSC calculation picks 199 bpp instead of 256 so 3840x2160@152
+trains (and holds with `nvmaxbpc=12`).
+
+`620-rm-vblank-fallback.patch` applies to `src/nvidia-modeset/src/nvkms-modeset.c`. Turing's `nvEvoC5` HAL
+has `SetupVBlankRgSemaphoreInterrupt == NULL`, so `nvApiHeadRegisterRgInterruptCallback()` returned NULL and
+NVRMFB fell back to a free-running software timer as its vblank source. The patch registers an RM-level
+vblank callback (`nvApiHeadRegisterVBlankCallback`, list 1) in that case and walks
+`rgInterruptCallbackList[apiHead]` from it, with the matching unregister path. On the R7000 both heads
+register a real vblank and Chrome's rAF on the external 4K@152 display goes from 76 fps to ~151 fps.
+
+See `docs/R7000-TU117-4K152-DSC-VBLANK.md` for the measurements and for the HiDPI override attempts that
+did not work.

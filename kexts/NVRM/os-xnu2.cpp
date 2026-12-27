@@ -1,7 +1,7 @@
 /*
  * NullMoth NVIDIA driver for macOS
  * Copyright (c) 2026 NullMoth Systems.
- * SPDX-License-Identifier: GPL-3.0-only
+ * SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
  */
 
 #include "nv-xnu.h"
@@ -1648,6 +1648,8 @@ NV_STATUS NV_API_CALL nv_acpi_dsm_method(nv_state_t *nv, NvU8 *pAcpiDsmGuid, NvU
     IOACPIPlatformDevice *acpi = kind == NVRM_DSM_NVPCF ? nv_xnu_npcf() : nv_xnu_gpu_acpi(nv);
     if (!acpi) return NV_ERR_NOT_SUPPORTED;
 
+    // The firmware's NBCI method does CreateWordField (Arg3, 2, BFF0) on GETOBJBYTYPE: Arg4 must be a Buffer.
+    // Passing a Package made AppleACPIPlatform fail that call (NV_ERR_OPERATING_SYSTEM 0x59).
     OSObject *args[4] = { OSData::withBytes(pAcpiDsmGuid, 16), OSNumber::withNumber(acpiDsmRev, 32),
                           OSNumber::withNumber(acpiDsmSubFunction, 32),
                           inParamSize ? OSData::withBytes(pInParams, inParamSize) : OSData::withCapacity(1) };
@@ -1659,6 +1661,14 @@ NV_STATUS NV_API_CALL nv_acpi_dsm_method(nv_state_t *nv, NvU8 *pAcpiDsmGuid, NvU
         NvU32 len = 0;
         st = nv_xnu_acpi_extract(o, (NvU8 *)pOutData, *pSize, &len);
         *pSize = (NvU16)len;
+    }
+    if (kind == NVRM_DSM_NBCI) {
+        const char *cl = o ? o->getMetaClass()->getClassName() : "null";
+        int cnt = -1;
+        if (OSArray *oa = OSDynamicCast(OSArray, o)) cnt = (int)oa->getCount();
+        NvU32 in0 = 0; if (inParamSize >= 4 && pInParams) memcpy(&in0, pInParams, 4);
+        kprintf("NVRM-xnu: NBCI _DSM 0x%x r=0x%x class=%s count=%d in %u B in0=0x%x -> st=0x%x out %u B\n",
+                acpiDsmSubFunction, (unsigned)r, cl, cnt, (unsigned)inParamSize, in0, st, (unsigned)*pSize);
     }
     OSSafeReleaseNULL(o);
     if (kind == NVRM_DSM_NBCI) {

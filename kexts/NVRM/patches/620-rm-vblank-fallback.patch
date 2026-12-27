@@ -1,0 +1,75 @@
+--- a/src/nvidia-modeset/src/nvkms-modeset.c
++++ b/src/nvidia-modeset/src/nvkms-modeset.c
+@@ -4599,7 +4599,22 @@
+         pApiHeadState->rmVBlankCallbackHandle = 0;
+     }
+ }
++
++/* Turing (nvEvoC5) has no RG semaphore vblank interrupt (SetupVBlankRgSemaphoreInterrupt is NULL).
++ * Fall back to the RM-level vblank callback so kernel clients still get real vblank notifications. */
++static NVVBlankCallbackPtr gRmVblankFallbackCb[NVKMS_MAX_HEADS_PER_DISP];
++
++static void RmVblankFallbackProc(NVDispEvoRec *pDispEvo, NVVBlankCallbackPtr pCallbackData)
++{
++    const NvU32 apiHead = pCallbackData->apiHead;
++    NVRgInterruptCallbackRec *pCallbackRec;
+ 
++    nvListForEachEntry(pCallbackRec, &pDispEvo->rgInterruptCallbackList[apiHead],
++                       rgInterruptCallbackListEntry) {
++        pCallbackRec->pCallback(pCallbackRec->param, 0);
++    }
++}
++
+ NVRgInterruptCallbackRec*
+ nvApiHeadRegisterRgInterruptCallback(NVDispEvoPtr pDispEvo,
+                                      const NvU32 apiHead,
+@@ -4612,9 +4627,30 @@
+ 
+     /* Check if HAL supports RG semaphore vblank interrupts */
+     if (pDevEvo->hal->SetupVBlankRgSemaphoreInterrupt == NULL) {
++        /* Turing: no RG semaphore interrupt. Drive the same callback list from the RM vblank callback. */
+         nvEvoLogDev(pDevEvo, EVO_LOG_INFO,
+-                    "RG semaphore vblank interrupt not supported on this platform");
+-        return NULL;
++                    "RG semaphore vblank interrupt not supported on this platform -- using the RM vblank callback");
++
++        pRgIntrCallback = nvCalloc(1, sizeof(*pRgIntrCallback));
++        if (pRgIntrCallback == NULL) {
++            return NULL;
++        }
++        pRgIntrCallback->pCallback = pCallback;
++        pRgIntrCallback->apiHead = apiHead;
++        pRgIntrCallback->param = param;
++        pRgIntrCallback->pDispEvo = pDispEvo;
++        nvListAppend(&pRgIntrCallback->rgInterruptCallbackListEntry,
++                     &pDispEvo->rgInterruptCallbackList[apiHead]);
++        if (apiHead < NVKMS_MAX_HEADS_PER_DISP && gRmVblankFallbackCb[apiHead] == NULL) {
++            gRmVblankFallbackCb[apiHead] =
++                nvApiHeadRegisterVBlankCallback(pDispEvo, apiHead, RmVblankFallbackProc, NULL, 1);
++            if (gRmVblankFallbackCb[apiHead] == NULL) {
++                nvListDel(&pRgIntrCallback->rgInterruptCallbackListEntry);
++                nvFree(pRgIntrCallback);
++                return NULL;
++            }
++        }
++        return pRgIntrCallback;
+     }
+ 
+     /* Check if DMA allocation failed during core channel setup */
+@@ -4665,6 +4701,16 @@
+     nvListDel(&pCallback->rgInterruptCallbackListEntry);
+     nvFree(pCallback);
+ 
++    if (pDispEvo->pDevEvo->hal->SetupVBlankRgSemaphoreInterrupt == NULL) {
++        if (apiHead < NVKMS_MAX_HEADS_PER_DISP &&
++            nvListIsEmpty(&pDispEvo->rgInterruptCallbackList[apiHead]) &&
++            gRmVblankFallbackCb[apiHead] != NULL) {
++            nvApiHeadUnregisterVBlankCallback(pDispEvo, gRmVblankFallbackCb[apiHead]);
++            gRmVblankFallbackCb[apiHead] = NULL;
++        }
++        return;
++    }
++
+     /*
+      * If this was the last callback for this apiHead, disable the RG semaphore
+      * hardware interrupt for this apiHead.

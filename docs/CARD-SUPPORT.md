@@ -10,7 +10,7 @@ setup still have to cooperate.
 
 | Family | Examples covered by the device table | Physical validation in this release |
 | --- | --- | --- |
-| Turing | GTX 1650/1660, RTX 20, TITAN RTX, Quadro T1000/T2000/RTX, NVIDIA T400/T600/T1000, T500/T550/T600/T1200 laptop | Pending |
+| Turing | GTX 1650/1660, RTX 20, TITAN RTX, Quadro T1000/T2000/RTX, NVIDIA T400/T600/T1000, T500/T550/T600/T1200 laptop | GTX 1650 (R7000 2020, `10de:1f99`) on macOS 26.7.4 with the R7000 branch `feat/r7000-vram-mode6`; R7000P 2020 RTX 2060 / GTX 1650Ti untested |
 | Ampere | RTX 30, RTX A workstation and laptop cards | Pending |
 | Ada | RTX 40, supported RTX workstation and laptop cards | Pending |
 | Blackwell | RTX 50 and supported RTX PRO cards | RTX 5060 automated; RTX 5070/5080 reported working |

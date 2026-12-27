@@ -1,0 +1,101 @@
+--- a/src/common/displayport/src/dp_connectorimpl.cpp
++++ b/src/common/displayport/src/dp_connectorimpl.cpp
+@@ -5597,6 +5597,14 @@
+     NvU32 retryCount = 0;
+ 
+     LinkConfiguration _maxLinkConfig = getMaxLinkConfig();
++    // Experiment: this sink's HBR3 (810) channel equalization fails on the Mac driver (err 0x80000620
++    // CHANNEL_EQUALIZATION_ERR), while HBR2 (540 x 4) trains reliably. Cap the external (non-eDP) link to
++    // HBR2 so the DSC calculation picks a lower bpp and 4K 152 still fits on the bandwidth that trains.
++    if (!main->isEDP() && _maxLinkConfig.peakRate > dp2LinkRate_5_40Gbps) {
++        _maxLinkConfig.peakRate = dp2LinkRate_5_40Gbps;
++        if (_maxLinkConfig.peakRatePossible > dp2LinkRate_5_40Gbps)
++            _maxLinkConfig.peakRatePossible = dp2LinkRate_5_40Gbps;
++    }
+ 
+     // Cap system max link configuration to preferredLinkConfig
+     if (preferredLinkConfig.isValid() && this->forcePreferredLinkConfig)
+@@ -5835,6 +5843,23 @@
+             }
+             timer->sleep(40);
+         } while (retryCount++ < WAR_MAX_REASSESS_ATTEMPT);
++
++        // Cold-boot workaround: a sink that is still waking can miss the first training attempts and the
++        // assessment then falls to a low lane count (1 x 8.1 Gbps seen), pruning every DSC-only mode (4K 152)
++        // from the mode list until a cable re-plug. Give the sink a few slower tries at the max link
++        // configuration before accepting the fallback (cf. open-gpu-kernel-modules issue #1369's 900 ms retry).
++        for (int extra = 0; extra < 3 && lConfig != _maxLinkConfig && lConfig.lanes != 0 && !hal->isDpcdOffline(); extra++)
++        {
++            timer->sleep(150);
++            lConfig = _maxLinkConfig;
++            if (!train(lConfig, false, NORMAL_LINK_TRAINING, bAllowFullFallback))
++            {
++                lConfig = activeLinkConfig;
++            }
++            if (lConfig == _maxLinkConfig) break;
++            DP_PRINTF(DP_WARNING, "DP> assessLink(): retry %d failed to reach max link configuration (%d x %" LinkRate_fmtu ").",
++                      extra + 1, lConfig.lanes, lConfig.peakRate);
++        }
+ 
+         if (!activeLinkConfig.isValid())
+         {
+@@ -5892,7 +5917,11 @@
+ 
+     NV_DPTRACE_INFO(LINK_ASSESSMENT, highestAssessedLC.peakRate, highestAssessedLC.lanes);
+ 
+-    if (bLinkStateToggle)
++    // DSC handshake workaround (Windows nv-dsc-handshake-fix v7): read the sink's DSC caps on every
++    // assessLink, not only when an HPD long pulse set bLinkStateToggle. On a cold boot that flag is not set,
++    // the caps are never read and a DSC-capable sink is treated as non-DSC: the DSC-only modes (4K 100/120/152)
++    // vanish from the mode list until a cable re-plug.
++    if (bLinkStateToggle || !isInternalDpTunnelTbt3Downstream())
+     {
+         if (isInternalDpTunnelTbt3Downstream())
+         {
+@@ -7225,7 +7254,10 @@
+         // Enable special LT only when regkey 'ENABLE_FAST_LINK_TRAINING' set
+         // to 1 in DD's path.
+         //
+-        if (bEnableFastLT)
++        // Cold-boot workaround: do not try NO_LINK_TRAINING / FAST_LINK_TRAINING first. On this sink the
++        // fast paths can fail HBR3 and the fallback then settles at HBR2 (4 x 540), which prunes the DSC-only
++        // 4K 152 mode from the mode list. Always train normally.
++        if (false && bEnableFastLT)
+         {
+             // If the panel can support NLT or FLT, then let's try it first
+             if (hal->getNoLinkTraining())
+--- a/src/common/displayport/src/dp_deviceimpl.cpp
++++ b/src/common/displayport/src/dp_deviceimpl.cpp
+@@ -1799,7 +1799,17 @@
+ 
+     if (dscCaps.bDSCDecompressionSupported || dscCaps.bDSCPassThroughSupported)
+     {
++        dscCaps.bDSCSupported = true;
++    }
++
++    if (!dscCaps.bDSCSupported)
++    {
++        // Cold-boot DSC handshake workaround (Windows nv-dsc-handshake-fix v8/v9): the sink sometimes answers
++        // DPCD 0x60 with the DSC bits clear, or the AUX read fails while the monitor is still waking. Treat the
++        // sink as DSC decompression capable instead of dropping every DSC-only mode from the mode list.
++        dscCaps.bDSCDecompressionSupported = true;
+         dscCaps.bDSCSupported = true;
++        DP_PRINTF(DP_WARNING, "DP-DEV> DSC support read failed/zero - forcing DSC decompression support (cold-boot workaround)");
+     }
+ 
+     return dscCaps.bDSCSupported;
+@@ -2700,7 +2710,13 @@
+         return false;
+     }
+ 
+-    return parseDscCaps(&rawDscCaps[0], sizeof(rawDscCaps));
++    {
++        bool okParse = parseDscCaps(&rawDscCaps[0], sizeof(rawDscCaps));
++        DP_PRINTF(DP_NOTICE, "DP-DEV> DSC caps parsed=%d ver=%u.%u sliceMask=0x%x maxSlices=%u rcBlk=%u rcSz=%u raw0=0x%x",
++                  okParse, dscCaps.versionMajor, dscCaps.versionMinor, dscCaps.sliceCountSupportedMask,
++                  dscCaps.maxSlicesPerSink, dscCaps.rcBufferBlockSize, dscCaps.rcBuffersize, rawDscCaps[0]);
++        return okParse;
++    }
+ }
+ 
+ bool DeviceImpl::readAndParseBranchSpecificDSCCaps()
