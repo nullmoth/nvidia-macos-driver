@@ -1,36 +1,63 @@
-pub(super) fn split_top_level(s: &str, sep: char) -> Vec<&str> {
-    let mut depth = 0i32;
-    let mut start = 0usize;
-    let mut out = Vec::new();
-    let mut in_string = false;
-    let mut escaped = false;
-    for (i, c) in s.char_indices() {
-        if in_string {
-            if escaped {
-                escaped = false;
-            } else if c == '\\' {
-                escaped = true;
-            } else if c == '"' {
-                in_string = false;
+pub(super) struct TopLevelSplit<'a> {
+    s: &'a str,
+    sep: char,
+    pos: usize,
+    done: bool,
+}
+
+impl<'a> Iterator for TopLevelSplit<'a> {
+    type Item = &'a str;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.done {
+            return None;
+        }
+        let mut depth = 0i32;
+        let mut in_string = false;
+        let mut escaped = false;
+        let start = self.pos;
+        for (rel, c) in self.s[start..].char_indices() {
+            if in_string {
+                if escaped {
+                    escaped = false;
+                } else if c == '\\' {
+                    escaped = true;
+                } else if c == '"' {
+                    in_string = false;
+                }
+                continue;
             }
-            continue;
-        }
-        if c == '"' {
-            in_string = true;
-            continue;
-        }
-        match c {
-            '<' | '[' | '{' | '(' => depth += 1,
-            '>' | ']' | '}' | ')' => depth -= 1,
-            _ if c == sep && depth == 0 => {
-                out.push(s[start..i].trim());
-                start = i + c.len_utf8();
+            if c == '"' {
+                in_string = true;
+                continue;
             }
-            _ => {}
+            match c {
+                '<' | '[' | '{' | '(' => depth += 1,
+                '>' | ']' | '}' | ')' => depth -= 1,
+                _ if c == self.sep && depth == 0 => {
+                    let abs = start + rel;
+                    self.pos = abs + c.len_utf8();
+                    return Some(self.s[start..abs].trim());
+                }
+                _ => {}
+            }
         }
+        self.done = true;
+        Some(self.s[start..].trim())
     }
-    out.push(s[start..].trim());
-    out
+}
+
+pub(super) fn split_top_level_iter(s: &str, sep: char) -> TopLevelSplit<'_> {
+    TopLevelSplit {
+        s,
+        sep,
+        pos: 0,
+        done: false,
+    }
+}
+
+pub(super) fn split_top_level(s: &str, sep: char) -> Vec<&str> {
+    split_top_level_iter(s, sep).collect()
 }
 
 // Attachments are not operands. Leave the original instruction and all module
@@ -41,7 +68,7 @@ pub(super) fn split_instruction_operands(s: &str) -> Vec<&str> {
 
 pub(super) fn instruction_without_attachments(s: &str) -> &str {
     let s = strip_comment(s);
-    for part in split_top_level(s, ',') {
+    for part in split_top_level_iter(s, ',') {
         let Some((kind, node)) = part.split_once(char::is_whitespace) else {
             continue;
         };
@@ -58,54 +85,115 @@ pub(super) fn instruction_without_attachments(s: &str) -> &str {
     s
 }
 
+pub(super) struct TopLevelWhitespaceSpans<'a> {
+    s: &'a str,
+    pos: usize,
+}
+
+impl<'a> Iterator for TopLevelWhitespaceSpans<'a> {
+    type Item = (usize, usize);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let mut depth = 0i32;
+        let mut start = None;
+        let mut in_string = false;
+        let mut escaped = false;
+        let base = self.pos;
+        for (rel, c) in self.s[base..].char_indices() {
+            let i = base + rel;
+            if in_string {
+                if escaped {
+                    escaped = false;
+                } else if c == '\\' {
+                    escaped = true;
+                } else if c == '"' {
+                    in_string = false;
+                }
+                continue;
+            }
+            if c == '"' {
+                if start.is_none() {
+                    start = Some(i);
+                }
+                in_string = true;
+                continue;
+            }
+            match c {
+                '<' | '[' | '{' | '(' => {
+                    if start.is_none() {
+                        start = Some(i);
+                    }
+                    depth += 1;
+                }
+                '>' | ']' | '}' | ')' => depth -= 1,
+                c if c.is_whitespace() && depth == 0 => {
+                    if let Some(st) = start.take() {
+                        self.pos = i + c.len_utf8();
+                        return Some((st, i));
+                    }
+                }
+                _ => {
+                    if start.is_none() {
+                        start = Some(i);
+                    }
+                }
+            }
+        }
+        self.pos = self.s.len();
+        start.map(|st| (st, self.s.len()))
+    }
+}
+
+pub(super) fn split_top_level_whitespace_spans(s: &str) -> TopLevelWhitespaceSpans<'_> {
+    TopLevelWhitespaceSpans { s, pos: 0 }
+}
+
+pub(super) fn split_top_level_whitespace_iter(s: &str) -> impl Iterator<Item = &str> {
+    split_top_level_whitespace_spans(s).map(move |(st, en)| &s[st..en])
+}
+
 pub(super) fn split_top_level_whitespace(s: &str) -> Vec<&str> {
-    let mut depth = 0i32;
-    let mut start = None;
-    let mut out = Vec::new();
-    let mut in_string = false;
-    let mut escaped = false;
-    for (i, c) in s.char_indices() {
-        if in_string {
-            if escaped {
-                escaped = false;
-            } else if c == '\\' {
-                escaped = true;
-            } else if c == '"' {
-                in_string = false;
+    split_top_level_whitespace_iter(s).collect()
+}
+
+const INLINE_TOKEN_CAP: usize = 8;
+
+/// Stores top-level whitespace token byte spans inline for common operands
+/// (up to 8 tokens) and spills to a `Vec` only for unusually long inputs.
+pub(super) enum TokenSpans {
+    Inline {
+        buf: [(usize, usize); INLINE_TOKEN_CAP],
+        len: usize,
+    },
+    Heap(Vec<(usize, usize)>),
+}
+
+impl TokenSpans {
+    pub(super) fn from_str(s: &str) -> Self {
+        let mut buf = [(0usize, 0usize); INLINE_TOKEN_CAP];
+        let mut len = 0usize;
+        let mut iter = split_top_level_whitespace_spans(s);
+        while let Some(span) = iter.next() {
+            if len < INLINE_TOKEN_CAP {
+                buf[len] = span;
+                len += 1;
+            } else {
+                let mut vec = Vec::with_capacity(INLINE_TOKEN_CAP * 2);
+                vec.extend_from_slice(&buf[..INLINE_TOKEN_CAP]);
+                vec.push(span);
+                vec.extend(iter);
+                return Self::Heap(vec);
             }
-            continue;
         }
-        if c == '"' {
-            if start.is_none() {
-                start = Some(i);
-            }
-            in_string = true;
-            continue;
-        }
-        match c {
-            '<' | '[' | '{' | '(' => {
-                if start.is_none() {
-                    start = Some(i);
-                }
-                depth += 1;
-            }
-            '>' | ']' | '}' | ')' => depth -= 1,
-            c if c.is_whitespace() && depth == 0 => {
-                if let Some(st) = start.take() {
-                    out.push(&s[st..i]);
-                }
-            }
-            _ => {
-                if start.is_none() {
-                    start = Some(i);
-                }
-            }
+        Self::Inline { buf, len }
+    }
+
+    pub(super) fn as_slice(&self) -> &[(usize, usize)] {
+        match self {
+            Self::Inline { buf, len } => &buf[..*len],
+            Self::Heap(vec) => vec.as_slice(),
         }
     }
-    if let Some(st) = start {
-        out.push(&s[st..]);
-    }
-    out
 }
 
 pub(super) fn strip_comment(s: &str) -> &str {
@@ -146,13 +234,13 @@ pub(super) fn matching_delim(s: &str, open: usize, left: char, right: char) -> O
         return None;
     }
     let mut depth = 0i32;
-    for (i, c) in s.char_indices().skip_while(|(i, _)| *i < open) {
+    for (rel, c) in s[open..].char_indices() {
         if c == left {
             depth += 1;
         } else if c == right {
             depth -= 1;
             if depth == 0 {
-                return Some(i);
+                return Some(open + rel);
             }
         }
     }
@@ -325,5 +413,79 @@ mod tests {
         assert_eq!(parse_float_literal("1.5").unwrap(), 1.5);
         assert_eq!(parse_float_literal("1e3").unwrap(), 1000.0);
         assert!(parse_float_literal("10").is_err());
+    }
+
+    #[test]
+    fn token_spans_and_iterators_match_allocating_helpers() {
+        let samples = [
+            "",
+            "   ",
+            "i32 %0",
+            "ptr  addrspace(1)  %p",
+            "ptr\taddrspace(2)\n%p",
+            "<4 x float> zeroinitializer",
+            r#"%"a b" %c"#,
+            "t0 t1 t2 t3 t4 t5 t6 t7 t8 t9 t10 t11",
+            ") a b c",
+        ];
+        for sample in samples {
+            let expected = split_top_level_whitespace(sample);
+            let via_iter: Vec<&str> = split_top_level_whitespace_iter(sample).collect();
+            assert_eq!(via_iter, expected, "iter mismatch for {sample:?}");
+            let spans = TokenSpans::from_str(sample);
+            let via_spans: Vec<&str> = spans
+                .as_slice()
+                .iter()
+                .map(|&(st, en)| &sample[st..en])
+                .collect();
+            assert_eq!(via_spans, expected, "spans mismatch for {sample:?}");
+        }
+
+        let comma_samples = [
+            "",
+            "a",
+            "a,",
+            ",a",
+            "a, b, c",
+            "<2 x i32>, i8, [4 x i8]",
+            r#"%"a,b", i8, !dbg !41"#,
+            r#""a\",b""#,
+        ];
+        for sample in comma_samples {
+            let via_iter: Vec<&str> = split_top_level_iter(sample, ',').collect();
+            assert_eq!(via_iter, split_top_level(sample, ','), "{sample:?}");
+        }
+    }
+
+    #[test]
+    fn instruction_without_attachments_matches_testdata_shaders() {
+        for shader in [
+            include_str!("../testdata/m42_mesh.ll"),
+            include_str!("../testdata/mesh_object.ll"),
+        ] {
+            for line in shader.lines() {
+                let got = instruction_without_attachments(line);
+                let s = strip_comment(line);
+                let mut expected = s;
+                for part in split_top_level(s, ',') {
+                    let Some((kind, node)) = part.split_once(char::is_whitespace) else {
+                        continue;
+                    };
+                    if kind.starts_with('!')
+                        && kind.len() > 1
+                        && kind[1..]
+                            .chars()
+                            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'))
+                        && node.trim_start().starts_with('!')
+                    {
+                        let offset = part.as_ptr() as usize - s.as_ptr() as usize;
+                        let prefix = s[..offset].trim_end();
+                        expected = prefix.strip_suffix(',').unwrap_or(prefix).trim_end();
+                        break;
+                    }
+                }
+                assert_eq!(got, expected, "line: {line}");
+            }
+        }
     }
 }

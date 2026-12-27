@@ -1,4 +1,5 @@
 use super::ir::{LlDeclaration, LlFunction, LlGep, LlGlobal, LlType, LlValue, TypedValue};
+use super::lex::{split_top_level_iter, split_top_level_whitespace_iter, TokenSpans};
 pub(super) use super::lex::{
     matching_angle, matching_paren, parse_bfloat_literal, parse_float32_hex_literal,
     parse_float_literal, parse_float_special_literal, parse_half_literal, parse_hex_literal,
@@ -7,6 +8,7 @@ pub(super) use super::lex::{
 };
 use crate::spirv_module::Operand;
 use spirv::Op;
+use std::borrow::Cow;
 #[cfg(test)]
 use std::ops::Range;
 
@@ -178,8 +180,7 @@ pub(super) fn parse_global(line: &str) -> Result<LlGlobal, String> {
                 .map(|(_, typed_init)| typed_init)
         })
         .ok_or_else(|| format!("native emitter: global is not a constant/global: {line}"))?;
-    let typed_init = split_top_level(typed_init.trim(), ',')
-        .into_iter()
+    let typed_init = split_top_level_iter(typed_init.trim(), ',')
         .next()
         .ok_or_else(|| format!("native emitter: global has no initializer: {line}"))?;
     let initializer = parse_typed_value(typed_init.trim())?;
@@ -210,19 +211,25 @@ pub(super) fn parse_decl_params(s: &str) -> Result<Vec<LlType>, String> {
     if s.trim().is_empty() {
         return Ok(vec![]);
     }
-    split_top_level(s, ',')
-        .into_iter()
+    split_top_level_iter(s, ',')
         .map(parse_type_prefix)
         .collect()
 }
 
 pub(crate) fn parse_return_type(prefix: &str) -> Result<LlType, String> {
-    let toks = split_top_level_whitespace(prefix);
-    for i in 0..toks.len() {
-        let candidate = toks[i..].join(" ");
-        if let Ok(ty) = parse_type(&candidate) {
-            return Ok(ty);
+    let token_spans = TokenSpans::from_str(prefix);
+    let spans = token_spans.as_slice();
+    let mut scratch = String::new();
+    let mut i = 0usize;
+    while i < spans.len() {
+        let core = skip_leading_fast_math_span_flags(prefix, spans, i);
+        if core < spans.len() {
+            let candidate = format_tokens(prefix, &spans[core..], &mut scratch);
+            if let Ok(ty) = parse_type(candidate) {
+                return Ok(ty);
+            }
         }
+        i = core.saturating_add(1);
     }
     Err(format!(
         "native emitter: could not parse function return type from `{}`",
@@ -238,7 +245,7 @@ pub(super) fn parse_params(
     if s.trim().is_empty() {
         return Ok((out, byval_pointees));
     }
-    for raw in split_top_level(s, ',') {
+    for raw in split_top_level_iter(s, ',') {
         let raw = raw.trim();
         let pct = raw
             .rfind('%')
@@ -262,10 +269,12 @@ pub(super) fn parse_params(
 }
 
 pub(crate) fn parse_type_prefix(s: &str) -> Result<LlType, String> {
-    let toks = split_top_level_whitespace(s);
-    for i in (1..=toks.len()).rev() {
-        let candidate = toks[..i].join(" ");
-        if let Ok(ty) = parse_type(&candidate) {
+    let token_spans = TokenSpans::from_str(s);
+    let spans = token_spans.as_slice();
+    let mut scratch = String::new();
+    let core = skip_leading_fast_math_span_flags(s, spans, 0);
+    if core < spans.len() {
+        if let Some(ty) = find_longest_type_from_core(s, spans, core, spans.len(), &mut scratch) {
             return Ok(ty);
         }
     }
@@ -274,32 +283,149 @@ pub(crate) fn parse_type_prefix(s: &str) -> Result<LlType, String> {
     ))
 }
 
-pub(super) fn parse_typed_value(s: &str) -> Result<TypedValue, String> {
-    let s = s.trim();
-    let toks = split_top_level_whitespace(s);
-    let mut last_value_err = None;
-    for value_start in (1..toks.len()).rev() {
-        let value_text = toks[value_start..].join(" ");
-        let value = match parse_value(value_text.trim()) {
-            Ok(value) => value,
-            Err(err) => {
-                last_value_err = Some(err);
-                continue;
-            }
-        };
-        for ty_start in 0..value_start {
-            for ty_end in ((ty_start + 1)..=value_start).rev() {
-                let ty_text = toks[ty_start..ty_end].join(" ");
-                if let Ok(ty) = parse_type(&ty_text) {
-                    return Ok(TypedValue { ty, value });
-                }
+fn tokens_have_single_spaces(s: &str, spans: &[(usize, usize)]) -> bool {
+    spans.windows(2).all(|w| &s[w[0].1..w[1].0] == " ")
+}
+
+fn format_tokens<'a>(s: &'a str, spans: &[(usize, usize)], scratch: &'a mut String) -> &'a str {
+    debug_assert!(!spans.is_empty());
+    if spans.len() == 1 || tokens_have_single_spaces(s, spans) {
+        return &s[spans[0].0..spans[spans.len() - 1].1];
+    }
+    scratch.clear();
+    for (idx, &(st, en)) in spans.iter().enumerate() {
+        if idx > 0 {
+            scratch.push(' ');
+        }
+        scratch.push_str(&s[st..en]);
+    }
+    scratch.as_str()
+}
+
+fn token_text<'a>(s: &'a str, span: (usize, usize)) -> &'a str {
+    &s[span.0..span.1]
+}
+
+fn is_fast_math_flag(tok: &str) -> bool {
+    match tok.as_bytes().first() {
+        Some(b'f') => tok == "fast",
+        Some(b'n') => matches!(tok, "nnan" | "ninf" | "nsz"),
+        Some(b'a') => matches!(tok, "arcp" | "afn"),
+        Some(b'c') => tok == "contract",
+        Some(b'r') => tok == "reassoc",
+        Some(b'v') => tok == "volatile",
+        _ => false,
+    }
+}
+
+fn skip_leading_fast_math_span_flags(s: &str, spans: &[(usize, usize)], mut start: usize) -> usize {
+    while start < spans.len() && is_fast_math_flag(token_text(s, spans[start])) {
+        start += 1;
+    }
+    start
+}
+
+/// Returns the longest valid `LlType` starting at non-flag token `core` and ending in `(core, limit]`.
+/// After stripping leading fast-math flags, `parse_type` can only accept:
+///   - a single token (`core..core+1`),
+///   - opaque addrspace pointers (`ptr addrspace(...)`, 2 tokens), or
+///   - a compound/pointer type whose final token ends with `*`, `>`, `}`, or `]`.
+fn find_longest_type_from_core(
+    s: &str,
+    spans: &[(usize, usize)],
+    core: usize,
+    limit: usize,
+    scratch: &mut String,
+) -> Option<LlType> {
+    let mut end = limit;
+    while end > core + 1 {
+        let last = token_text(s, spans[end - 1]);
+        let is_ptr_addrspace =
+            end == core + 2 && token_text(s, spans[core]) == "ptr" && last.starts_with("addrspace(");
+        if last.ends_with('*')
+            || is_ptr_addrspace
+            || last.ends_with('>')
+            || last.ends_with('}')
+            || last.ends_with(']')
+        {
+            let candidate = format_tokens(s, &spans[core..end], scratch);
+            if let Ok(ty) = parse_type(candidate) {
+                return Some(ty);
             }
         }
+        end -= 1;
     }
-    if let Some(err) = last_value_err {
-        return Err(format!(
-            "native emitter: malformed typed value `{s}` ({err})"
-        ));
+    let single = token_text(s, spans[core]);
+    parse_type(single).ok()
+}
+
+fn find_first_type_in_prefix(
+    s: &str,
+    spans: &[(usize, usize)],
+    limit: usize,
+    scratch: &mut String,
+) -> Option<LlType> {
+    let mut ty_start = 0usize;
+    while ty_start < limit {
+        let core = skip_leading_fast_math_span_flags(s, spans, ty_start);
+        if core >= limit {
+            return None;
+        }
+        if let Some(ty) = find_longest_type_from_core(s, spans, core, limit, scratch) {
+            return Some(ty);
+        }
+        // Any flag token in `ty_start..core` skips to the same `core`, which already failed.
+        ty_start = core + 1;
+    }
+    None
+}
+
+fn can_start_multi_token_value(tok: &str) -> bool {
+    let tok = tok.trim_start();
+    match tok.as_bytes().first() {
+        Some(b'%' | b'@' | b'<' | b'[' | b'{') => true,
+        Some(b'c') => tok.starts_with("c\""),
+        Some(b's') => tok == "splat" || tok.starts_with("splat "),
+        Some(b'g') => tok == "getelementptr" || tok.starts_with("getelementptr "),
+        Some(b'i') => tok == "inttoptr" || tok.starts_with("inttoptr "),
+        Some(b'b') => tok == "bitcast" || tok.starts_with("bitcast "),
+        _ => false,
+    }
+}
+
+pub(super) fn parse_typed_value(s: &str) -> Result<TypedValue, String> {
+    let s = s.trim();
+    let token_spans = TokenSpans::from_str(s);
+    let spans = token_spans.as_slice();
+    if spans.len() < 2 {
+        return Err(format!("native emitter: malformed typed value `{s}`"));
+    }
+    let mut scratch = String::new();
+    let last_idx = spans.len() - 1;
+    for value_start in (1..=last_idx).rev() {
+        if value_start < last_idx && !can_start_multi_token_value(token_text(s, spans[value_start])) {
+            continue;
+        }
+        let value_text = format_tokens(s, &spans[value_start..], &mut scratch);
+        let value = match parse_value(value_text.trim()) {
+            Ok(value) => value,
+            Err(_) => continue,
+        };
+        if let Some(ty) = find_first_type_in_prefix(s, spans, value_start, &mut scratch) {
+            return Ok(TypedValue { ty, value });
+        }
+        // No smaller `value_start` can contain a valid type because its prefix is a strict subset.
+        break;
+    }
+    // Reconstruct the exact `last_value_err` from the smallest `value_start` in `1..spans.len()`
+    // whose `parse_value` call fails (matching the original descending overwrite order).
+    for value_start in 1..spans.len() {
+        let value_text = format_tokens(s, &spans[value_start..], &mut scratch);
+        if let Err(err) = parse_value(value_text.trim()) {
+            return Err(format!(
+                "native emitter: malformed typed value `{s}` ({err})"
+            ));
+        }
     }
     Err(format!("native emitter: malformed typed value `{s}`"))
 }
@@ -317,26 +443,22 @@ pub(super) fn parse_value(s: &str) -> Result<LlValue, String> {
     } else if s.starts_with('<') && s.ends_with('>') {
         let inner = s[1..s.len() - 1].trim();
         if inner.starts_with('{') && inner.ends_with('}') {
-            let fields = split_top_level(&inner[1..inner.len() - 1], ',')
-                .into_iter()
+            let fields = split_top_level_iter(&inner[1..inner.len() - 1], ',')
                 .map(parse_typed_value)
                 .collect::<Result<Vec<_>, _>>()?;
             return Ok(LlValue::Struct(fields));
         }
-        let lanes = split_top_level(inner, ',')
-            .into_iter()
+        let lanes = split_top_level_iter(inner, ',')
             .map(parse_typed_value)
             .collect::<Result<Vec<_>, _>>()?;
         Ok(LlValue::Vector(lanes))
     } else if s.starts_with('[') && s.ends_with(']') {
-        let elems = split_top_level(&s[1..s.len() - 1], ',')
-            .into_iter()
+        let elems = split_top_level_iter(&s[1..s.len() - 1], ',')
             .map(parse_typed_value)
             .collect::<Result<Vec<_>, _>>()?;
         Ok(LlValue::Array(elems))
     } else if s.starts_with('{') && s.ends_with('}') {
-        let fields = split_top_level(&s[1..s.len() - 1], ',')
-            .into_iter()
+        let fields = split_top_level_iter(&s[1..s.len() - 1], ',')
             .map(parse_typed_value)
             .collect::<Result<Vec<_>, _>>()?;
         Ok(LlValue::Struct(fields))
@@ -463,8 +585,7 @@ fn hex_nibble(byte: u8) -> Option<u8> {
 /// may be NaN. Vulkan SPIR-V has no OpOrdered/OpUnordered (they need the Kernel capability), so the
 /// emitter builds them from OpIsNan.
 pub(super) fn fcmp_ordering_predicate(s: &str) -> Option<bool> {
-    split_top_level_whitespace(s)
-        .into_iter()
+    split_top_level_whitespace_iter(s)
         .find_map(|tok| match tok {
             "ord" => Some(true),
             "uno" => Some(false),
@@ -473,7 +594,7 @@ pub(super) fn fcmp_ordering_predicate(s: &str) -> Option<bool> {
 }
 
 pub(super) fn fcmp_predicate(s: &str) -> Option<Op> {
-    let pred = split_top_level_whitespace(s).into_iter().find(|tok| {
+    let pred = split_top_level_whitespace_iter(s).find(|tok| {
         matches!(
             *tok,
             "oeq"
@@ -508,7 +629,7 @@ pub(super) fn fcmp_predicate(s: &str) -> Option<Op> {
 }
 
 pub(super) fn icmp_predicate(s: &str) -> Option<Op> {
-    let pred = split_top_level_whitespace(s).into_iter().find(|tok| {
+    let pred = split_top_level_whitespace_iter(s).find(|tok| {
         matches!(
             *tok,
             "eq" | "ne" | "ugt" | "uge" | "ult" | "ule" | "sgt" | "sge" | "slt" | "sle"
@@ -605,8 +726,7 @@ pub(super) fn is_ignored_call_line(line: &str) -> bool {
     };
     let args = line[open + 1..close].trim();
     !args.is_empty()
-        && split_top_level(args, ',')
-            .iter()
+        && split_top_level_iter(args, ',')
             .all(|arg| arg.trim().starts_with("metadata "))
 }
 
@@ -650,10 +770,9 @@ pub(super) fn parse_call(s: &str) -> Result<LlCall, String> {
     let (args, arg_aligns) = if args_text.trim().is_empty() {
         (Vec::new(), Vec::new())
     } else {
-        let arg_texts = split_top_level(args_text, ',');
-        let mut args = Vec::with_capacity(arg_texts.len());
-        let mut arg_aligns = Vec::with_capacity(arg_texts.len());
-        for arg_text in arg_texts {
+        let mut args = Vec::new();
+        let mut arg_aligns = Vec::new();
+        for arg_text in split_top_level_iter(args_text, ',') {
             arg_aligns.push(parse_argument_align(arg_text));
             args.push(parse_typed_value(arg_text)?);
         }
@@ -668,29 +787,38 @@ pub(super) fn parse_call(s: &str) -> Result<LlCall, String> {
 }
 
 fn parse_argument_align(s: &str) -> Option<u64> {
-    let toks = split_top_level_whitespace(s);
-    toks.windows(2).find_map(|window| {
-        if window[0] == "align" {
-            window[1].parse().ok()
-        } else {
-            None
+    let mut toks = split_top_level_whitespace_iter(s);
+    let mut prev = toks.next()?;
+    for tok in toks {
+        if prev == "align" {
+            if let Ok(n) = tok.parse() {
+                return Some(n);
+            }
         }
-    })
+        prev = tok;
+    }
+    None
 }
 
 pub(super) fn parse_gep(s: &str) -> Result<LlGep, String> {
-    let inbounds = split_top_level_whitespace(s).contains(&"inbounds");
+    let inbounds = split_top_level_whitespace_iter(s).any(|tok| tok == "inbounds");
     let s = strip_wrapping_parens(strip_native_gep_flags(s));
-    let parts = split_top_level(s, ',');
-    if parts.len() < 3 {
-        return Err(format!("native emitter: malformed getelementptr: {s}"));
+    let mut parts = split_top_level_iter(s, ',');
+    let source_ty_str = parts
+        .next()
+        .ok_or_else(|| format!("native emitter: malformed getelementptr: {s}"))?;
+    let base_str = parts
+        .next()
+        .ok_or_else(|| format!("native emitter: malformed getelementptr: {s}"))?;
+    let first_idx = parts
+        .next()
+        .ok_or_else(|| format!("native emitter: malformed getelementptr: {s}"))?;
+    let source_ty = parse_type(source_ty_str)?;
+    let base = parse_typed_value(base_str)?;
+    let mut indices = vec![parse_typed_value(first_idx)?];
+    for idx in parts {
+        indices.push(parse_typed_value(idx)?);
     }
-    let source_ty = parse_type(parts[0])?;
-    let base = parse_typed_value(parts[1])?;
-    let indices = parts[2..]
-        .iter()
-        .map(|idx| parse_typed_value(idx))
-        .collect::<Result<Vec<_>, _>>()?;
     Ok(LlGep {
         inbounds,
         source_ty,
@@ -727,18 +855,21 @@ pub(super) fn strip_native_gep_flags(mut s: &str) -> &str {
 }
 
 pub(super) fn parse_load(s: &str) -> Result<LlLoad, String> {
-    let parts = split_top_level(s, ',');
-    if parts.len() < 2 {
-        return Err(format!("native emitter: malformed load: {s}"));
-    }
+    let mut parts = split_top_level_iter(s, ',');
+    let result_ty_str = parts
+        .next()
+        .ok_or_else(|| format!("native emitter: malformed load: {s}"))?;
+    let ptr_str = parts
+        .next()
+        .ok_or_else(|| format!("native emitter: malformed load: {s}"))?;
     Ok(LlLoad {
-        result_ty: parse_type(parts[0])?,
-        ptr: parse_typed_value(parts[1])?,
-        align: parse_memory_alignment(&parts[2..])?,
+        result_ty: parse_type(result_ty_str)?,
+        ptr: parse_typed_value(ptr_str)?,
+        align: parse_memory_alignment_iter(parts)?,
     })
 }
 
-pub(super) fn parse_memory_alignment(parts: &[&str]) -> Result<Option<u64>, String> {
+fn parse_memory_alignment_iter<'a>(parts: impl Iterator<Item = &'a str>) -> Result<Option<u64>, String> {
     for part in parts {
         let part = part.trim();
         let Some(value) = part.strip_prefix("align ") else {
@@ -753,6 +884,10 @@ pub(super) fn parse_memory_alignment(parts: &[&str]) -> Result<Option<u64>, Stri
     Ok(None)
 }
 
+pub(super) fn parse_memory_alignment(parts: &[&str]) -> Result<Option<u64>, String> {
+    parse_memory_alignment_iter(parts.iter().copied())
+}
+
 pub(super) fn parse_phi(rest: &str) -> Result<(LlType, Vec<(LlValue, String)>), String> {
     let (phi_ty, incoming_text) = split_phi_type_and_incoming(rest)?;
     let incoming = split_instruction_operands(&incoming_text)
@@ -763,30 +898,48 @@ pub(super) fn parse_phi(rest: &str) -> Result<(LlType, Vec<(LlValue, String)>), 
                 .strip_prefix('[')
                 .and_then(|s| s.strip_suffix(']'))
                 .ok_or_else(|| format!("native emitter: malformed phi incoming: {incoming}"))?;
-            let parts = split_top_level(incoming, ',');
-            if parts.len() != 2 {
+            let mut parts = split_top_level_iter(incoming, ',');
+            let (Some(val_part), Some(label_part), None) =
+                (parts.next(), parts.next(), parts.next())
+            else {
                 return Err(format!(
                     "native emitter: malformed phi incoming fields: {incoming}"
                 ));
-            }
+            };
             Ok((
-                parse_phi_incoming_value(parts[0].trim())?,
-                parts[1].trim().to_string(),
+                parse_phi_incoming_value(val_part.trim())?,
+                label_part.trim().to_string(),
             ))
         })
         .collect::<Result<Vec<_>, String>>()?;
     Ok((phi_ty, incoming))
 }
 
-fn split_phi_type_and_incoming(rest: &str) -> Result<(LlType, String), String> {
-    let tokens = split_top_level_whitespace(rest);
-    for incoming_start in 1..tokens.len() {
-        if !tokens[incoming_start].starts_with('[') {
+fn split_phi_type_and_incoming(rest: &str) -> Result<(LlType, Cow<'_, str>), String> {
+    let token_spans = TokenSpans::from_str(rest);
+    let spans = token_spans.as_slice();
+    let mut scratch = String::new();
+    for incoming_start in 1..spans.len() {
+        if !token_text(rest, spans[incoming_start]).starts_with('[') {
             continue;
         }
-        let type_text = tokens[..incoming_start].join(" ");
-        if let Ok(ty) = parse_type(&type_text) {
-            return Ok((ty, tokens[incoming_start..].join(" ")));
+        let type_text = format_tokens(rest, &spans[..incoming_start], &mut scratch);
+        if let Ok(ty) = parse_type(type_text) {
+            let incoming_spans = &spans[incoming_start..];
+            let incoming_text =
+                if incoming_spans.len() == 1 || tokens_have_single_spaces(rest, incoming_spans) {
+                    Cow::Borrowed(&rest[incoming_spans[0].0..incoming_spans[incoming_spans.len() - 1].1])
+                } else {
+                    let mut owned = String::new();
+                    for (idx, &(st, en)) in incoming_spans.iter().enumerate() {
+                        if idx > 0 {
+                            owned.push(' ');
+                        }
+                        owned.push_str(&rest[st..en]);
+                    }
+                    Cow::Owned(owned)
+                };
+            return Ok((ty, incoming_text));
         }
     }
     Err(format!("native emitter: malformed phi: {rest}"))
@@ -807,12 +960,14 @@ pub(super) fn parse_switch(s: &str) -> Result<LlSwitch, String> {
         return Err(format!("native emitter: malformed switch case list: {s}"));
     }
     let head = body[..open].trim();
-    let head_parts = split_top_level(head, ',');
-    if head_parts.len() != 2 {
+    let mut head_parts = split_top_level_iter(head, ',');
+    let (Some(selector_str), Some(default_str), None) =
+        (head_parts.next(), head_parts.next(), head_parts.next())
+    else {
         return Err(format!("native emitter: malformed switch header: {s}"));
-    }
-    let selector = parse_typed_value(head_parts[0])?;
-    let default_label = parse_label_operand(head_parts[1])
+    };
+    let selector = parse_typed_value(selector_str)?;
+    let default_label = parse_label_operand(default_str)
         .ok_or_else(|| format!("native emitter: malformed switch default: {s}"))?;
     let mut cases = Vec::new();
     let mut rest = body[open + 1..close].trim();
@@ -949,13 +1104,15 @@ pub(super) fn parse_phi_incoming_values(rest: &str) -> Result<Vec<LlValue>, Stri
                 .strip_prefix('[')
                 .and_then(|s| s.strip_suffix(']'))
                 .ok_or_else(|| format!("native emitter: malformed phi incoming: {incoming}"))?;
-            let parts = split_top_level(incoming, ',');
-            if parts.len() != 2 {
+            let mut parts = split_top_level_iter(incoming, ',');
+            let (Some(val_part), Some(_label_part), None) =
+                (parts.next(), parts.next(), parts.next())
+            else {
                 return Err(format!(
                     "native emitter: malformed phi incoming fields: {incoming}"
                 ));
-            }
-            parse_phi_incoming_value(parts[0].trim())
+            };
+            parse_phi_incoming_value(val_part.trim())
         })
         .collect()
 }
@@ -1069,17 +1226,28 @@ fn split_trailing_addrspace(s: &str) -> Result<(&str, u32), String> {
 
 fn strip_leading_fast_math_flags(mut s: &str) -> &str {
     loop {
-        let toks = split_top_level_whitespace(s);
-        let Some(flag) = toks.first().copied() else {
-            return s;
+        let flags: &[&str] = match s.as_bytes().first() {
+            Some(b'f') => &["fast"],
+            Some(b'n') => &["nnan", "ninf", "nsz"],
+            Some(b'a') => &["arcp", "afn"],
+            Some(b'c') => &["contract"],
+            Some(b'r') => &["reassoc"],
+            Some(b'v') => &["volatile"],
+            _ => return s,
         };
-        if !matches!(
-            flag,
-            "fast" | "nnan" | "ninf" | "nsz" | "arcp" | "contract" | "afn" | "reassoc" | "volatile"
-        ) {
+        let mut matched = false;
+        for &flag in flags {
+            if let Some(rest) = s.strip_prefix(flag) {
+                if rest.is_empty() || rest.starts_with(char::is_whitespace) {
+                    s = rest.trim_start();
+                    matched = true;
+                    break;
+                }
+            }
+        }
+        if !matched {
             return s;
         }
-        s = s[flag.len()..].trim_start();
     }
 }
 
@@ -1092,8 +1260,7 @@ pub(super) fn parse_struct_fields(s: &str) -> Result<Vec<LlType>, String> {
     if s.trim().is_empty() {
         return Ok(Vec::new());
     }
-    split_top_level(s, ',')
-        .into_iter()
+    split_top_level_iter(s, ',')
         .map(parse_type)
         .collect::<Result<Vec<_>, _>>()
 }
@@ -1152,8 +1319,7 @@ pub(super) fn parse_vector_i32_values(s: &str) -> Result<Vec<u32>, String> {
             "native emitter: vector constant has no value list `{s}`"
         ));
     }
-    split_top_level(&values[1..values.len() - 1], ',')
-        .into_iter()
+    split_top_level_iter(&values[1..values.len() - 1], ',')
         .map(|v| {
             let v = v.trim();
             let n = v
@@ -1458,5 +1624,339 @@ mod parse_tests {
                 }
             }
         }
+    }
+
+    fn ref_strip_leading_fast_math_flags(mut s: &str) -> &str {
+        loop {
+            let toks = split_top_level_whitespace(s);
+            let Some(flag) = toks.first().copied() else {
+                return s;
+            };
+            if !matches!(
+                flag,
+                "fast"
+                    | "nnan"
+                    | "ninf"
+                    | "nsz"
+                    | "arcp"
+                    | "contract"
+                    | "afn"
+                    | "reassoc"
+                    | "volatile"
+            ) {
+                return s;
+            }
+            s = s[flag.len()..].trim_start();
+        }
+    }
+
+    fn ref_parse_return_type(prefix: &str) -> Result<LlType, String> {
+        let toks = split_top_level_whitespace(prefix);
+        for i in 0..toks.len() {
+            let candidate = toks[i..].join(" ");
+            if let Ok(ty) = parse_type(&candidate) {
+                return Ok(ty);
+            }
+        }
+        Err(format!(
+            "native emitter: could not parse function return type from `{}`",
+            prefix.trim()
+        ))
+    }
+
+    fn ref_parse_type_prefix(s: &str) -> Result<LlType, String> {
+        let toks = split_top_level_whitespace(s);
+        for i in (1..=toks.len()).rev() {
+            let candidate = toks[..i].join(" ");
+            if let Ok(ty) = parse_type(&candidate) {
+                return Ok(ty);
+            }
+        }
+        Err(format!(
+            "native emitter: could not parse type prefix from `{s}`"
+        ))
+    }
+
+    fn ref_parse_typed_value(s: &str) -> Result<TypedValue, String> {
+        let s = s.trim();
+        let toks = split_top_level_whitespace(s);
+        let mut last_value_err = None;
+        for value_start in (1..toks.len()).rev() {
+            let value_text = toks[value_start..].join(" ");
+            let value = match parse_value(value_text.trim()) {
+                Ok(value) => value,
+                Err(err) => {
+                    last_value_err = Some(err);
+                    continue;
+                }
+            };
+            for ty_start in 0..value_start {
+                for ty_end in ((ty_start + 1)..=value_start).rev() {
+                    let ty_text = toks[ty_start..ty_end].join(" ");
+                    if let Ok(ty) = parse_type(&ty_text) {
+                        return Ok(TypedValue { ty, value });
+                    }
+                }
+            }
+        }
+        if let Some(err) = last_value_err {
+            return Err(format!(
+                "native emitter: malformed typed value `{s}` ({err})"
+            ));
+        }
+        Err(format!("native emitter: malformed typed value `{s}`"))
+    }
+
+    fn ref_split_phi_type_and_incoming(rest: &str) -> Result<(LlType, String), String> {
+        let tokens = split_top_level_whitespace(rest);
+        for incoming_start in 1..tokens.len() {
+            if !tokens[incoming_start].starts_with('[') {
+                continue;
+            }
+            let type_text = tokens[..incoming_start].join(" ");
+            if let Ok(ty) = parse_type(&type_text) {
+                return Ok((ty, tokens[incoming_start..].join(" ")));
+            }
+        }
+        Err(format!("native emitter: malformed phi: {rest}"))
+    }
+
+    #[test]
+    fn fast_parsers_match_reference_on_edge_cases() {
+        let strip_cases = [
+            "",
+            "fast",
+            "fast float",
+            "nnan ninf nsz arcp contract afn reassoc volatile <4 x float>",
+            "fastness",
+            "fast<4 x float>",
+            "i32",
+            "ptr addrspace(1)",
+        ];
+        for s in strip_cases {
+            assert_eq!(
+                strip_leading_fast_math_flags(s),
+                ref_strip_leading_fast_math_flags(s),
+                "strip flags mismatch: {s:?}"
+            );
+        }
+
+        let typed_value_cases = [
+            "i32 7",
+            "i32 %x",
+            "float 1.0",
+            "float f0x358637BD",
+            "half 0xH3C00",
+            "<4 x float> zeroinitializer",
+            "<4 x float> <float poison, float poison, float 0.000000e+00, float 1.000000e+00>",
+            "ptr addrspace(1) %0",
+            "ptr  addrspace(1)  %0",
+            "ptr\taddrspace(2)\n%p",
+            "ptr addrspace(3) nonnull captures(none) inttoptr (i64 1024 to ptr addrspace(3))",
+            "ptr addrspace(1) bitcast (ptr addrspace(1) @g to ptr addrspace(1))",
+            "i32 addrspace(1)* nocapture %0",
+            "%struct._mesh_t addrspace(7)* %0",
+            "i32 (i32) addrspace(4)* %fn",
+            "i32 (i32)* %fn",
+            "i32 addrspace(1)** %pp",
+            "fast nnan float 2.0",
+            "fast nnan bad float %x",
+            "<4 x i32> splat (i32 1)",
+            "ptr getelementptr inbounds (i32, ptr %p, i64 1)",
+            r#"[4 x i8] c"ab\00c""#,
+            "{ i32, float } { i32 1, float 2.0 }",
+            "<{ i8, i8 }> <{ i8 1, i8 2 }>",
+            "i32",
+            "",
+            "banana",
+            "banana apple",
+            "i32 banana",
+            "fast i32 banana",
+            "ptr addrspace(x) %p",
+            "notatype* %p",
+            "ptr @g float",
+            "i32*\t}\t%0\t<4 x float>\t}\t@g",
+            "[ 4 x ] void (i32)* ] %0",
+        ];
+        for s in typed_value_cases {
+            // Compare Debug strings so `LlValue::Float32Bits` is checked accurately too.
+            assert_eq!(
+                format!("{:?}", parse_typed_value(s)),
+                format!("{:?}", ref_parse_typed_value(s)),
+                "typed value mismatch: {s:?}"
+            );
+        }
+
+        let ret_cases = [
+            "void",
+            "fastcc ptr addrspace(3)",
+            "fastcc  ptr  addrspace(3)",
+            r#"noundef %"struct.Named Type" addrspace(2)*"#,
+            "i32 (i32) addrspace(4)*",
+            "zeroext i32",
+            "fast nnan <4 x float>",
+            "not_a_type",
+        ];
+        for s in ret_cases {
+            assert_eq!(parse_return_type(s), ref_parse_return_type(s), "ret: {s:?}");
+        }
+
+        let prefix_cases = [
+            r#"i32 addrspace(1)* nocapture readonly "air-buffer-no-alias""#,
+            r#"%"struct.metal::_atomic" addrspace(1)* nocapture"#,
+            "ptr  addrspace(2)  nonnull",
+            "fast nnan float noundef",
+            "not_a_type nocapture",
+            "[ 4 x ] void (i32)* ] nocapture",
+        ];
+        for s in prefix_cases {
+            assert_eq!(
+                parse_type_prefix(s),
+                ref_parse_type_prefix(s),
+                "prefix: {s:?}"
+            );
+        }
+
+        let phi_cases = [
+            "i32 [ %a, %entry ], [ %b, %loop ]",
+            "ptr  addrspace(1)  [ %a, %entry ],  [ %b, %loop ]",
+            "i32 addrspace(2)* [ %a, %bb0 ], [ null, %bb1 ]",
+            "bad phi",
+        ];
+        for s in phi_cases {
+            let got = split_phi_type_and_incoming(s).map(|(ty, inc)| (ty, inc.into_owned()));
+            assert_eq!(got, ref_split_phi_type_and_incoming(s), "phi: {s:?}");
+        }
+    }
+
+    #[test]
+    fn fast_parsers_match_reference_on_testdata_shaders() {
+        for shader in [
+            include_str!("../testdata/m42_mesh.ll"),
+            include_str!("../testdata/mesh_object.ll"),
+        ] {
+            for line in shader.lines() {
+                let t = strip_comment(line).trim();
+                if t.starts_with("define ") {
+                    if let Some(at) = t.find('@') {
+                        let prefix = &t["define".len()..at];
+                        assert_eq!(
+                            parse_return_type(prefix),
+                            ref_parse_return_type(prefix),
+                            "{line}"
+                        );
+                    }
+                } else if t.starts_with("declare ") {
+                    if let Some(at) = t.find('@') {
+                        let prefix = &t["declare".len()..at];
+                        assert_eq!(
+                            parse_return_type(prefix),
+                            ref_parse_return_type(prefix),
+                            "{line}"
+                        );
+                    }
+                }
+                if let Some(open) = t.find('(') {
+                    if let Some(close) = matching_paren(t, open) {
+                        for arg in split_top_level(&t[open + 1..close], ',') {
+                            if t.contains("call ") {
+                                assert_eq!(
+                                    format!("{:?}", parse_typed_value(arg)),
+                                    format!("{:?}", ref_parse_typed_value(arg)),
+                                    "call arg: {arg}"
+                                );
+                            }
+                            assert_eq!(
+                                parse_type_prefix(arg),
+                                ref_parse_type_prefix(arg),
+                                "param prefix: {arg}"
+                            );
+                        }
+                    }
+                }
+                if let Some((_, rest)) = t.split_once(" = phi ") {
+                    let got = split_phi_type_and_incoming(rest)
+                        .map(|(ty, inc)| (ty, inc.into_owned()));
+                    assert_eq!(got, ref_split_phi_type_and_incoming(rest), "phi: {line}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn benchmark_parse_typed_value_and_shader_operands() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        let mut operands = Vec::new();
+        for shader in [
+            include_str!("../testdata/m42_mesh.ll"),
+            include_str!("../testdata/mesh_object.ll"),
+        ] {
+            for line in shader.lines() {
+                let t = strip_comment(line).trim();
+                if t.contains("call ") {
+                    if let Some(open) = t.find('(') {
+                        if let Some(close) = matching_paren(t, open) {
+                            for arg in split_top_level(&t[open + 1..close], ',') {
+                                if !arg.trim().is_empty() {
+                                    operands.push(arg.trim().to_string());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(!operands.is_empty());
+
+        let rounds = if cfg!(debug_assertions) { 10 } else { 500 };
+        let t0 = Instant::now();
+        for _ in 0..rounds {
+            for op in &operands {
+                black_box(ref_parse_typed_value(black_box(op))).ok();
+            }
+        }
+        let ref_shader = t0.elapsed();
+
+        let t1 = Instant::now();
+        for _ in 0..rounds {
+            for op in &operands {
+                black_box(parse_typed_value(black_box(op))).ok();
+            }
+        }
+        let fast_shader = t1.elapsed();
+
+        let stress_len = 64usize;
+        let stress = std::iter::repeat("nocapture")
+            .take(stress_len - 2)
+            .chain(["i32", "%x"])
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert_eq!(
+            format!("{:?}", parse_typed_value(&stress)),
+            format!("{:?}", ref_parse_typed_value(&stress))
+        );
+
+        let stress_rounds = if cfg!(debug_assertions) { 5 } else { 100 };
+        let t2 = Instant::now();
+        for _ in 0..stress_rounds {
+            black_box(ref_parse_typed_value(black_box(&stress))).unwrap();
+        }
+        let ref_stress = t2.elapsed();
+
+        let t3 = Instant::now();
+        for _ in 0..stress_rounds {
+            black_box(parse_typed_value(black_box(&stress))).unwrap();
+        }
+        let fast_stress = t3.elapsed();
+
+        eprintln!(
+            "shader operands ({} x {rounds}): ref={ref_shader:?}, fast={fast_shader:?}",
+            operands.len()
+        );
+        eprintln!(
+            "stress T={stress_len} ({stress_rounds}x): ref={ref_stress:?}, fast={fast_stress:?}"
+        );
     }
 }
