@@ -2,10 +2,14 @@ use crate::spirv_module::load_bytes;
 
 const FC_DEFINED_NAME_PREFIX: &str = "__metal2vulkan.MTL_FC_DEFINED_";
 
+fn parse_leading_u32(rest: &str) -> Option<u32> {
+    let len = rest.bytes().take_while(u8::is_ascii_digit).count();
+    rest[..len].parse::<u32>().ok()
+}
+
 pub(crate) fn fc_init_index(name: &str) -> Option<u32> {
-    let rest = name.split("MTL_FC_INIT_").nth(1)?;
-    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
-    digits.parse::<u32>().ok()
+    let (_, rest) = name.split_once("MTL_FC_INIT_")?;
+    parse_leading_u32(rest)
 }
 
 pub(crate) fn fc_defined_name(index: u32) -> String {
@@ -14,8 +18,7 @@ pub(crate) fn fc_defined_name(index: u32) -> String {
 
 fn fc_defined_index(name: &str) -> Option<u32> {
     let rest = name.strip_prefix(FC_DEFINED_NAME_PREFIX)?;
-    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
-    digits.parse::<u32>().ok()
+    parse_leading_u32(rest)
 }
 
 fn fc_defined_marker_indices(
@@ -289,7 +292,7 @@ fn materialize_zero_fc_initializers(module: &mut crate::spirv_module::Module) ->
         .collect();
     let mut rebuilt = Vec::with_capacity(module.types_global_values.len() + new_consts.len());
     let mut emitted = crate::fxhash::HashSet::default();
-    for mut inst in module.types_global_values.clone() {
+    for mut inst in std::mem::take(&mut module.types_global_values) {
         if inst.class.opcode == Op::Variable {
             if let Some((consts, initializer)) =
                 inst.result_id.as_ref().and_then(|id| var_to_consts.get(id))
@@ -537,7 +540,7 @@ pub fn specialize_function_constants_as_spec_ids(
         return Err("specialize_function_constants_as_spec_ids: the module has no MTL_FC_INIT global".to_string());
     }
     let mut rebuilt: Vec<Instruction> = Vec::with_capacity(module.types_global_values.len() + table.len() * 2);
-    for mut inst in module.types_global_values.clone() {
+    for mut inst in std::mem::take(&mut module.types_global_values) {
         if inst.class.opcode == Op::Variable {
             if let Some((before, init)) = inst.result_id.as_ref().and_then(|v| edits.remove(v)) {
                 rebuilt.extend(before);
@@ -919,7 +922,7 @@ fn specialize_function_constant_bytes_impl(
 
     let mut rebuilt: Vec<Instruction> = Vec::with_capacity(module.types_global_values.len() + 1);
     let mut emitted: crate::fxhash::HashSet<u32> = crate::fxhash::HashSet::default();
-    for mut inst in module.types_global_values.clone() {
+    for mut inst in std::mem::take(&mut module.types_global_values) {
         if inst.class.opcode == Op::Variable {
             if let Some((consts, initializer)) =
                 inst.result_id.as_ref().and_then(|v| var_to_consts.get(v))
@@ -963,11 +966,11 @@ fn prune_static_fc_branches_and_rebuild_interface(
     if module.entry_points.is_empty() {
         return (module, false);
     }
-    let before_prune = module.clone();
+    let before_loop_merges = snapshot_loop_merges(&module);
     if crate::native::prune_constant_branches_module(&mut module).is_err() {
         return (module, false);
     }
-    restore_loop_merges_removed_by_fc_prune(&before_prune, &mut module);
+    restore_loop_merges_from_snapshot(&before_loop_merges, &mut module);
     drop_unreferenced_entry_interface_globals(&mut module);
     module = crate::passes::lower_specialized_workgroup_ptr_access_chains(module);
     (module, true)
@@ -1024,19 +1027,22 @@ fn rewrite_thread_local_scalar_byte_subslot_stores(
             )) if *w == width
         )
     };
-    let const_u32 = |id: Word| -> Option<u32> {
-        module.types_global_values.iter().find_map(|inst| {
-            if inst.class.opcode == Op::Constant && inst.result_id == Some(id) {
-                match inst.operands.first()? {
-                    Operand::LiteralBit32(v) => Some(*v),
-                    Operand::LiteralBit64(v) => u32::try_from(*v).ok(),
-                    _ => None,
-                }
-            } else {
-                None
-            }
-        })
-    };
+    let mut const_u32_by_id: crate::fxhash::HashMap<Word, u32> =
+        crate::fxhash::HashMap::default();
+    for inst in &module.types_global_values {
+        if inst.class.opcode != Op::Constant {
+            continue;
+        }
+        let Some(id) = inst.result_id else { continue };
+        let Some(val) = (match inst.operands.first() {
+            Some(Operand::LiteralBit32(v)) => Some(*v),
+            Some(Operand::LiteralBit64(v)) => u32::try_from(*v).ok(),
+            _ => None,
+        }) else {
+            continue;
+        };
+        const_u32_by_id.entry(id).or_insert(val);
+    }
 
     #[derive(Clone, Copy)]
     struct Plan {
@@ -1079,7 +1085,7 @@ fn rewrite_thread_local_scalar_byte_subslot_stores(
                 else {
                     continue;
                 };
-                let Some(offset_bytes) = const_u32(*offset) else {
+                let Some(&offset_bytes) = const_u32_by_id.get(offset) else {
                     continue;
                 };
                 let Some(base_ptr_ty) = result_type.get(base).copied() else {
@@ -1229,15 +1235,22 @@ fn rewrite_thread_local_scalar_byte_subslot_stores(
         crate::fxhash::HashSet::default();
     let mut store_plan: crate::fxhash::HashMap<(usize, usize, usize), Plan> =
         crate::fxhash::HashMap::default();
+    let mut dirty_blocks: crate::fxhash::HashSet<(usize, usize)> =
+        crate::fxhash::HashSet::default();
     for plan in plans {
         chain_sites.insert((plan.chain_fi, plan.chain_bi, plan.chain_ii));
         store_plan.insert((plan.store_fi, plan.store_bi, plan.store_ii), plan);
+        dirty_blocks.insert((plan.chain_fi, plan.chain_bi));
+        dirty_blocks.insert((plan.store_fi, plan.store_bi));
     }
 
     let mut changed = false;
     for (fi, function) in module.functions.iter_mut().enumerate() {
         for (bi, block) in function.blocks.iter_mut().enumerate() {
-            let old = block.instructions.clone();
+            if !dirty_blocks.contains(&(fi, bi)) {
+                continue;
+            }
+            let old = std::mem::take(&mut block.instructions);
             let mut out = Vec::with_capacity(old.len() + 16);
             for (ii, inst) in old.into_iter().enumerate() {
                 if chain_sites.contains(&(fi, bi, ii)) {
@@ -1412,64 +1425,88 @@ fn rewrite_thread_local_scalar_byte_subslot_stores(
     changed
 }
 
+type LoopMergeSnapshot =
+    crate::fxhash::HashMap<u32, crate::fxhash::HashMap<u32, crate::spirv_module::Instruction>>;
+
+fn fc_function_id(function: &crate::spirv_module::Function) -> Option<u32> {
+    function.def.as_ref().and_then(|def| def.result_id)
+}
+
+fn fc_block_id(block: &crate::spirv_module::Block) -> Option<u32> {
+    block.label.as_ref().and_then(|label| label.result_id)
+}
+
+fn fc_loop_merge(block: &crate::spirv_module::Block) -> Option<&crate::spirv_module::Instruction> {
+    let n = block.instructions.len();
+    if n >= 2 && block.instructions[n - 2].class.opcode == spirv::Op::LoopMerge {
+        Some(&block.instructions[n - 2])
+    } else {
+        None
+    }
+}
+
+fn snapshot_loop_merges(module: &crate::spirv_module::Module) -> LoopMergeSnapshot {
+    let mut out: LoopMergeSnapshot = crate::fxhash::HashMap::default();
+    for function in &module.functions {
+        let Some(fid) = fc_function_id(function) else {
+            continue;
+        };
+        let mut blocks = crate::fxhash::HashMap::default();
+        for block in &function.blocks {
+            let Some(id) = fc_block_id(block) else {
+                continue;
+            };
+            if let Some(merge) = fc_loop_merge(block) {
+                blocks.insert(id, merge.clone());
+            }
+        }
+        if !blocks.is_empty() {
+            out.insert(fid, blocks);
+        }
+    }
+    out
+}
+
+#[cfg(test)]
 fn restore_loop_merges_removed_by_fc_prune(
     before: &crate::spirv_module::Module,
     after: &mut crate::spirv_module::Module,
 ) {
-    use crate::fxhash::{HashMap, HashSet};
-    use crate::spirv_module::{Block, Function, Instruction, Operand};
+    let before_loop_merges = snapshot_loop_merges(before);
+    restore_loop_merges_from_snapshot(&before_loop_merges, after);
+}
+
+fn restore_loop_merges_from_snapshot(
+    before_loop_merges: &LoopMergeSnapshot,
+    after: &mut crate::spirv_module::Module,
+) {
+    use crate::fxhash::HashSet;
+    use crate::spirv_module::{Block, Instruction, Operand};
     use spirv::Op;
 
-    fn function_id(function: &Function) -> Option<u32> {
-        function.def.as_ref().and_then(|def| def.result_id)
+    if before_loop_merges.is_empty() {
+        return;
     }
-
-    fn block_id(block: &Block) -> Option<u32> {
-        block.label.as_ref().and_then(|label| label.result_id)
-    }
-
-    fn loop_merge(block: &Block) -> Option<&Instruction> {
-        let n = block.instructions.len();
-        if n >= 2 && block.instructions[n - 2].class.opcode == Op::LoopMerge {
-            Some(&block.instructions[n - 2])
-        } else {
-            None
-        }
-    }
-
-    let before_functions = before
-        .functions
-        .iter()
-        .filter_map(|function| function_id(function).map(|id| (id, function)))
-        .collect::<HashMap<_, _>>();
 
     for function in &mut after.functions {
-        let Some(fid) = function_id(function) else {
+        let Some(fid) = fc_function_id(function) else {
             continue;
         };
-        let Some(before_function) = before_functions.get(&fid) else {
+        let Some(before_blocks) = before_loop_merges.get(&fid) else {
             continue;
         };
-        let before_blocks = before_function
-            .blocks
-            .iter()
-            .filter_map(|block| block_id(block).map(|id| (id, block)))
-            .collect::<HashMap<_, _>>();
         let mut alive = function
             .blocks
             .iter()
-            .filter_map(block_id)
+            .filter_map(fc_block_id)
             .collect::<HashSet<_>>();
         let mut synthesized_merges = HashSet::default();
         for block in &mut function.blocks {
-            if loop_merge(block).is_some() {
+            if fc_loop_merge(block).is_some() {
                 continue;
             }
-            let Some(id) = block_id(block) else { continue };
-            let Some(before_block) = before_blocks.get(&id) else {
-                continue;
-            };
-            let Some(original_merge) = loop_merge(before_block).cloned() else {
+            let Some(id) = fc_block_id(block) else { continue };
+            let Some(original_merge) = before_blocks.get(&id).cloned() else {
                 continue;
             };
             let (Some(Operand::IdRef(merge)), Some(Operand::IdRef(cont))) = (
@@ -2900,5 +2937,164 @@ mod tests {
         };
         assert_eq!(val_of("MTL_FC_INIT_8"), 32);
         assert_eq!(val_of("MTL_FC_INIT_9"), 1);
+    }
+
+    #[test]
+    fn fc_index_parsers_match_reference() {
+        fn ref_fc_init_index(name: &str) -> Option<u32> {
+            let rest = name.split("MTL_FC_INIT_").nth(1)?;
+            let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+            digits.parse::<u32>().ok()
+        }
+        fn ref_fc_defined_index(name: &str) -> Option<u32> {
+            let rest = name.strip_prefix(FC_DEFINED_NAME_PREFIX)?;
+            let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+            digits.parse::<u32>().ok()
+        }
+
+        let init_cases = [
+            "",
+            "plain_global_name",
+            "MTL_FC_INIT_",
+            "MTL_FC_INIT_abc",
+            "MTL_FC_INIT_0_b",
+            "@_Z29MTL_uniform_buffer_base_index.MTL_FC_INIT_0_i",
+            "foo.MTL_FC_INIT_42_Dv4_f.bar",
+            "foo.MTL_FC_INIT_99999999999999999999",
+            "foo.MTL_FC_INIT_7_MTL_FC_INIT_9",
+            "MTL_FC_INIT_7MTL_FC_INIT_9",
+            "MTL_FC_INIT_MTL_FC_INIT_9",
+            "unicode_αβγ.MTL_FC_INIT_123_h",
+        ];
+        for case in init_cases {
+            assert_eq!(fc_init_index(case), ref_fc_init_index(case), "case: {case}");
+        }
+
+        let def_cases = [
+            "",
+            "__metal2vulkan.MTL_FC_DEFINED_",
+            "__metal2vulkan.MTL_FC_DEFINED_x",
+            "__metal2vulkan.MTL_FC_DEFINED_0",
+            "__metal2vulkan.MTL_FC_DEFINED_42_suffix",
+            "__metal2vulkan.MTL_FC_DEFINED_99999999999999999999",
+        ];
+        for case in def_cases {
+            assert_eq!(fc_defined_index(case), ref_fc_defined_index(case), "case: {case}");
+        }
+    }
+
+    #[test]
+    fn subslot_store_rewrite_and_loop_merge_snapshot_large_module() {
+        const NUM_CONSTS: u32 = 2_000;
+        const NUM_CHAINS: u32 = 400;
+        let mut next = 1u32;
+        let mut fresh = || {
+            let id = next;
+            next += 1;
+            id
+        };
+
+        let void_ty = fresh();
+        let fn_ty = fresh();
+        let u8_ty = fresh();
+        let u32_ty = fresh();
+        let ptr_fn_u8 = fresh();
+        let ptr_fn_u32 = fresh();
+        let var_id = fresh();
+        let val_u8 = fresh();
+        let entry_fn = fresh();
+        let entry_label = fresh();
+        let loop_hdr = fresh();
+        let loop_body = fresh();
+        let loop_cont = fresh();
+        let loop_merge = fresh();
+
+        let mut globals = vec![
+            Instruction::new(Op::TypeVoid, None, Some(void_ty), vec![]),
+            Instruction::new(Op::TypeFunction, None, Some(fn_ty), vec![Operand::IdRef(void_ty)]),
+            Instruction::new(Op::TypeInt, None, Some(u8_ty), vec![Operand::LiteralBit32(8), Operand::LiteralBit32(0)]),
+            Instruction::new(Op::TypeInt, None, Some(u32_ty), vec![Operand::LiteralBit32(32), Operand::LiteralBit32(0)]),
+            Instruction::new(Op::TypePointer, None, Some(ptr_fn_u8), vec![Operand::StorageClass(StorageClass::Function), Operand::IdRef(u8_ty)]),
+            Instruction::new(Op::TypePointer, None, Some(ptr_fn_u32), vec![Operand::StorageClass(StorageClass::Function), Operand::IdRef(u32_ty)]),
+            Instruction::new(Op::Constant, Some(u8_ty), Some(val_u8), vec![Operand::LiteralBit32(0x55)]),
+        ];
+        let mut offset_consts = Vec::with_capacity(NUM_CONSTS as usize);
+        for i in 0..NUM_CONSTS {
+            let cid = fresh();
+            globals.push(Instruction::new(
+                Op::Constant,
+                Some(u32_ty),
+                Some(cid),
+                vec![Operand::LiteralBit32(i % 4)],
+            ));
+            offset_consts.push(cid);
+        }
+
+        let mut entry_insts = vec![Instruction::new(
+            Op::Variable,
+            Some(ptr_fn_u32),
+            Some(var_id),
+            vec![Operand::StorageClass(StorageClass::Function)],
+        )];
+        for i in 0..NUM_CHAINS as usize {
+            let chain_id = fresh();
+            let offset_id = offset_consts[(offset_consts.len() - 1) - (i % 64)];
+            entry_insts.push(Instruction::new(
+                Op::PtrAccessChain,
+                Some(ptr_fn_u8),
+                Some(chain_id),
+                vec![Operand::IdRef(var_id), Operand::IdRef(offset_id)],
+            ));
+            entry_insts.push(Instruction::new(
+                Op::Store,
+                None,
+                None,
+                vec![Operand::IdRef(chain_id), Operand::IdRef(val_u8)],
+            ));
+        }
+        entry_insts.push(Instruction::new(Op::Branch, None, None, vec![Operand::IdRef(loop_hdr)]));
+
+        let mut module = Module::new();
+        let mut header = ModuleHeader::new(next);
+        header.set_version(1, 4);
+        module.header = Some(header);
+        module.types_global_values = globals;
+        module.functions.push(Function {
+            def: Some(Instruction::new(
+                Op::Function,
+                Some(void_ty),
+                Some(entry_fn),
+                vec![Operand::FunctionControl(FunctionControl::NONE), Operand::IdRef(fn_ty)],
+            )),
+            end: Some(Instruction::new(Op::FunctionEnd, None, None, vec![])),
+            parameters: vec![],
+            blocks: vec![
+                Block { label: Some(Instruction::new(Op::Label, None, Some(entry_label), vec![])), instructions: entry_insts },
+                Block {
+                    label: Some(Instruction::new(Op::Label, None, Some(loop_hdr), vec![])),
+                    instructions: vec![
+                        Instruction::new(Op::LoopMerge, None, None, vec![Operand::IdRef(loop_merge), Operand::IdRef(loop_cont), Operand::LiteralBit32(0)]),
+                        Instruction::new(Op::Branch, None, None, vec![Operand::IdRef(loop_body)]),
+                    ],
+                },
+                Block { label: Some(Instruction::new(Op::Label, None, Some(loop_body), vec![])), instructions: vec![Instruction::new(Op::Branch, None, None, vec![Operand::IdRef(loop_cont)])] },
+                Block { label: Some(Instruction::new(Op::Label, None, Some(loop_cont), vec![])), instructions: vec![Instruction::new(Op::Branch, None, None, vec![Operand::IdRef(loop_hdr)])] },
+                Block { label: Some(Instruction::new(Op::Label, None, Some(loop_merge), vec![])), instructions: vec![Instruction::new(Op::Return, None, None, vec![])] },
+            ],
+        });
+
+        let snap = snapshot_loop_merges(&module);
+        assert_eq!(snap.len(), 1);
+        assert_eq!(snap[&entry_fn].len(), 1);
+
+        let changed = rewrite_thread_local_scalar_byte_subslot_stores(&mut module);
+        assert!(changed);
+        assert!(
+            module.functions[0].blocks[0]
+                .instructions
+                .iter()
+                .all(|inst| inst.class.opcode != Op::PtrAccessChain),
+            "every eligible byte subslot store chain should be rewritten"
+        );
     }
 }
