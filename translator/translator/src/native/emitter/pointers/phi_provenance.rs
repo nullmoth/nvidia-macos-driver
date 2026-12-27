@@ -675,12 +675,65 @@ impl Emitter {
         Ok(())
     }
 
+    pub(in crate::native::emitter) fn track_raw_pointer_phi_nullness(
+        &mut self,
+        name: &str,
+        incoming: &[(LlValue, String)],
+        result_ty: &LlType,
+        instructions: &mut Vec<Instruction>,
+    ) -> Result<(), String> {
+        if !matches!(result_ty, LlType::Ptr(_)) {
+            return Ok(());
+        }
+        if self.pointer_nullness.contains_key(name) {
+            return self.emit_pointer_nullness_phi(name, incoming, result_ty, instructions);
+        }
+        let false_id = self.const_bool(false)?;
+        let mut needs_phi = false;
+        for (value, _) in incoming {
+            let mut visiting = HashSet::default();
+            visiting.insert(name.to_string());
+            match self.resolve_pointer_nullness_inner(value, &mut visiting)? {
+                Some(Some(id)) if id == false_id => {}
+                Some(None) => {}
+                _ => {
+                    needs_phi = true;
+                    break;
+                }
+            }
+        }
+        if needs_phi {
+            self.emit_pointer_nullness_phi(name, incoming, result_ty, instructions)
+        } else {
+            self.record_pointer_nullness(name.to_string(), false_id);
+            Ok(())
+        }
+    }
+
     pub(in crate::native::emitter) fn pointer_nullness_phi_value_id(
         &mut self,
         value: &LlValue,
     ) -> Result<Word, String> {
+        self.pointer_nullness_phi_value_id_inner(value, &mut HashSet::default())
+    }
+
+    fn pointer_nullness_phi_value_id_inner(
+        &mut self,
+        value: &LlValue,
+        visiting: &mut HashSet<String>,
+    ) -> Result<Word, String> {
         match value {
             LlValue::Zero => self.const_bool(true),
+            LlValue::Gep(gep) => {
+                if matches!(gep.base.value, LlValue::Zero) {
+                    return self.const_bool(
+                        gep.indices
+                            .iter()
+                            .all(|idx| const_index(Some(idx)) == Some(0)),
+                    );
+                }
+                self.pointer_nullness_phi_value_id_inner(&gep.base.value, visiting)
+            }
             LlValue::Local(name) => {
                 if let Some(id) = self.pointer_nullness.get(name).copied() {
                     return Ok(id);
@@ -695,21 +748,236 @@ impl Emitter {
                     self.pointer_nullness.insert(name.clone(), id);
                     return Ok(id);
                 }
-                self.const_bool(false)
+                if !visiting.insert(name.clone()) {
+                    return self.const_bool(false);
+                }
+                let resolved = if let Some(source) = self.bda_forward_sources.get(name).cloned() {
+                    self.pointer_nullness_phi_value_id_inner(&source.value, visiting)?
+                } else if let Some(gep) = self.forward_geps.get(name).cloned() {
+                    if gep
+                        .indices
+                        .iter()
+                        .all(|idx| const_index(Some(idx)) == Some(0))
+                    {
+                        self.pointer_nullness_phi_value_id_inner(&gep.base.value, visiting)?
+                    } else {
+                        self.const_bool(false)?
+                    }
+                } else if let Some(raw) = self.raw_offsets.get(name).cloned() {
+                    if raw.const_off == 0 && raw.dyn_terms.is_empty() && raw.root != *name {
+                        self.pointer_nullness_phi_value_id_inner(
+                            &LlValue::Local(raw.root),
+                            visiting,
+                        )?
+                    } else {
+                        self.const_bool(false)?
+                    }
+                } else {
+                    self.const_bool(false)?
+                };
+                visiting.remove(name);
+                Ok(resolved)
             }
             _ => self.const_bool(false),
         }
     }
 
+    /// Resolves tracked or provably invariant nullness for a pointer value without
+    /// assuming dynamic/untracked pointers are non-null.
+    pub(in crate::native::emitter) fn resolve_pointer_nullness(
+        &mut self,
+        value: &LlValue,
+    ) -> Result<Option<Word>, String> {
+        let resolved = self
+            .resolve_pointer_nullness_inner(value, &mut HashSet::default())?
+            .flatten();
+        if let (LlValue::Local(name), Some(id)) = (value, resolved) {
+            self.pointer_nullness.entry(name.clone()).or_insert(id);
+        }
+        Ok(resolved)
+    }
+
+    // Returns `Some(Some(id))` for an exact nullness Word, `Some(None)` for a
+    // back-edge cycle to an active ancestor, and `None` when nullness is unknown
+    // or dynamically mixed across paths.
+    fn resolve_pointer_nullness_inner(
+        &mut self,
+        value: &LlValue,
+        visiting: &mut HashSet<String>,
+    ) -> Result<Option<Option<Word>>, String> {
+        match value {
+            LlValue::Zero => Ok(Some(Some(self.const_bool(true)?))),
+            LlValue::Global(_) => Ok(Some(Some(self.const_bool(false)?))),
+            LlValue::Gep(gep) => self.resolve_gep_nullness(gep, visiting),
+            LlValue::Local(name) => {
+                if let Some(id) = self.pointer_nullness.get(name).copied() {
+                    return Ok(Some(Some(id)));
+                }
+                if !visiting.insert(name.clone()) {
+                    return Ok(Some(None));
+                }
+                let result = self.resolve_local_pointer_nullness(name, visiting);
+                visiting.remove(name);
+                result
+            }
+            _ => Ok(None),
+        }
+    }
+
+    fn resolve_gep_nullness(
+        &mut self,
+        gep: &LlGep,
+        visiting: &mut HashSet<String>,
+    ) -> Result<Option<Option<Word>>, String> {
+        if matches!(gep.base.value, LlValue::Zero) {
+            if gep
+                .indices
+                .iter()
+                .all(|idx| const_index(Some(idx)) == Some(0))
+            {
+                return Ok(Some(Some(self.const_bool(true)?)));
+            }
+            if gep
+                .indices
+                .iter()
+                .any(|idx| const_index(Some(idx)).is_some_and(|v| v != 0))
+            {
+                return Ok(Some(Some(self.const_bool(false)?)));
+            }
+            return Ok(None);
+        }
+        self.resolve_pointer_nullness_inner(&gep.base.value, visiting)
+    }
+
+    fn resolve_local_pointer_nullness(
+        &mut self,
+        name: &str,
+        visiting: &mut HashSet<String>,
+    ) -> Result<Option<Option<Word>>, String> {
+        if let Some(source) = self.bda_forward_sources.get(name).cloned() {
+            return self.resolve_pointer_nullness_inner(&source.value, visiting);
+        }
+        if let Some(incoming) = self.tir_phi_incomings.get(name).cloned() {
+            let mut common: Option<Word> = None;
+            let mut saw_cycle = false;
+            for (arm_value, _) in &incoming {
+                match self.resolve_pointer_nullness_inner(arm_value, visiting)? {
+                    Some(Some(id)) => match common {
+                        Some(existing) if existing != id => return Ok(None),
+                        None => common = Some(id),
+                        _ => {}
+                    },
+                    Some(None) => saw_cycle = true,
+                    None => return Ok(None),
+                }
+            }
+            return match common {
+                Some(id) if !saw_cycle => Ok(Some(Some(id))),
+                Some(id) if id == self.const_bool(false)? => Ok(Some(Some(id))),
+                None if saw_cycle => Ok(Some(None)),
+                _ => Ok(None),
+            };
+        }
+        let select_arms = self
+            .selected_pointers
+            .get(name)
+            .map(|sp| (sp.true_value.clone(), sp.false_value.clone()))
+            .or_else(|| {
+                self.forward_pointer_selects
+                    .get(name)
+                    .map(|(t, f)| (t.value.clone(), f.value.clone()))
+            });
+        if let Some((true_value, false_value)) = select_arms {
+            let true_res = self.resolve_pointer_nullness_inner(&true_value, visiting)?;
+            let false_res = self.resolve_pointer_nullness_inner(&false_value, visiting)?;
+            return match (true_res, false_res) {
+                (Some(Some(a)), Some(Some(b))) if a == b => Ok(Some(Some(a))),
+                (Some(Some(a)), Some(None)) | (Some(None), Some(Some(a)))
+                    if a == self.const_bool(false)? =>
+                {
+                    Ok(Some(Some(a)))
+                }
+                (Some(None), Some(None)) => Ok(Some(None)),
+                _ => Ok(None),
+            };
+        }
+        if let Some(gep) = self.forward_geps.get(name).cloned() {
+            return self.resolve_gep_nullness(&gep, visiting);
+        }
+        if let Some(raw) = self.raw_offsets.get(name).cloned() {
+            if raw.root != name {
+                let resolved = self.resolve_pointer_nullness_inner(
+                    &LlValue::Local(raw.root.clone()),
+                    visiting,
+                )?;
+                if resolved.is_some() {
+                    return Ok(resolved);
+                }
+            }
+            if raw.device_addr_base.is_none()
+                && (self.data_buffer_params.contains(&raw.root)
+                    || self.direct_param_indices.contains_key(&raw.root))
+            {
+                return Ok(Some(Some(self.const_bool(false)?)));
+            }
+            if raw.device_addr_base.is_some() {
+                return Ok(None);
+            }
+        }
+        if let Some(provenance) = self.gep_provenance.get(name).cloned() {
+            if let Some(root_name) = self
+                .values
+                .iter()
+                .find_map(|(candidate, (id, _))| (*id == provenance.root).then(|| candidate.clone()))
+            {
+                if root_name != name {
+                    let resolved = self.resolve_pointer_nullness_inner(
+                        &LlValue::Local(root_name),
+                        visiting,
+                    )?;
+                    if resolved.is_some() {
+                        return Ok(resolved);
+                    }
+                }
+            }
+            if self.is_module_variable_root(provenance.root) {
+                return Ok(Some(Some(self.const_bool(false)?)));
+            }
+        }
+        if self.data_buffer_params.contains(name) || self.direct_param_indices.contains_key(name) {
+            return Ok(Some(Some(self.const_bool(false)?)));
+        }
+        if let Some(id) = self.values.get(name).map(|(id, _)| *id) {
+            if self.is_module_variable_root(id) {
+                return Ok(Some(Some(self.const_bool(false)?)));
+            }
+        }
+        Ok(None)
+    }
+
+    fn is_module_variable_root(&self, root: Word) -> bool {
+        self.global_values.values().any(|(id, _)| *id == root)
+            || self
+                .module
+                .types_global_values
+                .iter()
+                .any(|inst| inst.class.opcode == Op::Variable && inst.result_id == Some(root))
+    }
+
     pub(in crate::native::emitter) fn pointer_nullness_for_compare(
-        &self,
+        &mut self,
         value: &LlValue,
     ) -> Result<Word, String> {
         match value {
             LlValue::Zero => Err("native emitter: degenerate null pointer comparison".to_string()),
-            LlValue::Local(name) => self.pointer_nullness.get(name).copied().ok_or_else(|| {
+            LlValue::Local(name) => self.resolve_pointer_nullness(value)?.ok_or_else(|| {
                 format!("native emitter: pointer nullness is not tracked for {name}")
             }),
+            LlValue::Global(_) | LlValue::Gep(_) => self
+                .resolve_pointer_nullness(value)?
+                .ok_or_else(|| {
+                    "native emitter: pointer nullness comparison requires SSA value".to_string()
+                }),
             _ => Err("native emitter: pointer nullness comparison requires SSA value".to_string()),
         }
     }
