@@ -166,12 +166,46 @@ impl Emitter {
                     cond_id,
                     instructions,
                 )?;
-                if let Some(provenance) = pointer_provenance.clone() {
-                    self.gep_provenance.insert(name.clone(), provenance);
-                    if let Some(meta) = pointer_meta {
-                        self.record_pointer_meta(name.clone(), meta);
-                    }
+                if let Some(provenance) = pointer_provenance.as_ref() {
+                    let storage = pointer_meta
+                        .as_ref()
+                        .map_or_else(|| llvm_pointer_storage(addrspace), |meta| Ok(meta.storage))?;
+                    let pointee = match pointer_meta.as_ref().and_then(|meta| meta.pointee.clone()) {
+                        Some(pointee) => pointee,
+                        None => {
+                            let pointee = gep_pointee(&provenance.source_ty, &provenance.indices)?;
+                            if matches!(storage, StorageClass::Function | StorageClass::Private) {
+                                function_storage_local_type(&pointee)
+                            } else {
+                                pointee
+                            }
+                        }
+                    };
+                    self.emit_provenance_pointer_select(
+                        &name,
+                        &result_ty,
+                        storage,
+                        &pointee,
+                        provenance,
+                        instructions,
+                    )?;
                     return Ok(());
+                }
+                let arm_is_unmodeled = |value: &LlValue| match value {
+                    LlValue::Local(local) => {
+                        self.unmodeled_pointers.contains(local)
+                            || self.forward_gep_base_is_unmodeled(local)
+                    }
+                    _ => false,
+                };
+                if pointer_meta.as_ref().is_some_and(|meta| {
+                    matches!(meta.storage, StorageClass::Function)
+                }) && !arm_is_unmodeled(&true_value.value)
+                    && !arm_is_unmodeled(&false_value.value)
+                {
+                    return Err(format!(
+                        "native emitter: unsupported local pointer select {name}"
+                    ));
                 }
                 self.define_unmodeled_byte_pointer_value(&name, addrspace)?;
                 return Ok(());
@@ -196,30 +230,21 @@ impl Emitter {
                 instructions,
             )?;
             if let (
-                Some(
-                    meta @ PointerMeta {
-                        storage,
-                        pointee: Some(pointee),
-                    },
-                ),
+                Some(PointerMeta {
+                    storage,
+                    pointee: Some(pointee),
+                }),
                 Some(provenance),
             ) = (pointer_meta.as_ref(), pointer_provenance.as_ref())
             {
-                let result_type = self.ptr_type_id(*storage, pointee)?;
-                let result = self.result_id(&name, &result_ty)?;
-                let op = pointer_arithmetic_access_chain_op_for_storage(
+                self.emit_provenance_pointer_select(
+                    &name,
+                    &result_ty,
                     *storage,
-                    provenance.root_is_indexed_container,
                     pointee,
-                    &provenance.indices,
-                );
-                let mut operands = vec![Operand::IdRef(provenance.root)];
-                for index in gep_spirv_indices(&provenance.indices)? {
-                    operands.push(Operand::IdRef(self.value_id(&index.value, &index.ty)?));
-                }
-                instructions.push(Self::inst(op, Some(result_type), Some(result), operands));
-                self.record_pointer_meta(name.clone(), meta.clone());
-                self.gep_provenance.insert(name, provenance.clone());
+                    provenance,
+                    instructions,
+                )?;
                 return Ok(());
             }
         }
@@ -280,6 +305,44 @@ impl Emitter {
                 ),
             );
         }
+        Ok(())
+    }
+
+    fn emit_provenance_pointer_select(
+        &mut self,
+        name: &str,
+        result_ty: &LlType,
+        storage: StorageClass,
+        pointee: &LlType,
+        provenance: &GepProvenance,
+        instructions: &mut Vec<Instruction>,
+    ) -> Result<(), String> {
+        let result_type = self.ptr_type_id(storage, pointee)?;
+        let result = self.result_id(name, result_ty)?;
+        let access_indices = gep_spirv_indices(&provenance.indices)?;
+        let op = if access_indices.is_empty() {
+            Op::CopyObject
+        } else {
+            pointer_arithmetic_access_chain_op_for_storage(
+                storage,
+                provenance.root_is_indexed_container,
+                pointee,
+                &provenance.indices,
+            )
+        };
+        let mut operands = vec![Operand::IdRef(provenance.root)];
+        for index in access_indices {
+            operands.push(Operand::IdRef(self.value_id(&index.value, &index.ty)?));
+        }
+        instructions.push(Self::inst(op, Some(result_type), Some(result), operands));
+        self.record_pointer_meta(
+            name.to_string(),
+            PointerMeta {
+                storage,
+                pointee: Some(pointee.clone()),
+            },
+        );
+        self.gep_provenance.insert(name.to_string(), provenance.clone());
         Ok(())
     }
 

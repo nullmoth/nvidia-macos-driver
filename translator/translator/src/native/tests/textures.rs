@@ -8856,3 +8856,227 @@ fn native_null_resource_id_reads_the_typed_dummy_slot_only_when_the_plugin_reser
     }
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn native_fragment_branch_chain_three_textures_with_local_alloca_preserves_samples_and_fallback() {
+    let ll = r#"
+target triple = "spirv-unknown-vulkan1.2"
+%LocalState = type { [4 x <4 x float>], <4 x float> }
+
+@__air_sampler_state = internal addrspace(2) constant i64 -9188470239253757879, align 8
+
+define <4 x float> @frag(<4 x float> %position, <2 x float> %coord, i32 %vp, ptr addrspace(1) %t0, ptr addrspace(1) %t1, ptr addrspace(1) %t2) {
+entry:
+  %state = alloca %LocalState, align 16
+  %slot0 = getelementptr inbounds %LocalState, ptr %state, i64 0, i32 0, i64 0
+  %slot1 = getelementptr inbounds %LocalState, ptr %state, i64 0, i32 0, i64 1
+  %slot2 = getelementptr inbounds %LocalState, ptr %state, i64 0, i32 0, i64 2
+  %out_ptr = getelementptr inbounds %LocalState, ptr %state, i64 0, i32 1
+  store <4 x float> zeroinitializer, ptr %out_ptr, align 16
+  %is0 = icmp eq i32 %vp, 0
+  br i1 %is0, label %arm0, label %check1
+
+arm0:
+  %s0 = tail call { <4 x float>, i8 } @air.sample_texture_2d.v4f32(ptr addrspace(1) %t0, ptr addrspace(2) @__air_sampler_state, <2 x float> %coord, i1 true, <2 x i32> zeroinitializer, i1 false, float 0.000000e+00, float 0.000000e+00, i32 0)
+  %c0 = extractvalue { <4 x float>, i8 } %s0, 0
+  store <4 x float> %c0, ptr %slot0, align 16
+  %v0 = load <4 x float>, ptr %slot0, align 16
+  store <4 x float> %v0, ptr %out_ptr, align 16
+  br label %done
+
+check1:
+  %is1 = icmp eq i32 %vp, 1
+  br i1 %is1, label %arm1, label %check2
+
+arm1:
+  %s1 = tail call { <4 x float>, i8 } @air.sample_texture_2d.v4f32(ptr addrspace(1) %t1, ptr addrspace(2) @__air_sampler_state, <2 x float> %coord, i1 true, <2 x i32> zeroinitializer, i1 false, float 0.000000e+00, float 0.000000e+00, i32 0)
+  %c1 = extractvalue { <4 x float>, i8 } %s1, 0
+  store <4 x float> %c1, ptr %slot1, align 16
+  br label %merge12
+
+check2:
+  %is2 = icmp eq i32 %vp, 2
+  br i1 %is2, label %arm2, label %fallback
+
+arm2:
+  %s2 = tail call { <4 x float>, i8 } @air.sample_texture_2d.v4f32(ptr addrspace(1) %t2, ptr addrspace(2) @__air_sampler_state, <2 x float> %coord, i1 true, <2 x i32> zeroinitializer, i1 false, float 0.000000e+00, float 0.000000e+00, i32 0)
+  %c2 = extractvalue { <4 x float>, i8 } %s2, 0
+  store <4 x float> %c2, ptr %slot2, align 16
+  br label %merge12
+
+merge12:
+  %sel_slot = select i1 %is1, ptr %slot1, ptr %slot2
+  %v12 = load <4 x float>, ptr %sel_slot, align 16
+  store <4 x float> %v12, ptr %out_ptr, align 16
+  br label %done
+
+fallback:
+  store <4 x float> <float 0.000000e+00, float 0.000000e+00, float 1.000000e+00, float 1.000000e+00>, ptr %out_ptr, align 16
+  br label %done
+
+done:
+  %final_color = load <4 x float>, ptr %out_ptr, align 16
+  ret <4 x float> %final_color
+}
+
+declare { <4 x float>, i8 } @air.sample_texture_2d.v4f32(ptr addrspace(1), ptr addrspace(2), <2 x float>, i1, <2 x i32>, i1, float, float, i32)
+
+!air.fragment = !{!0}
+!air.sampler_states = !{!10}
+!0 = !{ptr @frag, !1, !3}
+!1 = !{!2}
+!2 = !{!"air.render_target", i32 0, i32 0, !"air.arg_type_name", !"float4"}
+!3 = !{!4, !5, !6, !7, !8, !9}
+!4 = !{i32 0, !"air.position", !"air.center", !"air.arg_type_name", !"float4", !"air.arg_name", !"position"}
+!5 = !{i32 1, !"air.fragment_input", !"generated(coord)", !"air.center", !"air.perspective", !"air.arg_type_name", !"float2", !"air.arg_name", !"coord"}
+!6 = !{i32 2, !"air.fragment_input", !"generated(vp)", !"air.flat", !"air.arg_type_name", !"int", !"air.arg_name", !"vp"}
+!7 = !{i32 3, !"air.texture", !"air.location_index", i32 0, i32 1, !"air.sample", !"air.arg_type_name", !"texture2d<float, sample>", !"air.arg_name", !"t0"}
+!8 = !{i32 4, !"air.texture", !"air.location_index", i32 1, i32 1, !"air.sample", !"air.arg_type_name", !"texture2d<float, sample>", !"air.arg_name", !"t1"}
+!9 = !{i32 5, !"air.texture", !"air.location_index", i32 2, i32 1, !"air.sample", !"air.arg_type_name", !"texture2d<float, sample>", !"air.arg_name", !"t2"}
+!10 = !{!"air.sampler_state", ptr addrspace(2) @__air_sampler_state}
+"#;
+    let tmp = std::env::temp_dir().join(format!(
+        "metal2vulkan_fragment_branch_chain_three_textures_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::create_dir_all(&tmp);
+    let spv = crate::translate_sanitized_native(ll, Stage::Fragment, &tmp).expect("translate");
+    let asm = disassemble(&spv).expect("disassemble");
+    assert!(
+        asm.matches("OpImageSampleImplicitLod").count()
+            + asm.matches("OpImageSampleExplicitLod").count()
+            >= 3,
+        "all three branch-chain texture samples must survive translation:\n{asm}"
+    );
+    assert!(
+        asm.contains("OpSelect"),
+        "multi-index local pointer select must lower to OpSelect + access chain:\n{asm}"
+    );
+    assert!(
+        !asm.contains("OpCopyObject"),
+        "local pointer select must not collapse to an unmodeled null copy:\n{asm}"
+    );
+    let has_fallback_one = asm.lines().any(|line| {
+        let mut tokens = line.split_whitespace();
+        matches!(
+            (tokens.next(), tokens.next(), tokens.next(), tokens.next(), tokens.next()),
+            (Some(_), Some("="), Some("OpConstant"), Some(_), Some("1"))
+        )
+    });
+    assert!(
+        has_fallback_one,
+        "fallback arm constant vec4(0, 0, 1, 1) must not collapse to zero:\n{asm}"
+    );
+    tools::spirv_val_bytes(&spv, &tmp).expect("spirv-val");
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn native_fragment_branch_chain_three_textures_with_downstream_pointer_phi_preserves_fallback() {
+    let ll = r#"
+target triple = "spirv-unknown-vulkan1.2"
+%LocalState = type { [4 x <4 x float>], <4 x float> }
+
+@__air_sampler_state = internal addrspace(2) constant i64 -9188470239253757879, align 8
+
+define <4 x float> @frag(<4 x float> %position, <2 x float> %coord, i32 %vp, ptr addrspace(1) %t0, ptr addrspace(1) %t1, ptr addrspace(1) %t2) {
+entry:
+  %state = alloca %LocalState, align 16
+  %slot0 = getelementptr inbounds %LocalState, ptr %state, i64 0, i32 0, i64 0
+  %slot1 = getelementptr inbounds %LocalState, ptr %state, i64 0, i32 0, i64 1
+  %slot2 = getelementptr inbounds %LocalState, ptr %state, i64 0, i32 0, i64 2
+  %slot3 = getelementptr inbounds %LocalState, ptr %state, i64 0, i32 0, i64 3
+  %is0 = icmp eq i32 %vp, 0
+  br i1 %is0, label %arm0, label %check1
+
+arm0:
+  %s0 = tail call { <4 x float>, i8 } @air.sample_texture_2d.v4f32(ptr addrspace(1) %t0, ptr addrspace(2) @__air_sampler_state, <2 x float> %coord, i1 true, <2 x i32> zeroinitializer, i1 false, float 0.000000e+00, float 0.000000e+00, i32 0)
+  %c0 = extractvalue { <4 x float>, i8 } %s0, 0
+  store <4 x float> %c0, ptr %slot0, align 16
+  br label %done
+
+check1:
+  %is1 = icmp eq i32 %vp, 1
+  br i1 %is1, label %arm1, label %check2
+
+arm1:
+  %s1 = tail call { <4 x float>, i8 } @air.sample_texture_2d.v4f32(ptr addrspace(1) %t1, ptr addrspace(2) @__air_sampler_state, <2 x float> %coord, i1 true, <2 x i32> zeroinitializer, i1 false, float 0.000000e+00, float 0.000000e+00, i32 0)
+  %c1 = extractvalue { <4 x float>, i8 } %s1, 0
+  store <4 x float> %c1, ptr %slot1, align 16
+  br label %merge12
+
+check2:
+  %is2 = icmp eq i32 %vp, 2
+  br i1 %is2, label %arm2, label %fallback
+
+arm2:
+  %s2 = tail call { <4 x float>, i8 } @air.sample_texture_2d.v4f32(ptr addrspace(1) %t2, ptr addrspace(2) @__air_sampler_state, <2 x float> %coord, i1 true, <2 x i32> zeroinitializer, i1 false, float 0.000000e+00, float 0.000000e+00, i32 0)
+  %c2 = extractvalue { <4 x float>, i8 } %s2, 0
+  store <4 x float> %c2, ptr %slot2, align 16
+  br label %merge12
+
+merge12:
+  %sel_slot = select i1 %is1, ptr %slot1, ptr %slot2
+  br label %done
+
+fallback:
+  store <4 x float> <float 0.000000e+00, float 0.000000e+00, float 1.000000e+00, float 1.000000e+00>, ptr %slot3, align 16
+  br label %done
+
+done:
+  %final_ptr = phi ptr [ %slot0, %arm0 ], [ %sel_slot, %merge12 ], [ %slot3, %fallback ]
+  %final_color = load <4 x float>, ptr %final_ptr, align 16
+  ret <4 x float> %final_color
+}
+
+declare { <4 x float>, i8 } @air.sample_texture_2d.v4f32(ptr addrspace(1), ptr addrspace(2), <2 x float>, i1, <2 x i32>, i1, float, float, i32)
+
+!air.fragment = !{!0}
+!air.sampler_states = !{!10}
+!0 = !{ptr @frag, !1, !3}
+!1 = !{!2}
+!2 = !{!"air.render_target", i32 0, i32 0, !"air.arg_type_name", !"float4"}
+!3 = !{!4, !5, !6, !7, !8, !9}
+!4 = !{i32 0, !"air.position", !"air.center", !"air.arg_type_name", !"float4", !"air.arg_name", !"position"}
+!5 = !{i32 1, !"air.fragment_input", !"generated(coord)", !"air.center", !"air.perspective", !"air.arg_type_name", !"float2", !"air.arg_name", !"coord"}
+!6 = !{i32 2, !"air.fragment_input", !"generated(vp)", !"air.flat", !"air.arg_type_name", !"int", !"air.arg_name", !"vp"}
+!7 = !{i32 3, !"air.texture", !"air.location_index", i32 0, i32 1, !"air.sample", !"air.arg_type_name", !"texture2d<float, sample>", !"air.arg_name", !"t0"}
+!8 = !{i32 4, !"air.texture", !"air.location_index", i32 1, i32 1, !"air.sample", !"air.arg_type_name", !"texture2d<float, sample>", !"air.arg_name", !"t1"}
+!9 = !{i32 5, !"air.texture", !"air.location_index", i32 2, i32 1, !"air.sample", !"air.arg_type_name", !"texture2d<float, sample>", !"air.arg_name", !"t2"}
+!10 = !{!"air.sampler_state", ptr addrspace(2) @__air_sampler_state}
+"#;
+    let tmp = std::env::temp_dir().join(format!(
+        "metal2vulkan_fragment_branch_chain_downstream_phi_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::create_dir_all(&tmp);
+    let spv = crate::translate_sanitized_native(ll, Stage::Fragment, &tmp).expect("translate");
+    let asm = disassemble(&spv).expect("disassemble");
+    assert!(
+        asm.matches("OpImageSampleImplicitLod").count()
+            + asm.matches("OpImageSampleExplicitLod").count()
+            >= 3,
+        "all three branch-chain texture samples must survive translation:\n{asm}"
+    );
+    assert!(
+        asm.contains("OpSelect") && asm.contains("OpPhi"),
+        "selected local slot and downstream pointer phi must lower through index select/phi:\n{asm}"
+    );
+    assert!(
+        !asm.contains("OpCopyObject"),
+        "downstream pointer phi must not collapse to an unmodeled null copy:\n{asm}"
+    );
+    let has_fallback_one = asm.lines().any(|line| {
+        let mut tokens = line.split_whitespace();
+        matches!(
+            (tokens.next(), tokens.next(), tokens.next(), tokens.next(), tokens.next()),
+            (Some(_), Some("="), Some("OpConstant"), Some(_), Some("1"))
+        )
+    });
+    assert!(
+        has_fallback_one,
+        "fallback arm constant vec4(0, 0, 1, 1) must not collapse to zero:\n{asm}"
+    );
+    tools::spirv_val_bytes(&spv, &tmp).expect("spirv-val");
+    let _ = std::fs::remove_dir_all(&tmp);
+}

@@ -733,10 +733,18 @@ fn try_inline(
                         })
                         .then_some(selected)
                 });
+                let caller_entry_label = parse_def_header(&f.header)
+                    .and_then(|sig| implicit_entry_block_id(&sig.params, &f.body));
                 let new_body = if targets.is_some() && selected_pointer.is_none() {
                     f.body
                 } else {
-                    inline_body_to_fixpoint(f.body, &internal, &mut counter, selected_pointer)?
+                    inline_body_to_fixpoint(
+                        f.body,
+                        &internal,
+                        &mut counter,
+                        selected_pointer,
+                        caller_entry_label.as_deref(),
+                    )?
                 };
                 out_items.push(Item::Func(FuncBlock {
                     header: f.header,
@@ -1015,13 +1023,21 @@ fn inline_body_to_fixpoint(
     internal: &HashMap<String, (DefSig, Vec<String>)>,
     counter: &mut usize,
     selected_pointer: Option<&str>,
+    caller_entry_label: Option<&str>,
 ) -> Option<Vec<String>> {
     let mut budget = 100_000usize;
     loop {
         let Some(idx) = find_inlinable_call(&body, internal, selected_pointer) else {
             return Some(body);
         };
-        body = inline_one(body, idx, internal, counter, selected_pointer.is_some())?;
+        body = inline_one(
+            body,
+            idx,
+            internal,
+            counter,
+            selected_pointer.is_some(),
+            caller_entry_label,
+        )?;
         budget -= 1;
         if budget == 0 {
             return None;
@@ -1053,6 +1069,7 @@ fn inline_one(
     internal: &HashMap<String, (DefSig, Vec<String>)>,
     counter: &mut usize,
     preserve_caller_cfg: bool,
+    caller_entry_label: Option<&str>,
 ) -> Option<Vec<String>> {
     let call = parse_call(&body[idx])?;
     let (sig, callee_body) = internal.get(&call.callee)?;
@@ -1144,7 +1161,8 @@ fn inline_one(
         renamed.push(rename_line(line, &value_map, &label_map));
     }
 
-    let bcall_label = enclosing_block_label(&body[..idx]);
+    let bcall_label = enclosing_block_label(&body[..idx])
+        .or_else(|| caller_entry_label.map(str::to_string));
     // The call's block ends in the continuation block now, so every edge it had leaves from there: phis naming it as a
     // predecessor are relabelled wherever they are, including loop headers above the call (a loop whose body was a
     // call kept its back-edge value under the old label, the emitter dropped it, and the loop never advanced: Blender
@@ -2236,11 +2254,16 @@ fn fold_switches_to_branches_in(f: &mut FuncBlock) -> bool {
         // so their entries for the switch block are renamed. MPS's depthwise convolution (Geekbench) inlines a switch
         // whose case 7 falls through into case 8 and whose default merges with a phi; left a switch, the structurizer
         // found no merge for it.
+        let params = parse_def_header(&f.header).map(|s| s.params).unwrap_or_default();
         let switch_block = f.body[..i]
             .iter()
             .rev()
             .find_map(|l| block_label_id(l).map(str::to_string))
-            .or_else(|| (!f.body[..i].iter().any(|l| block_label_id(l).is_some())).then(|| "entry".to_string()));
+            .or_else(|| {
+                (!f.body[..i].iter().any(|l| block_label_id(l).is_some())).then(|| {
+                    implicit_entry_block_id(&params, &f.body).unwrap_or_else(|| "entry".to_string())
+                })
+            });
         let default_phi_edge = groups.len() > 1 && target_has_phi(&f.body, &default);
         if default_phi_edge && switch_block.is_none() {
             i = end + 1;
@@ -2430,7 +2453,7 @@ fn split_sampler_phi_samples_in(f: &mut FuncBlock) -> bool {
                 && after.is_some_and(|a| a.starts_with(',') || a.starts_with(')'))
         };
         if incoming.is_empty()
-            || !(2..=8).contains(&samplers.len())
+            || !(2..=16).contains(&samplers.len())
             || samplers.iter().any(|v| !(v.starts_with('@') || dominating.contains(v)))
             || uses.is_empty()
             || !uses.iter().all(|&j| use_ok(j))
@@ -3320,5 +3343,99 @@ mod builder_forward_tests {
     fn a_module_without_aggregates_is_borrowed() {
         let src = "define void @k() {\n  ret void\n}\n";
         assert!(matches!(forward_builder_pointer_fields(src), std::borrow::Cow::Borrowed(_)));
+    }
+
+    #[test]
+    fn switch_in_unlabelled_entry_block_relabels_default_phi_predecessor() {
+        let mut func = super::FuncBlock {
+            header: "define i32 @f(i32 %0, i32 %1) {".to_string(),
+            body: vec![
+                "  switch i32 %0, label %def [".to_string(),
+                "    i32 0, label %c0".to_string(),
+                "    i32 1, label %c1".to_string(),
+                "  ]".to_string(),
+                "c0:".to_string(),
+                "  br label %def".to_string(),
+                "c1:".to_string(),
+                "  br label %def".to_string(),
+                "def:".to_string(),
+                "  %r = phi i32 [ 10, %c0 ], [ 20, %c1 ], [ %1, %2 ]".to_string(),
+                "  ret i32 %r".to_string(),
+            ],
+        };
+        assert!(super::fold_switches_to_branches_in(&mut func));
+        let phi = func
+            .body
+            .iter()
+            .find(|line| line.contains("%r = phi"))
+            .expect("default phi present");
+        assert!(!phi.contains("%2 ]"), "implicit entry predecessor must be relabeled: {phi}");
+        assert!(phi.contains(".swf0.n1 ]"), "default phi should reference last test block: {phi}");
+    }
+
+    #[test]
+    fn unlabelled_entry_call_inlining_relabels_phi_predecessor() {
+        let ll = r#"
+define internal i32 @helper(i32 %x) {
+  %y = add i32 %x, 1
+  ret i32 %y
+}
+
+define i32 @caller(i32 %0, i1 %1) {
+  %v = call i32 @helper(i32 %0)
+  br i1 %1, label %join, label %alt
+alt:
+  br label %join
+join:
+  %r = phi i32 [ %v, %2 ], [ 99, %alt ]
+  ret i32 %r
+}
+"#;
+        let inlined = super::inline_all_internal_calls_ungated(ll)
+            .expect("internal call in unlabelled entry block inlines");
+        assert!(
+            !inlined.contains("[ %v, %2 ]"),
+            "implicit entry block predecessor %2 must be relabeled to continuation block:\n{inlined}"
+        );
+        assert!(
+            inlined.contains(".cont ]"),
+            "continuation block label must appear in downstream phi:\n{inlined}"
+        );
+    }
+
+    #[test]
+    fn split_sampler_phi_samples_supports_up_to_sixteen_samplers() {
+        let mut body = vec![
+            "  switch i32 %0, label %d [".to_string(),
+        ];
+        for k in 0..9 {
+            body.push(format!("    i32 {k}, label %b{k}"));
+        }
+        body.push("  ]".to_string());
+        for k in 0..9 {
+            body.push(format!("b{k}:"));
+            body.push("  br label %merge".to_string());
+        }
+        body.push("d:".to_string());
+        body.push("  br label %merge".to_string());
+        body.push("merge:".to_string());
+        let incoming: Vec<String> = (0..9)
+            .map(|k| format!("[ @s{k}, %b{k} ]"))
+            .chain(std::iter::once("[ @s9, %d ]".to_string()))
+            .collect();
+        body.push(format!("  %smp = phi ptr addrspace(2) {}", incoming.join(", ")));
+        body.push("  %sample = tail call { <4 x float>, i8 } @air.sample_texture_2d.v4f32(ptr addrspace(1) %1, ptr addrspace(2) %smp, <2 x float> %2, i1 true, <2 x i32> zeroinitializer, i1 false, float 0.000000e+00, float 0.000000e+00, i32 0)".to_string());
+        body.push("  ret <4 x float> zeroinitializer".to_string());
+        let mut func = super::FuncBlock {
+            header: "define <4 x float> @frag(i32 %0, ptr addrspace(1) %1, <2 x float> %2) {".to_string(),
+            body,
+        };
+        assert!(
+            super::split_sampler_phi_samples_in(&mut func),
+            "10 distinct samplers (within WebGL2's 16-sampler limit) must split"
+        );
+        let rendered = func.body.join("\n");
+        assert!(rendered.contains(".pick = phi i32"), "{rendered}");
+        assert_eq!(rendered.matches("@air.sample_texture_2d.v4f32").count(), 10, "{rendered}");
     }
 }

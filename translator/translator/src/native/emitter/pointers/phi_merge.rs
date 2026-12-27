@@ -1021,4 +1021,140 @@ mod tests {
         assert!(!emitter.values.contains_key(&pointer_index_name("%merged")));
         assert!(!emitter.gep_provenance.contains_key("%merged"));
     }
+
+    #[test]
+    fn multi_index_pointer_select_provenance_merges_varying_array_index() {
+        let ir = LlModule::parse("define void @k() {\nentry:\n  ret void\n}\n")
+            .expect("minimal module parses");
+        let mut emitter = Emitter::new(ir);
+        let source_ty = LlType::Struct(vec![
+            LlType::Array(Box::new(LlType::Float), 4),
+            LlType::Float,
+        ]);
+        let pointer_ty = LlType::Ptr(0);
+        emitter
+            .values
+            .insert("%gep0".into(), (10, pointer_ty.clone()));
+        emitter
+            .values
+            .insert("%gep2".into(), (11, pointer_ty.clone()));
+        emitter.gep_provenance.insert(
+            "%gep0".into(),
+            GepProvenance {
+                root: 12,
+                addrspace: 0,
+                source_ty: source_ty.clone(),
+                indices: vec![
+                    TypedValue { ty: LlType::Int(64), value: LlValue::Int(0) },
+                    TypedValue { ty: LlType::Int(32), value: LlValue::Int(0) },
+                    TypedValue { ty: LlType::Int(64), value: LlValue::Int(0) },
+                ],
+                root_indices: None,
+                root_is_indexed_container: false,
+            },
+        );
+        emitter.gep_provenance.insert(
+            "%gep2".into(),
+            GepProvenance {
+                root: 12,
+                addrspace: 0,
+                source_ty: source_ty.clone(),
+                indices: vec![
+                    TypedValue { ty: LlType::Int(64), value: LlValue::Int(0) },
+                    TypedValue { ty: LlType::Int(32), value: LlValue::Int(0) },
+                    TypedValue { ty: LlType::Int(64), value: LlValue::Int(2) },
+                ],
+                root_indices: None,
+                root_is_indexed_container: false,
+            },
+        );
+        let cond_id = emitter.const_bool(true).unwrap();
+        let mut instructions = Vec::new();
+        let merged = emitter
+            .emit_pointer_select_provenance(
+                "%sel",
+                &pointer_ty,
+                &LlValue::Local("%gep0".into()),
+                &LlValue::Local("%gep2".into()),
+                cond_id,
+                &mut instructions,
+            )
+            .expect("multi-index select provenance succeeds")
+            .expect("compatible multi-index provenance merges");
+        assert_eq!(merged.indices.len(), 3);
+        assert_eq!(merged.indices[0].value, LlValue::Int(0));
+        assert_eq!(merged.indices[1].value, LlValue::Int(0));
+        assert_eq!(
+            merged.indices[2].value,
+            LlValue::Local(format!("{}.2", pointer_index_name("%sel")))
+        );
+        assert_eq!(
+            instructions
+                .iter()
+                .filter(|inst| inst.class.opcode == Op::Select)
+                .count(),
+            1
+        );
+
+        // Differing structural struct-member indices must decline cleanly without emitting instructions.
+        emitter
+            .values
+            .insert("%other_field".into(), (13, pointer_ty.clone()));
+        emitter.gep_provenance.insert(
+            "%other_field".into(),
+            GepProvenance {
+                root: 12,
+                addrspace: 0,
+                source_ty,
+                indices: vec![
+                    TypedValue { ty: LlType::Int(64), value: LlValue::Int(0) },
+                    TypedValue { ty: LlType::Int(32), value: LlValue::Int(1) },
+                    TypedValue { ty: LlType::Int(64), value: LlValue::Int(0) },
+                ],
+                root_indices: None,
+                root_is_indexed_container: false,
+            },
+        );
+        let mut rejected_instructions = Vec::new();
+        let rejected = emitter
+            .emit_pointer_select_provenance(
+                "%sel_bad",
+                &pointer_ty,
+                &LlValue::Local("%gep0".into()),
+                &LlValue::Local("%other_field".into()),
+                cond_id,
+                &mut rejected_instructions,
+            )
+            .expect("differing struct fields decline cleanly");
+        assert!(rejected.is_none());
+        assert!(rejected_instructions.is_empty());
+    }
+
+    #[test]
+    fn unmergeable_local_pointer_select_errors_instead_of_unmodeled_zero() {
+        let ir = LlModule::parse("define void @k() {\nentry:\n  ret void\n}\n")
+            .expect("minimal module parses");
+        let mut emitter = Emitter::new(ir);
+        let pointer_ty = LlType::Ptr(0);
+        let meta = PointerMeta {
+            storage: StorageClass::Function,
+            pointee: Some(LlType::Vector(Box::new(LlType::Float), 4)),
+        };
+        emitter.values.insert("%a".into(), (20, pointer_ty.clone()));
+        emitter.values.insert("%b".into(), (21, pointer_ty.clone()));
+        emitter.record_pointer_meta("%a".into(), meta.clone());
+        emitter.record_pointer_meta("%b".into(), meta);
+        let mut instructions = Vec::new();
+        let err = emitter
+            .emit_select_resolved(
+                TypedValue { ty: LlType::Bool, value: LlValue::Bool(true) },
+                TypedValue { ty: pointer_ty.clone(), value: LlValue::Local("%a".into()) },
+                TypedValue { ty: pointer_ty, value: LlValue::Local("%b".into()) },
+                "%sel_local".into(),
+                &mut instructions,
+            )
+            .expect_err("unmergeable Function pointer select must not silently become a zero dummy");
+        assert!(err.contains("unsupported local pointer select"), "{err}");
+        assert!(!emitter.unmodeled_pointers.contains("%sel_local"));
+    }
 }
