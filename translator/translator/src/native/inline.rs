@@ -2141,14 +2141,19 @@ pub(crate) fn inline_and_forward_object_fields(san_ll: &str) -> Option<String> {
         let Item::Func(f) = item else { continue };
         // a second round sees the objects the first one emptied of readers (the texture env) as write-only (#419)
         // a forwarded pointer can be the base of a further field address (#449), so each round re-spells addresses first
+        let mut need_final_canonicalize = true;
         for _ in 0..4 {
-            changed |= canonicalize_local_field_addresses_in(f, &named_types);
+            let canon_changed = canonicalize_local_field_addresses_in(f, &named_types);
+            changed |= canon_changed;
             if !forward_object_fields_in(f, &named_types) {
+                need_final_canonicalize = canon_changed;
                 break;
             }
             changed = true;
         }
-        changed |= canonicalize_local_field_addresses_in(f, &named_types);
+        if need_final_canonicalize {
+            changed |= canonicalize_local_field_addresses_in(f, &named_types);
+        }
         if fold_switches_to_branches_in(f) {
             changed = true;
         }
@@ -2564,26 +2569,14 @@ fn canonicalize_local_field_addresses_in(f: &mut FuncBlock, named: &HashMap<Stri
             })
             .collect()
     }
-    // used, and only as the address of a pointer load or store, never as the stored value
-    let pointer_access_only = |body: &[String], name: &str| {
+    // Fallback for non-run SSA names (e.g. quoted or containing '-' / '$').
+    let pointer_access_only_slow = |body: &[String], name: &str| {
         let mut uses = body
             .iter()
             .map(|line| super::lex::strip_comment(line).trim())
             .filter(|t| mentions(t, name) && def_lhs(t) != Some(name))
             .peekable();
-        uses.peek().is_some() && uses.all(|t| {
-            if let Some((_, rest)) = t.split_once(" = ") {
-                if let Some(load) = rest.strip_prefix("load ") {
-                    return load.starts_with("ptr") && load.rsplit_once(", ptr ").is_some_and(|(ty, address)| {
-                        !mentions(ty, name) && address.split(',').next().unwrap_or("").trim() == name
-                    });
-                }
-                return false;
-            }
-            t.strip_prefix("store ").and_then(|stored| stored.rsplit_once(", ptr ")).is_some_and(|(value, address)| {
-                value.starts_with("ptr") && !mentions(value, name) && address.split(',').next().unwrap_or("").trim() == name
-            })
-        })
+        uses.peek().is_some() && uses.all(|t| pointer_access_target(t) == Some(name))
     };
 
     let mut addrs: HashMap<String, Addr> = HashMap::default();
@@ -2607,6 +2600,7 @@ fn canonicalize_local_field_addresses_in(f: &mut FuncBlock, named: &HashMap<Stri
             });
         }
     }
+    let mut pointer_access_index: Option<HashMap<&str, bool>> = None;
     let mut rewrites: Vec<(usize, String)> = Vec::new();
     for (i, line) in f.body.iter().enumerate() {
         let t = super::lex::strip_comment(line).trim();
@@ -2703,7 +2697,7 @@ fn canonicalize_local_field_addresses_in(f: &mut FuncBlock, named: &HashMap<Stri
             Addr { root: base.root.clone(), root_ty: base.root_ty.clone(), path, ty, inbounds: inbounds && base.inbounds }
         };
         let mut canonical = derived;
-        if pointer_access_only(&f.body, name) {
+        if !matches!(resolve(&canonical.ty, named), Some(LlType::Ptr(_))) {
             let mut path = canonical.path.clone();
             let mut ty = canonical.ty.clone();
             while !matches!(resolve(&ty, named), Some(LlType::Ptr(_))) {
@@ -2712,8 +2706,19 @@ fn canonicalize_local_field_addresses_in(f: &mut FuncBlock, named: &HashMap<Stri
                 ty = first;
             }
             if matches!(resolve(&ty, named), Some(LlType::Ptr(_))) {
-                canonical.path = path;
-                canonical.ty = ty;
+                let only_ptr_access = if is_mention_run(name) {
+                    pointer_access_index
+                        .get_or_insert_with(|| build_pointer_access_index(&f.body))
+                        .get(name)
+                        .copied()
+                        .unwrap_or(false)
+                } else {
+                    pointer_access_only_slow(&f.body, name)
+                };
+                if only_ptr_access {
+                    canonical.path = path;
+                    canonical.ty = ty;
+                }
             }
         }
         if !canonical.path.is_empty() {
@@ -2724,6 +2729,7 @@ fn canonicalize_local_field_addresses_in(f: &mut FuncBlock, named: &HashMap<Stri
         }
         addrs.insert(name.to_string(), canonical);
     }
+    drop(pointer_access_index);
     let changed = !rewrites.is_empty();
     for (i, line) in rewrites {
         f.body[i] = line;
@@ -2765,6 +2771,48 @@ fn forward_object_fields_in(f: &mut FuncBlock, named_types: &HashMap<String, sup
             field_of.insert(name.to_string(), (base.to_string(), indices.to_string()));
         }
     }
+    // Single-pass index of lines mentioning each %-run so write-only, escape, and lifetime checks stay O(N).
+    fn all_mention_lines(
+        body: &[String],
+        mention_lines: &HashMap<&str, Vec<usize>>,
+        name: &str,
+        mut pred: impl FnMut(&str) -> bool,
+    ) -> bool {
+        if is_mention_run(name) {
+            mention_lines
+                .get(name)
+                .is_none_or(|idxs| idxs.iter().all(|&idx| pred(&body[idx])))
+        } else {
+            body.iter()
+                .filter(|line| mentions(line.trim(), name))
+                .all(|line| pred(line))
+        }
+    }
+    let mut mention_lines: HashMap<&str, Vec<usize>> = HashMap::default();
+    for (idx, line) in f.body.iter().enumerate() {
+        let t = line.trim();
+        for_each_mention_run(t, |tok| {
+            let lines = mention_lines.entry(tok).or_default();
+            if lines.last() != Some(&idx) {
+                lines.push(idx);
+            }
+        });
+    }
+    let mut fields_by_alloca: HashMap<&str, Vec<&str>> = HashMap::default();
+    for (g, (b, _)) in &field_of {
+        fields_by_alloca.entry(b.as_str()).or_default().push(g.as_str());
+    }
+    let non_run_allocas: Vec<&str> = allocas
+        .iter()
+        .map(String::as_str)
+        .filter(|a| !is_mention_run(a))
+        .collect();
+    let non_run_fields: Vec<(&str, &str)> = field_of
+        .iter()
+        .filter(|(g, _)| !is_mention_run(g))
+        .map(|(g, (a, _))| (g.as_str(), a.as_str()))
+        .collect();
+
     // write-only allocas: once the callee is inlined, ANGLE's texture-env object only receives the addresses of the
     // texture and sampler locals and is never read. Storing an address into such an object is not an escape; counted as
     // one, the sampler local kept its load, the emitter lost the store of the sampler handle, and the shader read its
@@ -2772,60 +2820,74 @@ fn forward_object_fields_in(f: &mut FuncBlock, named_types: &HashMap<String, sup
     let write_only: HashSet<String> = allocas
         .iter()
         .filter(|a| {
-            let fields: Vec<&String> = field_of.iter().filter(|(_, (b, _))| b == *a).map(|(g, _)| g).collect();
+            let fields: &[&str] = fields_by_alloca.get(a.as_str()).map(Vec::as_slice).unwrap_or(&[]);
             let mut casts: Vec<String> = Vec::new();
-            for line in &f.body {
+            let alloca_ok = all_mention_lines(&f.body, &mention_lines, a.as_str(), |line| {
                 let t = line.trim();
-                if !mentions(t, a) {
-                    continue;
-                }
                 let Some((name, rest)) = t.split_once(" = ") else { return false };
                 if name == a.as_str() && rest.starts_with("alloca ") {
-                    continue;
+                    return true;
                 }
                 if field_of.get(name).is_some_and(|(b, _)| b == *a) {
-                    continue;
+                    return true;
                 }
                 if rest.starts_with("bitcast ptr ") && rest.ends_with(" to ptr") {
                     casts.push(name.to_string());
-                    continue;
+                    return true;
                 }
+                false
+            });
+            if !alloca_ok {
                 return false;
             }
-            f.body.iter().all(|line| {
-                let t = line.trim();
-                let field_ok = fields.iter().all(|g| {
-                    !mentions(t, g)
-                        || t.split_once(" = ").is_some_and(|(n, _)| n == g.as_str())
-                        || t.strip_prefix("store ").and_then(|s| s.rsplit_once(", ptr ")).is_some_and(|(v, addr)| {
-                            !mentions(v, g) && addr.split(',').next().unwrap_or("").trim() == g.as_str()
-                        })
-                });
-                let cast_ok = casts.iter().all(|c| {
-                    !mentions(t, c)
-                        || t.split_once(" = ").is_some_and(|(n, _)| n == c.as_str())
-                        || t.contains("@llvm.lifetime.")
-                });
-                field_ok && cast_ok
-            })
+            let fields_ok = fields.iter().all(|&g| {
+                all_mention_lines(&f.body, &mention_lines, g, |line| {
+                    let t = line.trim();
+                    t.split_once(" = ").is_some_and(|(n, _)| n == g)
+                        || t.strip_prefix("store ")
+                            .and_then(|s| s.rsplit_once(", ptr "))
+                            .is_some_and(|(v, addr)| {
+                                !mentions(v, g) && addr.split(',').next().unwrap_or("").trim() == g
+                            })
+                })
+            });
+            fields_ok
+                && casts.iter().all(|c| {
+                    all_mention_lines(&f.body, &mention_lines, c.as_str(), |line| {
+                        let t = line.trim();
+                        t.split_once(" = ").is_some_and(|(n, _)| n == c.as_str())
+                            || t.contains("@llvm.lifetime.")
+                    })
+                })
         })
         .cloned()
         .collect();
     // escapes: an alloca or one of its fields handed to anything but a store/load address or a lifetime marker
     let mut escaped: HashSet<String> = HashSet::default();
+    let mark_escaped = |text: &str, escaped: &mut HashSet<String>| {
+        for_each_mention_run(text, |tok| {
+            if allocas.contains(tok) {
+                escaped.insert(tok.to_string());
+            }
+            if let Some((a, _)) = field_of.get(tok) {
+                escaped.insert(a.clone());
+            }
+        });
+        for &a in &non_run_allocas {
+            if mentions(text, a) {
+                escaped.insert(a.to_string());
+            }
+        }
+        for &(g, a) in &non_run_fields {
+            if mentions(text, g) {
+                escaped.insert(a.to_string());
+            }
+        }
+    };
     for line in &f.body {
         let t = line.trim();
         if t.contains("call ") && !t.contains("@llvm.lifetime.") {
-            for a in &allocas {
-                if mentions(t, a) {
-                    escaped.insert(a.clone());
-                }
-            }
-            for (g, (a, _)) in &field_of {
-                if mentions(t, g) {
-                    escaped.insert(a.clone());
-                }
-            }
+            mark_escaped(t, &mut escaped);
         }
         if let Some(stored) = t.strip_prefix("store ") {
             // the alloca or a field pointer stored as a value escapes, unless it lands in a write-only object
@@ -2834,16 +2896,7 @@ fn forward_object_fields_in(f: &mut FuncBlock, named_types: &HashMap<String, sup
                 if field_of.get(addr).is_some_and(|(b, _)| write_only.contains(b)) {
                     continue;
                 }
-                for a in &allocas {
-                    if mentions(value, a) {
-                        escaped.insert(a.clone());
-                    }
-                }
-                for (g, (a, _)) in &field_of {
-                    if mentions(value, g) {
-                        escaped.insert(a.clone());
-                    }
-                }
+                mark_escaped(value, &mut escaped);
             }
         }
     }
@@ -2870,25 +2923,41 @@ fn forward_object_fields_in(f: &mut FuncBlock, named_types: &HashMap<String, sup
             nonentry_unsafe.insert(root.clone());
         }
     }
-    let paths = field_paths.values().collect::<Vec<_>>();
-    for (root, path) in &paths {
-        if paths.iter().any(|(other_root, other)| {
-            other_root == root && other != path
-                && (other.starts_with(path) || path.starts_with(other))
+    let mut paths_by_root: HashMap<&str, HashSet<&[i64]>> = HashMap::default();
+    for (root, path) in field_paths.values() {
+        paths_by_root.entry(root.as_str()).or_default().insert(path.as_slice());
+    }
+    for (root, root_paths) in &paths_by_root {
+        if root_paths.iter().any(|path| {
+            (0..path.len()).any(|len| {
+                let prefix: &[i64] = &path[..len];
+                root_paths.contains(&prefix)
+            })
         }) {
-            nonentry_unsafe.insert(root.clone());
+            nonentry_unsafe.insert((*root).to_string());
         }
     }
     let mut lifetime_casts = HashSet::default();
     for line in &f.body {
         let Some((name, rest)) = line.trim().split_once(" = ") else { continue };
-        if rest.starts_with("bitcast ") && (allocas.iter().any(|root| mentions(rest, root))
-            || field_of.keys().any(|field| mentions(rest, field)))
-            && f.body.iter().filter(|use_line| mentions(use_line, name))
-                .all(|use_line| def_lhs(use_line) == Some(name)
-                    || is_local_lifetime_call(use_line))
-        {
-            lifetime_casts.insert(name.to_string());
+        if rest.starts_with("bitcast ") {
+            let mut mentions_tracked = false;
+            for_each_mention_run(rest, |tok| {
+                if allocas.contains(tok) || field_of.contains_key(tok) {
+                    mentions_tracked = true;
+                }
+            });
+            if !mentions_tracked {
+                mentions_tracked = non_run_allocas.iter().any(|&root| mentions(rest, root))
+                    || non_run_fields.iter().any(|&(field, _)| mentions(rest, field));
+            }
+            if mentions_tracked
+                && all_mention_lines(&f.body, &mention_lines, name, |use_line| {
+                    def_lhs(use_line) == Some(name) || is_local_lifetime_call(use_line)
+                })
+            {
+                lifetime_casts.insert(name.to_string());
+            }
         }
         let Some((root, _)) = field_of.get(name) else { continue };
         let Some(gep) = rest.strip_prefix("getelementptr inbounds ")
@@ -2905,32 +2974,38 @@ fn forward_object_fields_in(f: &mut FuncBlock, named_types: &HashMap<String, sup
             nonentry_unsafe.insert(root.clone());
         }
     }
+    drop(mention_lines);
     for line in &f.body {
         let text = line.trim();
+        if !text.as_bytes().contains(&b'%') {
+            continue;
+        }
         let lhs = def_lhs(line);
-        let locals = text.split('%').skip(1).map(|tail| {
-            format!("%{}", tail.chars().take_while(|c| is_name_char(*c)).collect::<String>())
-        }).collect::<HashSet<_>>();
-        let used_roots = locals.iter().filter_map(|name| {
-            if allocas.contains(name) { Some(name.as_str()) }
+        let mut locals: HashSet<&str> = HashSet::default();
+        for_each_local_name(text, |tok| {
+            locals.insert(tok);
+        });
+        let used_roots = locals.iter().filter_map(|&name| {
+            if allocas.contains(name) { Some(name) }
             else { field_of.get(name).map(|(root, _)| root.as_str()) }
         }).collect::<HashSet<_>>();
         for root in used_roots {
             let root_used = locals.contains(root);
-            let fields = locals.iter().filter(|field| field_of.get(*field).is_some_and(|(owner, _)| owner == root))
-                .map(String::as_str).collect::<Vec<_>>();
+            let fields = locals.iter().copied()
+                .filter(|&field| field_of.get(field).is_some_and(|(owner, _)| owner.as_str() == root))
+                .collect::<Vec<_>>();
             if !root_used && fields.is_empty() { continue; }
             let own_alloca = lhs == Some(root) && text.contains(" = alloca ");
-            let field_definition = lhs.is_some_and(|name| field_of.get(name).is_some_and(|(owner, _)| owner == root));
+            let field_definition = lhs.is_some_and(|name| field_of.get(name).is_some_and(|(owner, _)| owner.as_str() == root));
             let lifetime = is_local_lifetime_call(text)
                 || lhs.is_some_and(|name| lifetime_casts.contains(name));
             let field_access = !root_used && !text.contains("volatile") && !text.contains("atomic")
-                && fields.iter().all(|field| {
+                && fields.iter().all(|&field| {
                     // A field address may only be a load/store destination;
                     // passing or storing the address itself escapes the object.
                     let Some((_, address)) = text.rsplit_once(", ptr ") else { return false };
                     let address = address.split(',').next().unwrap_or("").trim();
-                    address == *field && (text.starts_with("store ptr ")
+                    address == field && (text.starts_with("store ptr ")
                         || text.contains(" = load ptr,") || text.contains(" = load ptr addrspace("))
                         && !mentions(text.split_once(", ptr ").map(|(prefix, _)| prefix).unwrap_or(text), field)
                 });
@@ -2939,7 +3014,7 @@ fn forward_object_fields_in(f: &mut FuncBlock, named_types: &HashMap<String, sup
             }
         }
     }
-    let flow = local_field_flow(f);
+    let mut flow: Option<Option<(Vec<usize>, Vec<Option<(usize, usize)>>)>> = None;
     // stores of pointers into fields: key -> (value, line)
     let mut stores: HashMap<(String, String), Vec<(String, usize)>> = HashMap::default();
     let mut any_store: HashMap<(String, String), usize> = HashMap::default();
@@ -2993,7 +3068,7 @@ fn forward_object_fields_in(f: &mut FuncBlock, named_types: &HashMap<String, sup
                 matches!(stored, super::ir::LlType::Ptr(_))
                     && super::parse::parse_type(&rest[..pos]).ok() == Some(stored)
             })
-            || !flow.as_ref().is_some_and(|(positions, dominance)| {
+            || !flow.get_or_insert_with(|| local_field_flow(f)).as_ref().is_some_and(|(positions, dominance)| {
                 let from = positions[*at]; let to = positions[i];
                 dominance[from].is_some() && dominance[to].is_some()
                     && (from == to || crate::dominators::dominates_interval(dominance, from, to))
@@ -3076,6 +3151,85 @@ fn is_local_lifetime_call(line: &str) -> bool {
     parse_call(super::lex::strip_comment(line)).is_some_and(|call| matches!(call.callee.as_str(),
         "@llvm.lifetime.start.p0" | "@llvm.lifetime.end.p0"
         | "@llvm.lifetime.start.p0i8" | "@llvm.lifetime.end.p0i8"))
+}
+
+fn is_mention_char(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'.' || b == b'_'
+}
+
+fn is_mention_run(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    bytes.first() == Some(&b'%') && bytes[1..].iter().all(|&b| is_mention_char(b))
+}
+
+fn for_each_mention_run<'a>(text: &'a str, mut visit: impl FnMut(&'a str)) {
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while let Some(rel) = bytes[i..].iter().position(|&b| b == b'%') {
+        let at = i + rel;
+        let mut end = at + 1;
+        while end < bytes.len() && is_mention_char(bytes[end]) {
+            end += 1;
+        }
+        visit(&text[at..end]);
+        i = end;
+    }
+}
+
+fn for_each_local_name<'a>(text: &'a str, mut visit: impl FnMut(&'a str)) {
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while let Some(rel) = bytes[i..].iter().position(|&b| b == b'%') {
+        let at = i + rel;
+        let mut end = at + 1;
+        while end < bytes.len() && bytes[end] < 0x80 && is_name_char(bytes[end] as char) {
+            end += 1;
+        }
+        visit(&text[at..end]);
+        i = end;
+    }
+}
+
+fn pointer_access_target(t: &str) -> Option<&str> {
+    if let Some((_, rest)) = t.split_once(" = ") {
+        let load = rest.strip_prefix("load ")?;
+        if !load.starts_with("ptr") {
+            return None;
+        }
+        let (ty, address) = load.rsplit_once(", ptr ")?;
+        let addr = address.split(',').next().unwrap_or("").trim();
+        return (!addr.is_empty() && !mentions(ty, addr)).then_some(addr);
+    }
+    let stored = t.strip_prefix("store ")?;
+    let (value, address) = stored.rsplit_once(", ptr ")?;
+    if !value.starts_with("ptr") {
+        return None;
+    }
+    let addr = address.split(',').next().unwrap_or("").trim();
+    (!addr.is_empty() && !mentions(value, addr)).then_some(addr)
+}
+
+/// Single-pass equivalent of `pointer_access_only` for every %-run name in `body`:
+/// maps a name to `true` iff it has at least one non-def mention and every such
+/// mention is exclusively the address operand of a pointer load or pointer store.
+fn build_pointer_access_index(body: &[String]) -> HashMap<&str, bool> {
+    let mut state: HashMap<&str, bool> = HashMap::default();
+    for line in body {
+        let t = super::lex::strip_comment(line).trim();
+        let lhs = def_lhs(t);
+        let good_addr = pointer_access_target(t);
+        for_each_mention_run(t, |tok| {
+            if lhs == Some(tok) {
+                return;
+            }
+            if good_addr == Some(tok) {
+                state.entry(tok).or_insert(true);
+            } else {
+                state.insert(tok, false);
+            }
+        });
+    }
+    state
 }
 
 /// `text` names the value `name` (not just a longer name starting with it)
@@ -3320,5 +3474,192 @@ mod builder_forward_tests {
     fn a_module_without_aggregates_is_borrowed() {
         let src = "define void @k() {\n  ret void\n}\n";
         assert!(matches!(forward_builder_pointer_fields(src), std::borrow::Cow::Borrowed(_)));
+    }
+}
+
+#[cfg(test)]
+mod issue_699_tests {
+    use super::*;
+
+    fn old_pointer_access_only(body: &[String], name: &str) -> bool {
+        let mut uses = body
+            .iter()
+            .map(|line| super::super::lex::strip_comment(line).trim())
+            .filter(|t| mentions(t, name) && def_lhs(t) != Some(name))
+            .peekable();
+        uses.peek().is_some() && uses.all(|t| {
+            if let Some((_, rest)) = t.split_once(" = ") {
+                if let Some(load) = rest.strip_prefix("load ") {
+                    return load.starts_with("ptr") && load.rsplit_once(", ptr ").is_some_and(|(ty, address)| {
+                        !mentions(ty, name) && address.split(',').next().unwrap_or("").trim() == name
+                    });
+                }
+                return false;
+            }
+            t.strip_prefix("store ").and_then(|stored| stored.rsplit_once(", ptr ")).is_some_and(|(value, address)| {
+                value.starts_with("ptr") && !mentions(value, name) && address.split(',').next().unwrap_or("").trim() == name
+            })
+        })
+    }
+
+    #[test]
+    fn pointer_access_index_matches_linear_mentions_scan_across_edge_cases() {
+        let lines: Vec<String> = [
+            "  %v = getelementptr inbounds %S, ptr %root, i64 0, i32 0",
+            "  %v1 = getelementptr inbounds %S, ptr %root, i64 0, i32 1",
+            "  %v.1 = getelementptr inbounds %S, ptr %root, i64 0, i32 2",
+            "  %v_1 = getelementptr inbounds %S, ptr %root, i64 0, i32 3",
+            "  %v-1 = getelementptr inbounds %S, ptr %root, i64 0, i32 4",
+            "  %v$1 = getelementptr inbounds %S, ptr %root, i64 0, i32 5",
+            r#"  %"quoted" = getelementptr inbounds %S, ptr %root, i64 0, i32 6"#,
+            "  %a = load ptr, ptr %v, align 8 ; comment mentioning %v1 and %v",
+            "  store ptr %p, ptr %v, align 8",
+            "  store ptr %v1, ptr %v1, align 8",
+            "  %b = load ptr addrspace(2), ptr %v.1, align 8",
+            "  %c = load i32, ptr %v_1, align 4",
+            "  %d = load ptr, ptr %v-1, align 8",
+            "  %e = load ptr, ptr %v$1, align 8",
+            r#"  %f = load ptr, ptr %"quoted", align 8"#,
+            "  %self = load ptr, ptr %self, align 8",
+            "  %uni = load ptr, ptr %u\u{e9}, align 8",
+            r#"  %str = call ptr @"a;b"(ptr %s1) ; %v"#,
+            "  foo%bar",
+            "  %% %x",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        let names = [
+            "%v",
+            "%v1",
+            "%v.1",
+            "%v_1",
+            "%v-1",
+            "%v$1",
+            r#"%"quoted""#,
+            "%self",
+            "%u",
+            "%s1",
+            "%bar",
+            "%",
+            "%x",
+            "%root",
+            "%p",
+            "%unused",
+        ];
+        let mut bodies: Vec<Vec<String>> = lines.iter().map(|l| vec![l.clone()]).collect();
+        bodies.push(lines);
+        for body in &bodies {
+            let index = build_pointer_access_index(body);
+            for name in names {
+                let expected = old_pointer_access_only(body, name);
+                let actual = if is_mention_run(name) {
+                    index.get(name).copied().unwrap_or(false)
+                } else {
+                    let mut uses = body
+                        .iter()
+                        .map(|line| super::super::lex::strip_comment(line).trim())
+                        .filter(|t| mentions(t, name) && def_lhs(t) != Some(name))
+                        .peekable();
+                    uses.peek().is_some() && uses.all(|t| pointer_access_target(t) == Some(name))
+                };
+                assert_eq!(actual, expected, "mismatch for {name} in {body:?}");
+            }
+        }
+        assert!(is_mention_run("%v") && is_mention_run("%v.1_2"));
+        assert!(!is_mention_run("%v-1") && !is_mention_run("%v$1") && !is_mention_run(r#"%"quoted""#));
+    }
+
+    #[test]
+    fn canonicalize_and_forward_handle_prefix_comments_and_write_only_edge_cases() {
+        let src = r#"%Wrap = type { ptr addrspace(2) }
+%Env = type { %Wrap, %Wrap, i32 }
+declare void @llvm.lifetime.start.p0(i64, ptr)
+declare void @sink(ptr)
+define ptr addrspace(2) @main(ptr addrspace(2) %s0, ptr addrspace(2) %s1) {
+entry:
+  %env = alloca %Env, align 8
+  %esc = alloca %Env, align 8
+  %wo = alloca %Env, align 8
+  %wo.cast = bitcast ptr %wo to ptr
+  call void @llvm.lifetime.start.p0(i64 24, ptr %wo.cast)
+  %wo.f = getelementptr inbounds %Env, ptr %wo, i64 0, i32 0, i32 0
+  %p = getelementptr inbounds %Env, ptr %env, i64 0, i32 0 ; comment %p1
+  %p1 = getelementptr inbounds %Env, ptr %esc, i64 0, i32 1
+  store ptr %env, ptr %wo.f, align 8
+  store ptr addrspace(2) %s0, ptr %p, align 8
+  store ptr addrspace(2) %s1, ptr %p1, align 8
+  call void @sink(ptr %p1)
+  %v0 = load ptr addrspace(2), ptr %p, align 8
+  %v1 = load ptr addrspace(2), ptr %p1, align 8
+  ret ptr addrspace(2) %v0
+}
+"#;
+        let out = inline_and_forward_object_fields(src).expect("canonicalize + forward must run");
+        // %p is pointer-access-only (even though %p1 is passed to @sink), so its GEP extends to the ptr leaf
+        assert!(
+            out.contains("%p = getelementptr inbounds %Env, ptr %env, i64 0, i32 0, i32 0"),
+            "expected %p to canonicalize down to ptr leaf:\n{out}"
+        );
+        // %env is only stored into write-only %wo.f, so %v0 forwards to %s0
+        assert!(
+            !out.contains("%v0 = load ptr addrspace(2)") && out.contains("ret ptr addrspace(2) %s0"),
+            "expected %v0 to forward through non-escaped %env:\n{out}"
+        );
+        // %p1 is passed to @sink, so it is NOT pointer-access-only and %v1 must keep its load
+        assert!(
+            out.contains("%p1 = getelementptr inbounds %Env, ptr %esc, i64 0, i32 1\n"),
+            "expected %p1 to stay at %Wrap:\n{out}"
+        );
+        assert!(
+            out.contains("%v1 = load ptr addrspace(2), ptr %p1, align 8"),
+            "expected escaped %v1 load to remain:\n{out}"
+        );
+    }
+
+    #[test]
+    fn large_mps_style_kernel_canonicalizes_and_forwards_in_linear_time() {
+        // Synthetic 4,000+ line MPS-style kernel with hundreds of allocas, wrapper-struct GEPs,
+        // scalar GEPs, bitcasts, and loads/stores to guard against O(N^2) regression (#699).
+        const GROUPS: usize = 500;
+        let mut src = String::with_capacity(GROUPS * 512);
+        src.push_str("%Wrap = type { ptr addrspace(2) }\n");
+        src.push_str("%Tile = type { %Wrap, [4 x float] }\n");
+        src.push_str("define float @mps_matmul_tile(ptr addrspace(2) %s0) {\n");
+        src.push_str("entry:\n");
+        for i in 0..GROUPS {
+            src.push_str(&format!("  %a{i} = alloca %Tile, align 8\n"));
+            src.push_str(&format!("  %w{i} = getelementptr inbounds %Tile, ptr %a{i}, i64 0, i32 0\n"));
+            src.push_str(&format!("  store ptr addrspace(2) %s0, ptr %w{i}, align 8\n"));
+            src.push_str(&format!("  %l{i} = load ptr addrspace(2), ptr %w{i}, align 8\n"));
+            src.push_str(&format!("  %f{i} = getelementptr inbounds %Tile, ptr %a{i}, i64 0, i32 1, i64 0\n"));
+            src.push_str(&format!("  %c{i} = bitcast ptr %f{i} to ptr\n"));
+            src.push_str(&format!("  store float 1.0, ptr %c{i}, align 4\n"));
+            src.push_str(&format!("  %x{i} = load float, ptr %c{i}, align 4\n"));
+        }
+        src.push_str("  ret float %x0\n}\n");
+        assert!(src.lines().count() > 4000);
+
+        let started = std::time::Instant::now();
+        let out = inline_and_forward_object_fields(&src).expect("synthetic kernel must transform");
+        let elapsed = started.elapsed();
+
+        assert!(
+            out.contains("%w0 = getelementptr inbounds %Tile, ptr %a0, i64 0, i32 0, i32 0"),
+            "wrapper GEP must canonicalize:\n{}",
+            &out[..out.len().min(600)]
+        );
+        assert!(
+            !out.contains("%l0 = load ptr addrspace(2)"),
+            "forwarded pointer load must be eliminated"
+        );
+        assert!(
+            out.contains("%c0 = getelementptr inbounds %Tile, ptr %a0, i64 0, i32 1, i64 0"),
+            "bitcast of GEP must canonicalize"
+        );
+        assert!(
+            elapsed.as_secs() < 5,
+            "inline_and_forward_object_fields took {elapsed:?} on >4,000-line kernel (expected linear time)"
+        );
     }
 }
