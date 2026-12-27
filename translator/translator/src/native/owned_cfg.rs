@@ -2667,11 +2667,16 @@ fn pointer_type_shape(
     (definition.class.opcode == Op::TypePointer).then_some((*storage, *pointee))
 }
 
+struct OwnedMemoryTypeFailure {
+    error: String,
+    raw_buffer_eligible: bool,
+}
+
 fn owned_memory_type_error(
     instruction: &Instruction,
     definitions: &HashMap<Word, &Instruction>,
     value_types: &HashMap<Word, Word>,
-) -> Option<String> {
+) -> Option<OwnedMemoryTypeFailure> {
     let pointer_shape = |index| {
         let Operand::IdRef(pointer) = instruction.operands.get(index)? else {
             return None;
@@ -2739,11 +2744,44 @@ fn owned_memory_type_error(
                 describe_pointee(1)
             ),
         };
-        return Some(format!(
-            "native emitter: owned {:?} violates its pointer-pointee and value-type contract: \
-             {detail}",
-            instruction.class.opcode
-        ));
+        let is_raw_buffer_storage = |storage: spirv::StorageClass| {
+            matches!(
+                storage,
+                spirv::StorageClass::StorageBuffer | spirv::StorageClass::Uniform
+            )
+        };
+        let raw_buffer_eligible = match instruction.class.opcode {
+            Op::Load => {
+                instruction.result_type.is_some()
+                    && instruction.result_id.is_some()
+                    && pointer_shape(0).is_some_and(|(storage, _)| is_raw_buffer_storage(storage))
+            }
+            Op::Store => {
+                instruction.result_type.is_none()
+                    && instruction.result_id.is_none()
+                    && operand_type(1).is_some()
+                    && pointer_shape(0).is_some_and(|(storage, _)| is_raw_buffer_storage(storage))
+            }
+            Op::CopyMemory => {
+                instruction.result_type.is_none()
+                    && instruction.result_id.is_none()
+                    && matches!(
+                        (pointer_shape(0), pointer_shape(1)),
+                        (Some((target_storage, _)), Some((source_storage, _)))
+                            if is_raw_buffer_storage(target_storage)
+                                || is_raw_buffer_storage(source_storage)
+                    )
+            }
+            _ => false,
+        };
+        return Some(OwnedMemoryTypeFailure {
+            error: format!(
+                "native emitter: owned {:?} violates its pointer-pointee and value-type contract: \
+                 {detail}",
+                instruction.class.opcode
+            ),
+            raw_buffer_eligible,
+        });
     }
 
     let memory_access_words = |index| {
@@ -2796,11 +2834,12 @@ fn owned_memory_type_error(
         }
         _ => false,
     };
-    (malformed_alignment || physical_without_alignment).then(|| {
-        format!(
+    (malformed_alignment || physical_without_alignment).then(|| OwnedMemoryTypeFailure {
+        error: format!(
             "native emitter: owned {:?} violates its aligned memory-access contract",
             instruction.class.opcode
-        )
+        ),
+        raw_buffer_eligible: false,
     })
 }
 
@@ -5481,7 +5520,7 @@ pub(crate) fn owned_module_failures(
             OwnedModuleFailure::TypeConstruction(failure.error)
         });
     }
-    if let Some(error) = module
+    if let Some(failure) = module
         .all_inst_iter()
         .find_map(|instruction| owned_memory_type_error(instruction, &definitions, &value_types))
     {
@@ -5491,7 +5530,11 @@ pub(crate) fn owned_module_failures(
             let _ = std::fs::write(&path, bytes);
         }
 
-        record!(OwnedModuleFailure::TypeConstruction(error));
+        record!(if failure.raw_buffer_eligible {
+            OwnedModuleFailure::RawBufferConstruction(failure.error)
+        } else {
+            OwnedModuleFailure::TypeConstruction(failure.error)
+        });
     }
     if let Some(error) = module
         .types_global_values
@@ -6629,6 +6672,22 @@ mod tests {
                 panic!("type construction was misclassified as raw-buffer construction: {error}")
             }
             None => panic!("invalid type construction was accepted"),
+        }
+    }
+
+    fn assert_owned_raw_buffer_construction(module: &Module, expected: &str) {
+        match owned_module_failure(module) {
+            Some(OwnedModuleFailure::RawBufferConstruction(error)) => assert_eq!(error, expected),
+            Some(OwnedModuleFailure::Invalid(error)) => {
+                panic!("raw-buffer construction was misclassified as invalid: {error}")
+            }
+            Some(OwnedModuleFailure::CfgConstruction(error)) => {
+                panic!("raw-buffer construction was misclassified as CFG construction: {error}")
+            }
+            Some(OwnedModuleFailure::TypeConstruction(error)) => {
+                panic!("raw-buffer construction was misclassified as type construction: {error}")
+            }
+            None => panic!("invalid raw-buffer construction was accepted"),
         }
     }
 
@@ -8476,6 +8535,97 @@ mod tests {
             &physical,
             "native emitter: owned Load violates its aligned memory-access contract",
         );
+    }
+
+    #[test]
+    fn owned_module_classifies_buffer_memory_type_mismatches_for_raw_construction() {
+        let buffer_module = |storage: spirv::StorageClass, instruction: Instruction| {
+            let mut module = module_with_memory_instruction(instruction);
+            module.types_global_values.extend([
+                Instruction::new(
+                    Op::TypeVector,
+                    None,
+                    Some(60),
+                    vec![Operand::IdRef(15), Operand::LiteralBit32(4)],
+                ),
+                Instruction::new(
+                    Op::TypePointer,
+                    None,
+                    Some(61),
+                    vec![Operand::StorageClass(storage), Operand::IdRef(15)],
+                ),
+                Instruction::new(Op::Undef, Some(61), Some(62), vec![]),
+                Instruction::new(Op::Undef, Some(60), Some(63), vec![]),
+            ]);
+            module
+        };
+        for storage in [
+            spirv::StorageClass::StorageBuffer,
+            spirv::StorageClass::Uniform,
+        ] {
+            let storage_name = format!("{storage:?}");
+            assert_owned_raw_buffer_construction(
+                &buffer_module(
+                    storage,
+                    Instruction::new(Op::Load, Some(60), Some(40), vec![Operand::IdRef(62)]),
+                ),
+                &format!(
+                    "native emitter: owned Load violates its pointer-pointee and value-type \
+                     contract: pointer %62, of type %61 (TypePointer {storage_name} %15), \
+                     points at %15 (TypeFloat 32), but the result type is %60 (TypeVector %15 4)"
+                ),
+            );
+            assert_owned_raw_buffer_construction(
+                &buffer_module(
+                    storage,
+                    Instruction::new(
+                        Op::Store,
+                        None,
+                        None,
+                        vec![Operand::IdRef(62), Operand::IdRef(63)],
+                    ),
+                ),
+                &format!(
+                    "native emitter: owned Store violates its pointer-pointee and value-type \
+                     contract: pointer %62, of type %61 (TypePointer {storage_name} %15), \
+                     points at %15 (TypeFloat 32), but the stored value is %63, of type %60 \
+                     (TypeVector %15 4)"
+                ),
+            );
+            assert_owned_raw_buffer_construction(
+                &buffer_module(
+                    storage,
+                    Instruction::new(
+                        Op::CopyMemory,
+                        None,
+                        None,
+                        vec![Operand::IdRef(33), Operand::IdRef(62)],
+                    ),
+                ),
+                &format!(
+                    "native emitter: owned CopyMemory violates its pointer-pointee and value-type \
+                     contract: the target %33, of type %14 (TypePointer Function %12), points at \
+                     %12 (TypeInt 32 0), and the source %62, of type %61 (TypePointer \
+                     {storage_name} %15), points at %15 (TypeFloat 32)"
+                ),
+            );
+            assert_owned_type_construction(
+                &buffer_module(
+                    storage,
+                    Instruction::new(
+                        Op::Load,
+                        Some(15),
+                        Some(40),
+                        vec![
+                            Operand::IdRef(62),
+                            Operand::MemoryAccess(spirv::MemoryAccess::ALIGNED),
+                            Operand::LiteralBit32(3),
+                        ],
+                    ),
+                ),
+                "native emitter: owned Load violates its aligned memory-access contract",
+            );
+        }
     }
 
     #[test]
