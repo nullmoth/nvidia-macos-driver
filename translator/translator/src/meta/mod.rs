@@ -1512,29 +1512,41 @@ fn metadata_enabled_by_default(
 }
 
 pub(crate) fn specialize_function_constant_metadata(ll: &str) -> String {
+    const MARKER: &str = "!\"air.function_constant\"";
+    if !ll.contains(MARKER) {
+        return ll.to_string();
+    }
     let nodes = collect_nodes(ll);
     let static_int_globals = static_init_int_global_values(ll);
-    let marker = "!\"air.function_constant\"";
     let mut output = String::with_capacity(ll.len());
 
     for line in ll.split_inclusive('\n') {
+        if !line.contains(MARKER) {
+            output.push_str(line);
+            continue;
+        }
         let value = function_constant_gate_global(line, &nodes)
             .and_then(|global| static_int_globals.get(&global).copied());
         match value {
             Some(0) => {
-                output.push_str(&line.replacen(marker, "!\"air.function_constant_disabled\"", 1))
-            }
-            Some(_) => {
-                let rewritten = line.find(marker).and_then(|start| {
-                    let after_marker = &line[start + marker.len()..];
-                    let next_role = after_marker.find("!\"air.")?;
-                    Some(format!("{}{}", &line[..start], &after_marker[next_role..]))
-                });
-                if let Some(rewritten) = rewritten {
-                    output.push_str(&rewritten);
+                if let Some(start) = line.find(MARKER) {
+                    output.push_str(&line[..start]);
+                    output.push_str("!\"air.function_constant_disabled\"");
+                    output.push_str(&line[start + MARKER.len()..]);
                 } else {
                     output.push_str(line);
                 }
+            }
+            Some(_) => {
+                if let Some(start) = line.find(MARKER) {
+                    let after_marker = &line[start + MARKER.len()..];
+                    if let Some(next_role) = after_marker.find("!\"air.") {
+                        output.push_str(&line[..start]);
+                        output.push_str(&after_marker[next_role..]);
+                        continue;
+                    }
+                }
+                output.push_str(line);
             }
             None => output.push_str(line),
         }

@@ -46,12 +46,23 @@ pub(super) fn static_init_int_global_values(ll: &str) -> HashMap<String, u32> {
 }
 
 fn static_init_global_values(ll: &str) -> HashMap<String, StaticValue> {
-    let mut globals = parse_static_global_initializers(ll);
+    let globals = parse_static_global_initializers(ll);
+    if !ll.contains(crate::air_static_init::AIR_STATIC_INIT_SECTION) {
+        return globals;
+    }
+    let lines: Vec<&str> = ll.lines().collect();
+    static_init_global_values_from_lines(&lines, globals)
+}
+
+fn static_init_global_values_from_lines(
+    lines: &[&str],
+    mut globals: HashMap<String, StaticValue>,
+) -> HashMap<String, StaticValue> {
     let mut unknown_stores = HashSet::default();
     let mut env: HashMap<String, StaticValue> = HashMap::default();
     let mut in_static_init = false;
 
-    for raw in ll.lines() {
+    for raw in lines {
         let line = raw.split(';').next().unwrap_or(raw).trim();
         if line.starts_with("define ") {
             in_static_init = crate::air_static_init::define_line_declares_static_initializer(line);
@@ -109,24 +120,57 @@ fn static_init_global_values(ll: &str) -> HashMap<String, StaticValue> {
 }
 
 pub(crate) fn static_init_foldable_global_values(ll: &str) -> HashMap<String, StaticIntValue> {
-    let mut values = static_init_global_values(ll);
-    let mut derived_globals = ll
-        .lines()
-        .filter_map(|raw| {
-            let line = raw.split(';').next().unwrap_or(raw).trim();
-            (line.starts_with('@') && line.contains("air.fc_initializer"))
-                .then(|| line.split_once(" = ").map(|(name, _)| name.to_string()))
-                .flatten()
+    if !ll.contains(crate::air_static_init::AIR_STATIC_INIT_SECTION) {
+        return HashMap::default();
+    }
+    let lines: Vec<&str> = ll.lines().collect();
+    let globals = parse_static_global_initializers_from_lines(&lines);
+    static_init_foldable_raw_values_with_globals(&lines, &globals)
+        .into_iter()
+        .map(|(global, value)| {
+            let value = match value {
+                StaticValue::Bool(value) => StaticIntValue::Scalar(u32::from(value)),
+                StaticValue::Int(value) => StaticIntValue::Scalar(value as u32),
+                StaticValue::Vector(values) => {
+                    StaticIntValue::Vector(values.into_iter().map(|value| value as u32).collect())
+                }
+            };
+            (global, value)
         })
-        .collect::<HashSet<_>>();
+        .collect()
+}
+
+fn static_init_foldable_raw_values_with_globals(
+    lines: &[&str],
+    initial_globals: &HashMap<String, StaticValue>,
+) -> HashMap<String, StaticValue> {
+    let mut values = static_init_global_values_from_lines(lines, initial_globals.clone());
+    if values.is_empty() {
+        return values;
+    }
+    let mut derived_globals = HashSet::<String>::default();
+    let mut extended_derived_globals = HashSet::<String>::default();
+    for raw in lines {
+        let line = raw.split(';').next().unwrap_or(raw).trim();
+        if line.starts_with('@') && line.contains("air.fc_initializer") {
+            if let Some((name, _)) = line.split_once(" = ") {
+                if !is_standard_symbol(name) {
+                    extended_derived_globals.insert(name.to_string());
+                }
+                derived_globals.insert(name.to_string());
+            }
+        }
+    }
     let initializer_globals = derived_globals.clone();
     let mut derived_locals = HashSet::<String>::default();
+    let mut extended_derived_locals = HashSet::<String>::default();
     let mut in_constructor = false;
-    for raw in ll.lines() {
+    for raw in lines {
         let line = raw.split(';').next().unwrap_or(raw).trim();
         if line.starts_with("define ") {
             in_constructor = crate::air_static_init::define_line_declares_static_initializer(line);
             derived_locals.clear();
+            extended_derived_locals.clear();
             continue;
         }
         if line == "}" {
@@ -142,8 +186,12 @@ pub(crate) fn static_init_foldable_global_values(ll: &str) -> HashMap<String, St
             let target = parts.next().and_then(parse_global_name);
             if let (Some(value), Some(target)) = (value, target) {
                 if derived_locals.contains(value) || derived_globals.contains(value) {
+                    if !is_standard_symbol(&target) {
+                        extended_derived_globals.insert(target.clone());
+                    }
                     derived_globals.insert(target);
                 } else {
+                    extended_derived_globals.remove(&target);
                     derived_globals.remove(&target);
                 }
             }
@@ -152,91 +200,117 @@ pub(crate) fn static_init_foldable_global_values(ll: &str) -> HashMap<String, St
         let Some((result, rhs)) = line.split_once(" = ") else {
             continue;
         };
+        if !result.starts_with('%') {
+            continue;
+        }
         let literal_predicate =
             rhs.starts_with("icmp ") && !rhs.contains('%') && !rhs.contains('@');
-        if result.starts_with('%')
-            && (literal_predicate
-                || derived_globals
-                    .iter()
-                    .chain(&derived_locals)
-                    .any(|symbol| references_symbol(rhs, symbol)))
+        if literal_predicate
+            || contains_any_symbol(rhs, b'@', &derived_globals, &extended_derived_globals)
+            || contains_any_symbol(rhs, b'%', &derived_locals, &extended_derived_locals)
         {
+            if !is_standard_symbol(result) {
+                extended_derived_locals.insert(result.to_string());
+            }
             derived_locals.insert(result.to_string());
         }
     }
     values.retain(|global, _| derived_globals.contains(global));
-
-    let extended_names = values
-        .keys()
-        .filter(|name| !name.as_bytes()[1..].iter().all(|&b| symbol_byte(b)))
-        .cloned()
-        .collect::<Vec<_>>();
-    let mut in_static_init = false;
-    let mut in_function = false;
-    for raw in ll.lines() {
-        let line = raw.split(';').next().unwrap_or(raw).trim();
-        if line.starts_with("define ") {
-            in_function = true;
-            in_static_init = crate::air_static_init::define_line_declares_static_initializer(line);
-            continue;
-        }
-        if line == "}" {
-            in_function = false;
-            in_static_init = false;
-            continue;
-        }
-        if !in_function || in_static_init || line.is_empty() {
-            continue;
-        }
-        if !line.contains('@') {
-            continue;
-        }
-        let loaded = line
-            .split_once(" = load ")
-            .and_then(|(_, load)| parse_global_name(load));
-        for (start, _) in line.match_indices('@') {
-            if start != 0 && symbol_byte(line.as_bytes()[start - 1]) {
+    if !values.is_empty() {
+        let extended_names = values
+            .keys()
+            .filter(|name| !is_standard_symbol(name))
+            .cloned()
+            .collect::<Vec<_>>();
+        let mut in_static_init = false;
+        let mut in_function = false;
+        for raw in lines {
+            if values.is_empty() {
+                break;
+            }
+            let line = raw.split(';').next().unwrap_or(raw).trim();
+            if line.starts_with("define ") {
+                in_function = true;
+                in_static_init =
+                    crate::air_static_init::define_line_declares_static_initializer(line);
                 continue;
             }
-            let end = line.as_bytes()[start + 1..]
-                .iter()
-                .position(|&b| !symbol_byte(b))
-                .map_or(line.len(), |len| start + 1 + len);
-            let global = &line[start..end];
-            if loaded.as_deref() != Some(global) {
-                values.remove(global);
+            if line == "}" {
+                in_function = false;
+                in_static_init = false;
+                continue;
             }
-        }
-        for global in &extended_names {
-            if loaded.as_ref() != Some(global) && references_symbol(line, global) {
-                values.remove(global);
+            if !in_function || in_static_init || line.is_empty() || !line.contains('@') {
+                continue;
+            }
+            let loaded = line
+                .split_once(" = load ")
+                .and_then(|(_, load)| parse_global_name(load));
+            for_each_standard_symbol_ref(line, b'@', |global| {
+                if loaded.as_deref() != Some(global) {
+                    values.remove(global);
+                }
+            });
+            for global in &extended_names {
+                if loaded.as_ref() != Some(global) && references_symbol(line, global) {
+                    values.remove(global);
+                }
             }
         }
     }
     values.retain(|global, _| !initializer_globals.contains(global));
     values
-        .into_iter()
-        .map(|(global, value)| {
-            let value = match value {
-                StaticValue::Bool(value) => StaticIntValue::Scalar(u32::from(value)),
-                StaticValue::Int(value) => StaticIntValue::Scalar(value as u32),
-                StaticValue::Vector(values) => {
-                    StaticIntValue::Vector(values.into_iter().map(|value| value as u32).collect())
-                }
-            };
-            (global, value)
-        })
-        .collect()
 }
 
 fn symbol_byte(byte: u8) -> bool {
     matches!(byte, b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'_' | b'.' | b'$')
 }
 
+fn is_standard_symbol(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    bytes.len() > 1 && bytes[1..].iter().all(|&b| symbol_byte(b))
+}
+
+fn for_each_standard_symbol_ref<'a>(text: &'a str, prefix: u8, mut f: impl FnMut(&'a str)) {
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == prefix && (i == 0 || !symbol_byte(bytes[i - 1])) {
+            let mut end = i + 1;
+            while end < bytes.len() && symbol_byte(bytes[end]) {
+                end += 1;
+            }
+            if end > i + 1 {
+                f(&text[i..end]);
+            }
+            i = end;
+        } else {
+            i += 1;
+        }
+    }
+}
+
+fn contains_any_symbol(
+    text: &str,
+    prefix: u8,
+    standard: &HashSet<String>,
+    extended: &HashSet<String>,
+) -> bool {
+    let mut found = false;
+    if !standard.is_empty() && text.as_bytes().contains(&prefix) {
+        for_each_standard_symbol_ref(text, prefix, |sym| {
+            if standard.contains(sym) {
+                found = true;
+            }
+        });
+    }
+    found || (!extended.is_empty() && extended.iter().any(|sym| references_symbol(text, sym)))
+}
+
 fn references_symbol(text: &str, symbol: &str) -> bool {
     text.match_indices(symbol).any(|(start, _)| {
         let end = start + symbol.len();
-        let boundary = |byte: u8| !matches!(byte, b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'_' | b'.' | b'$');
+        let boundary = |byte: u8| !symbol_byte(byte);
         (start == 0 || boundary(text.as_bytes()[start - 1]))
             && (end == text.len() || boundary(text.as_bytes()[end]))
     })
@@ -245,6 +319,24 @@ fn references_symbol(text: &str, symbol: &str) -> bool {
 fn parse_static_global_initializers(ll: &str) -> HashMap<String, StaticValue> {
     let mut globals = HashMap::default();
     for raw in ll.lines() {
+        let line = raw.split(';').next().unwrap_or(raw).trim();
+        if !line.starts_with('@') || !(line.contains(" global ") || line.contains(" constant ")) {
+            continue;
+        }
+        let Some((name, rest)) = line.split_once(" = ") else {
+            continue;
+        };
+        let Some(value) = integer_initializer(rest) else {
+            continue;
+        };
+        globals.insert(name.trim().to_string(), value);
+    }
+    globals
+}
+
+fn parse_static_global_initializers_from_lines(lines: &[&str]) -> HashMap<String, StaticValue> {
+    let mut globals = HashMap::default();
+    for raw in lines {
         let line = raw.split(';').next().unwrap_or(raw).trim();
         if !line.starts_with('@') || !(line.contains(" global ") || line.contains(" constant ")) {
             continue;
@@ -343,12 +435,16 @@ fn eval_static_rhs(
     if rhs.contains("@air.is_function_constant_defined(") {
         return Some(StaticValue::Bool(false));
     }
-    if let Some((name, rest)) = ["umax", "umin", "smax", "smin"]
+    if let Some((name, rest)) = rhs.contains("@llvm.").then(|| {
+        [
+            ("umax", "@llvm.umax."),
+            ("umin", "@llvm.umin."),
+            ("smax", "@llvm.smax."),
+            ("smin", "@llvm.smin."),
+        ]
         .into_iter()
-        .find_map(|name| {
-            rhs.split_once(&format!("@llvm.{name}."))
-                .map(|(_, rest)| (name, rest))
-        })
+        .find_map(|(name, prefix)| rhs.split_once(prefix).map(|(_, rest)| (name, rest)))
+    }).flatten()
     {
         let arguments = rest.split_once('(')?.1.rsplit_once(')')?.0;
         let (lhs, rhs) = eval_binary_int(arguments, env, globals)?;
@@ -602,9 +698,9 @@ fn split_top_level(list: &str) -> Vec<&str> {
 }
 
 impl<'a> Layouts<'a> {
-    fn new(ll: &'a str) -> Self {
+    fn from_lines(lines: &[&'a str]) -> Self {
         let mut named = HashMap::default();
-        for raw in ll.lines() {
+        for raw in lines {
             let line = raw.trim();
             if !line.starts_with('%') {
                 continue;
@@ -726,9 +822,8 @@ impl<'a> Layouts<'a> {
 
 const STATIC_INIT_STEP_LIMIT: usize = 200_000; // chosen: the CA initializer runs ~600 instructions
 
-fn function_bodies(ll: &str) -> Vec<(bool, std::ops::Range<usize>)> {
+fn function_bodies_from_lines(lines: &[&str]) -> Vec<(bool, std::ops::Range<usize>)> {
     // (is static initializer, line range of the body) for every defined function
-    let lines: Vec<&str> = ll.lines().collect();
     let mut out = Vec::new();
     let mut i = 0;
     while i < lines.len() {
@@ -785,8 +880,9 @@ fn split_store(rest: &str) -> Option<(String, String, String)> {
     Some((value[..space].trim().to_string(), value[space..].trim().to_string(), addr.to_string()))
 }
 
-fn candidate_structs(ll: &str) -> HashSet<String> {
-    ll.lines()
+fn candidate_structs_from_lines(lines: &[&str]) -> HashSet<String> {
+    lines
+        .iter()
         .filter_map(|raw| {
             let line = raw.trim();
             if !line.starts_with('@') {
@@ -797,7 +893,7 @@ fn candidate_structs(ll: &str) -> HashSet<String> {
                 && rest.contains(" addrspace(2) global ")
                 && rest.contains(" zeroinitializer")
                 && !rest.contains("externally_initialized")
-                && rest.split(" global ").nth(1).is_some_and(|t| t.starts_with('%') || t.starts_with('{'));
+                && rest.split_once(" global ").is_some_and(|(_, t)| t.starts_with('%') || t.starts_with('{'));
             ok.then(|| name.trim().to_string())
         })
         .collect()
@@ -1061,28 +1157,34 @@ fn replace_local(text: &str, name: &str, literal: &str) -> String {
 }
 
 pub(crate) fn fold_static_init_struct_fields(ll: &str) -> Option<String> {
-    let structs = candidate_structs(ll);
-    if structs.is_empty() {
+    if !ll.contains(crate::air_static_init::AIR_STATIC_INIT_SECTION)
+        || !ll.contains(" zeroinitializer")
+    {
         return None;
     }
     let lines: Vec<&str> = ll.lines().collect();
-    let bodies = function_bodies(ll);
+    let structs = candidate_structs_from_lines(&lines);
+    if structs.is_empty() {
+        return None;
+    }
+    let bodies = function_bodies_from_lines(&lines);
     let inits: Vec<_> = bodies.iter().filter(|(init, _)| *init).collect();
     if inits.len() != 1 {
         return None;
     }
-    let globals = parse_static_global_initializers(ll);
-    let layouts = Layouts::new(ll);
+    let globals = parse_static_global_initializers_from_lines(&lines);
+    let layouts = Layouts::from_lines(&lines);
     let fields = run_static_init(&lines, inits[0].1.clone(), &structs, &globals, &layouts)?;
     if fields.is_empty() {
         return None;
     }
     // scalar values the initializer leaves behind, for select conditions in the shader's own functions
-    let scalars = {
-        let foldable = static_init_foldable_global_values(ll);
-        let values = static_init_global_values(ll);
-        values.into_iter().filter(|(k, _)| foldable.contains_key(k)).collect::<HashMap<_, _>>()
-    };
+    let scalars = static_init_foldable_raw_values_with_globals(&lines, &globals);
+    let extended_structs: Vec<String> = structs
+        .iter()
+        .filter(|s| !is_standard_symbol(s))
+        .cloned()
+        .collect();
     // every reference to a candidate outside the shader's functions must be its own definition or a used-list
     let mut safe: HashSet<String> = structs.clone();
     for raw in &lines {
@@ -1094,7 +1196,12 @@ pub(crate) fn fold_static_init_struct_fields(ll: &str) -> Option<String> {
         if defined == "@llvm.used" || defined == "@llvm.compiler.used" {
             continue;
         }
-        for s in &structs {
+        for_each_standard_symbol_ref(line, b'@', |sym| {
+            if defined != sym && structs.contains(sym) {
+                safe.remove(sym);
+            }
+        });
+        for s in &extended_structs {
             if defined != s && references_symbol(line, s) {
                 safe.remove(s);
             }
@@ -1109,14 +1216,36 @@ pub(crate) fn fold_static_init_struct_fields(ll: &str) -> Option<String> {
         }
         let mut derived: HashMap<String, Option<FieldKey>> = HashMap::default();
         let mut owner_of: HashMap<String, String> = HashMap::default();
+        let mut extended_owner_of: Vec<(String, String)> = Vec::new();
         let mut env: HashMap<String, StaticValue> = HashMap::default();
         let mut loads: Vec<(usize, String, String, FieldKey)> = Vec::new();
         for li in range.clone() {
             let line = lines[li].split(';').next().unwrap_or(lines[li]).trim();
-            let mut owners: Vec<String> = structs.iter().filter(|s| references_symbol(line, s)).cloned().collect();
-            for (d, o) in &owner_of {
-                if references_symbol(line, d) && !owners.contains(o) {
-                    owners.push(o.clone());
+            let mut owners: Vec<String> = Vec::new();
+            if line.contains('@') {
+                for_each_standard_symbol_ref(line, b'@', |sym| {
+                    if structs.contains(sym) && !owners.iter().any(|o| o == sym) {
+                        owners.push(sym.to_string());
+                    }
+                });
+                for s in &extended_structs {
+                    if references_symbol(line, s) && !owners.contains(s) {
+                        owners.push(s.clone());
+                    }
+                }
+            }
+            if !owner_of.is_empty() && line.contains('%') {
+                for_each_standard_symbol_ref(line, b'%', |sym| {
+                    if let Some(o) = owner_of.get(sym) {
+                        if !owners.contains(o) {
+                            owners.push(o.clone());
+                        }
+                    }
+                });
+                for (d, o) in &extended_owner_of {
+                    if references_symbol(line, d) && !owners.contains(o) {
+                        owners.push(o.clone());
+                    }
                 }
             }
             let Some((name, rhs)) = line.split_once(" = ") else {
@@ -1135,6 +1264,9 @@ pub(crate) fn fold_static_init_struct_fields(ll: &str) -> Option<String> {
             if let Some(rest) = rhs.strip_prefix("select ") {
                 let parts: Vec<&str> = rest.split(',').collect();
                 if parts.len() == 3 && owners.len() == 1 {
+                    if !is_standard_symbol(&name) {
+                        extended_owner_of.push((name.clone(), owners[0].clone()));
+                    }
                     owner_of.insert(name.clone(), owners[0].clone());
                     // decided by the initializer's values: the pointer is the chosen operand
                     let chosen = eval_bool_operand(parts[0], &env, &scalars).and_then(|cond| {
@@ -1148,6 +1280,9 @@ pub(crate) fn fold_static_init_struct_fields(ll: &str) -> Option<String> {
                 if let Some((base, src_ty, path)) = gep_parts(rhs) {
                     let base_at = if structs.contains(&base) { Some((base.clone(), 0)) } else { derived.get(&base).cloned().flatten() };
                     let at = base_at.and_then(|(g, off)| Some((g, off + layouts.gep_offset(&src_ty, &path)?)));
+                    if !is_standard_symbol(&name) {
+                        extended_owner_of.push((name.clone(), owners[0].clone()));
+                    }
                     owner_of.insert(name.clone(), owners[0].clone());
                     derived.insert(name, at);
                     continue;
@@ -1200,13 +1335,19 @@ pub(crate) fn fold_static_init_struct_fields(ll: &str) -> Option<String> {
             if let Some(def) = defs.get(&li) {
                 text.push_str(def);
             } else {
-                let mut line = lines[li].to_string();
-                for (name, literal) in &subs {
-                    if line.contains(name.as_str()) {
-                        line = replace_local(&line, name, literal);
+                let raw = lines[li];
+                if !raw.contains('%') {
+                    text.push_str(raw);
+                } else {
+                    let mut owned: Option<String> = None;
+                    for (name, literal) in &subs {
+                        let cur = owned.as_deref().unwrap_or(raw);
+                        if cur.contains(name.as_str()) {
+                            owned = Some(replace_local(cur, name, literal));
+                        }
                     }
+                    text.push_str(owned.as_deref().unwrap_or(raw));
                 }
-                text.push_str(&line);
             }
             text.push('\n');
         }
@@ -1672,5 +1813,60 @@ entry:
         assert_eq!(values.get("@high"), Some(&0x1234_5678));
         assert_eq!(values.get("@low"), Some(&0x9abc_def0));
         assert_eq!(values.get("@residue"), Some(&0));
+    }
+
+    #[test]
+    fn no_static_init_fixtures_take_fast_empty_path() {
+        for fixture in [
+            include_str!("../testdata/m42_mesh.ll"),
+            include_str!("../testdata/mesh_object.ll"),
+        ] {
+            assert!(static_init_foldable_global_values(fixture).is_empty());
+            assert!(fold_static_init_struct_fields(fixture).is_none());
+        }
+    }
+
+    #[test]
+    fn benchmark_static_init_foldable_large_constructor() {
+        let mut ll = String::from(
+            "@fc = internal addrspace(2) global i32 7, section \"air.fc_initializer\"\n",
+        );
+        for i in 0..128 {
+            ll.push_str(&format!(
+                "@cell{i} = internal addrspace(2) global i32 undef\n"
+            ));
+        }
+        ll.push_str(
+            "define internal void @init() section \"air.static_init\" {\n%x = load i32, ptr addrspace(2) @fc\n",
+        );
+        for i in 0..128 {
+            ll.push_str(&format!("%t{i} = add i32 %x, {i}\n"));
+            ll.push_str(&format!("store i32 %t{i}, ptr addrspace(2) @cell{i}\n"));
+        }
+        ll.push_str("ret void\n}\ndefine void @use() {\n");
+        for i in 0..512 {
+            ll.push_str(&format!(
+                "%v{i} = load i32, ptr addrspace(2) @cell{}\n",
+                i % 128
+            ));
+        }
+        ll.push_str("ret void\n}\n");
+
+        let t_ref = std::time::Instant::now();
+        let expected = reference_foldable(&ll);
+        let ref_elapsed = t_ref.elapsed();
+
+        let t_opt = std::time::Instant::now();
+        let actual = static_init_foldable_global_values(&ll);
+        let opt_elapsed = t_opt.elapsed();
+
+        assert_eq!(actual.len(), expected.len());
+        for (key, value) in expected {
+            assert_eq!(
+                format!("{:?}", actual.get(&key).unwrap()),
+                format!("{value:?}")
+            );
+        }
+        eprintln!("static_init_foldable (128 cells): ref={ref_elapsed:?}, opt={opt_elapsed:?}");
     }
 }

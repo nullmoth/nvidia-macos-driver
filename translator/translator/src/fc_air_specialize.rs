@@ -35,14 +35,7 @@ pub(crate) fn specialize_air_function_constants_unfolded<'a>(
         .into_iter()
         .map(|constant| (constant.index, constant))
         .collect::<BTreeMap<_, _>>();
-    let ignored = requested
-        .keys()
-        .filter(|index| !constants.contains_key(index))
-        .copied()
-        .collect::<Vec<_>>();
-    for index in &ignored {
-        requested.remove(index);
-    }
+    requested.retain(|index, _| constants.contains_key(index));
     if requested.is_empty() {
         return Ok(Cow::Borrowed(air_ll));
     }
@@ -57,15 +50,17 @@ pub(crate) fn specialize_air_function_constants_unfolded<'a>(
         })
         .collect::<Result<BTreeMap<_, _>, _>>()?;
 
+    let has_is_defined = air_ll.contains("@air.is_function_constant_defined(");
     let mut replaced = BTreeSet::new();
     let mut output = String::with_capacity(air_ll.len());
     for line in air_ll.split_inclusive('\n') {
-        if line.trim_start().starts_with("declare ") {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("declare ") {
             output.push_str(line);
             continue;
         }
-        if line.contains("@air.is_function_constant_defined(") {
-            let Some(index) = crate::fc_specialize::fc_init_index(line) else {
+        if has_is_defined && line.contains("@air.is_function_constant_defined(") {
+            let Some(index) = fc_init_index_fast(line) else {
                 return Err(
                     "air.is_function_constant_defined has no MTL_FC_INIT operand".to_string(),
                 );
@@ -84,12 +79,11 @@ pub(crate) fn specialize_air_function_constants_unfolded<'a>(
                 continue;
             }
         }
-        let declaration = line.trim_start();
-        if !declaration.starts_with('@') || !declaration.contains(" = ") {
+        if !trimmed.starts_with('@') || !trimmed.contains(" = ") {
             output.push_str(line);
             continue;
         }
-        let Some(index) = crate::fc_specialize::fc_init_index(line) else {
+        let Some(index) = fc_init_index_fast(line) else {
             output.push_str(line);
             continue;
         };
@@ -97,18 +91,14 @@ pub(crate) fn specialize_air_function_constants_unfolded<'a>(
             output.push_str(line);
             continue;
         };
-        let in_section = line.contains("air.fc_initializer");
-        let constant_needle = format!(" constant {type_name} undef");
-        let global_needle = format!(" global {type_name} undef");
-        let replacement = if line.contains(&constant_needle) {
-            Some((constant_needle, format!(" constant {literal}")))
-        } else if line.contains(&global_needle) {
-            Some((global_needle, format!(" global {literal}")))
-        } else {
-            None
-        };
-        let Some((needle, replacement)) = replacement else {
-            if !in_section {
+        let matched = find_undef_initializer(line, " constant ", type_name)
+            .map(|start| (" constant ", start))
+            .or_else(|| {
+                find_undef_initializer(line, " global ", type_name)
+                    .map(|start| (" global ", start))
+            });
+        let Some((kind, start)) = matched else {
+            if !line.contains("air.fc_initializer") {
                 output.push_str(line);
                 continue;
             }
@@ -116,7 +106,11 @@ pub(crate) fn specialize_air_function_constants_unfolded<'a>(
                 "function constant {index}: air.fc_initializer is not an undef {type_name} global"
             ));
         };
-        output.push_str(&line.replacen(&needle, &replacement, 1));
+        let end = start + kind.len() + type_name.len() + " undef".len();
+        output.push_str(&line[..start]);
+        output.push_str(kind);
+        output.push_str(literal);
+        output.push_str(&line[end..]);
         replaced.insert(index);
     }
 
@@ -133,6 +127,29 @@ pub(crate) fn specialize_air_function_constants_unfolded<'a>(
     Ok(Cow::Owned(
         crate::meta::specialize_function_constant_metadata(&output),
     ))
+}
+
+// Zero-allocation match of crate::fc_specialize::fc_init_index.
+fn fc_init_index_fast(name: &str) -> Option<u32> {
+    let (_, rest) = name.split_once("MTL_FC_INIT_")?;
+    let digit_len = rest.bytes().take_while(|b| b.is_ascii_digit()).count();
+    rest[..digit_len].parse::<u32>().ok()
+}
+
+fn find_undef_initializer(line: &str, kind: &str, type_name: &str) -> Option<usize> {
+    let mut offset = 0;
+    while let Some(pos) = line[offset..].find(kind) {
+        let start = offset + pos;
+        let rest = &line[start + kind.len()..];
+        if let Some(after_type) = rest.strip_prefix(type_name) {
+            if after_type.starts_with(" undef") {
+                return Some(start);
+            }
+        }
+        // `kind` starts with an ASCII space, so start + 1 is always a UTF-8 boundary.
+        offset = start + 1;
+    }
+    None
 }
 
 fn llvm_typed_literal(
@@ -425,5 +442,69 @@ define void @main(ptr addrspace(2) %buf) {
         assert!(specialize_air_function_constants(ll, &[(9, vec![1])]).is_ok());
         assert!(specialize_air_function_constants(ll, &[(0, vec![2])]).is_err());
         assert!(specialize_air_function_constants(ll, &[(0, vec![1, 0])]).is_err());
+    }
+
+    #[test]
+    fn fast_helpers_match_original_semantics_and_cow_borrowing() {
+        for sample in [
+            "@enabled.MTL_FC_INIT_0_b = internal constant i8 undef",
+            "@no_dot_MTL_FC_INIT_42_i = internal global i32 undef",
+            "@bad.MTL_FC_INIT_xyz = internal constant i8 undef",
+            "@plain = internal constant i8 0",
+        ] {
+            assert_eq!(
+                fc_init_index_fast(sample),
+                crate::fc_specialize::fc_init_index(sample),
+                "{sample}"
+            );
+        }
+
+        for fixture in [
+            include_str!("testdata/m42_mesh.ll"),
+            include_str!("testdata/mesh_object.ll"),
+        ] {
+            let empty = specialize_air_function_constants(fixture, &[]).expect("empty");
+            assert!(matches!(empty, Cow::Borrowed(_)));
+            assert_eq!(empty.as_ref(), fixture);
+
+            let unknown = specialize_air_function_constants(fixture, &[(99, vec![1])])
+                .expect("unknown");
+            assert!(matches!(unknown, Cow::Borrowed(_)));
+            assert_eq!(unknown.as_ref(), fixture);
+        }
+    }
+
+    #[test]
+    fn benchmark_specialize_with_and_without_static_init() {
+        let mut plain_ll = String::new();
+        for i in 0..32u32 {
+            plain_ll.push_str(&format!(
+                "@fc_{i}.MTL_FC_INIT_{i}_b = internal addrspace(2) externally_initialized constant i8 undef, section \"air.fc_initializer\", align 1\n"
+            ));
+        }
+        plain_ll.push_str("define void @main() {\n");
+        for i in 0..500u32 {
+            plain_ll.push_str(&format!("  %r{i} = add i32 {i}, 1\n"));
+        }
+        plain_ll.push_str("  ret void\n}\n");
+        let plain_values: Vec<(u32, Vec<u8>)> = (0..32u32).map(|i| (i, vec![(i & 1) as u8])).collect();
+
+        let t_plain = std::time::Instant::now();
+        for _ in 0..50 {
+            let out = specialize_air_function_constants(&plain_ll, &plain_values).expect("plain");
+            assert!(matches!(out, Cow::Owned(_)));
+        }
+        let plain_elapsed = t_plain.elapsed();
+
+        let cfg_values = vec![(0, vec![0]), (1, vec![3]), (2, vec![7, 5])];
+        let t_cfg = std::time::Instant::now();
+        for _ in 0..200 {
+            let out = specialize_air_function_constants(CONFIG_STRUCT, &cfg_values).expect("cfg");
+            assert!(out.contains("%sum = add i8 3, 70"));
+        }
+        let cfg_elapsed = t_cfg.elapsed();
+        eprintln!(
+            "specialize_air_function_constants: plain_32fc_x50={plain_elapsed:?}, config_struct_x200={cfg_elapsed:?}"
+        );
     }
 }
