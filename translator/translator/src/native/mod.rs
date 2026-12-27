@@ -35,6 +35,7 @@ mod owned_cfg;
 mod parse;
 mod private_vector_word;
 mod psb;
+mod ptr_byte_loop;
 mod ptr_phi_load;
 mod ptr_table_offsets;
 mod psb_value_select;
@@ -116,6 +117,14 @@ fn lower_air_text_rest_inner(san_ll: &str) -> std::borrow::Cow<'_, str> {
             std::borrow::Cow::Owned(ptr_phi_load::sink_pointer_phi_loads_owned(owned))
         }
     } };
+    let lowered = match lowered {
+        std::borrow::Cow::Borrowed(borrowed) => {
+            ptr_byte_loop::lower_pointer_byte_fill_loops(borrowed)
+        }
+        std::borrow::Cow::Owned(owned) => {
+            std::borrow::Cow::Owned(ptr_byte_loop::lower_pointer_byte_fill_loops_owned(owned))
+        }
+    };
     match lowered {
         std::borrow::Cow::Borrowed(borrowed) => inline::forward_builder_pointer_fields(borrowed),
         std::borrow::Cow::Owned(owned) => match inline::forward_builder_pointer_fields(&owned) {
@@ -139,14 +148,14 @@ pub(crate) fn lower_air_text_owned(san_ll: String) -> String {
         std::borrow::Cow::Owned(lowered) => Some(lowered),
     };
     let san_ll = lowered_icb.unwrap_or(san_ll);
-    let lowered = ptr_phi_load::sink_pointer_phi_loads_owned(ptr_table_offsets::offset_pointer_tables_owned(atomicrmw_text::lower_raw_atomicrmw_owned(
+    let lowered = ptr_byte_loop::lower_pointer_byte_fill_loops_owned(ptr_phi_load::sink_pointer_phi_loads_owned(ptr_table_offsets::offset_pointer_tables_owned(atomicrmw_text::lower_raw_atomicrmw_owned(
         dynamic_memcpy::lower_dynamic_length_memcpy_owned(async_copy::lower_simdgroup_async_copy_owned(
             match cl_constant::lower_cl_constant_args(&san_ll) {
                 std::borrow::Cow::Borrowed(_) => san_ll,
                 std::borrow::Cow::Owned(lowered) => lowered,
             },
         )),
-    )));
+    ))));
     match inline::forward_builder_pointer_fields(&lowered) {
         std::borrow::Cow::Borrowed(_) => lowered,
         std::borrow::Cow::Owned(forwarded) => forwarded,
