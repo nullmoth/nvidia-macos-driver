@@ -113,6 +113,7 @@ fn emit_vulkan_spirv_inner(
         let whole_inline = failure.rejected.cursor_call_sites.is_empty()
             && !inlined_all
             && (failure.error.contains("an unmodeled pointer placeholder")
+                || failure.error.contains("unsupported local pointer select")
                 || (failure.error.contains("ray query: the acceleration structure operand")
                     && failure.error.contains("has no definition")));
         let Some(spliced) = (if whole_inline {

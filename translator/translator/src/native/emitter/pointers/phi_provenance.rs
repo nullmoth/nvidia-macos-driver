@@ -17,47 +17,44 @@ impl Emitter {
         else {
             return Ok(None);
         };
-        if template.indices.len() != 1 {
+        if template.indices.is_empty() {
             return Ok(None);
         }
-        let index_ty = template.indices[0].ty.clone();
-        let true_is_null = matches!(true_value, LlValue::Zero);
-        let false_is_null = matches!(false_value, LlValue::Zero);
-        let true_provenance = if true_is_null {
-            GepProvenance {
-                root: template.root,
-                addrspace: template.addrspace,
-                source_ty: template.source_ty.clone(),
-                indices: vec![TypedValue {
-                    ty: index_ty.clone(),
-                    value: LlValue::Int(0),
-                }],
-                root_indices: None,
-                root_is_indexed_container: template.root_is_indexed_container,
+        let forward_index_ty = (template.indices.len() == 1).then(|| &template.indices[0].ty);
+        let null_provenance = |template: &GepProvenance| -> Option<GepProvenance> {
+            let mut provenance = template.clone();
+            provenance.root_indices = None;
+            let mut selected_ty = provenance.source_ty.clone();
+            for (position, index) in provenance.indices.iter_mut().enumerate() {
+                let structural =
+                    structural_pointer_index(position, &mut selected_ty, index, false)?;
+                if !structural {
+                    index.value = LlValue::Int(0);
+                }
             }
+            Some(provenance)
+        };
+        let true_provenance = if matches!(true_value, LlValue::Zero) {
+            let Some(provenance) = null_provenance(&template) else {
+                return Ok(None);
+            };
+            provenance
         } else {
             let Some(provenance) =
-                self.provenance_for_pointer_value(true_value, Some(&template), Some(&index_ty))?
+                self.provenance_for_pointer_value(true_value, Some(&template), forward_index_ty)?
             else {
                 return Ok(None);
             };
             provenance
         };
-        let false_provenance = if false_is_null {
-            GepProvenance {
-                root: template.root,
-                addrspace: template.addrspace,
-                source_ty: template.source_ty.clone(),
-                indices: vec![TypedValue {
-                    ty: index_ty.clone(),
-                    value: LlValue::Int(0),
-                }],
-                root_indices: None,
-                root_is_indexed_container: template.root_is_indexed_container,
-            }
+        let false_provenance = if matches!(false_value, LlValue::Zero) {
+            let Some(provenance) = null_provenance(&template) else {
+                return Ok(None);
+            };
+            provenance
         } else {
             let Some(provenance) =
-                self.provenance_for_pointer_value(false_value, Some(&template), Some(&index_ty))?
+                self.provenance_for_pointer_value(false_value, Some(&template), forward_index_ty)?
             else {
                 return Ok(None);
             };
@@ -65,37 +62,84 @@ impl Emitter {
         };
         if !compatible_pointer_provenance(&template, &true_provenance)
             || !compatible_pointer_provenance(&template, &false_provenance)
-            || true_provenance.indices.len() != 1
-            || false_provenance.indices.len() != 1
+            || true_provenance.indices.len() != template.indices.len()
+            || false_provenance.indices.len() != template.indices.len()
+            || true_provenance
+                .indices
+                .iter()
+                .zip(&template.indices)
+                .any(|(index, template_index)| index.ty != template_index.ty)
+            || false_provenance
+                .indices
+                .iter()
+                .zip(&template.indices)
+                .any(|(index, template_index)| index.ty != template_index.ty)
         {
             return Ok(None);
         }
 
-        let result_type = self.type_id(&index_ty)?;
-        let index_name = pointer_index_name(name);
-        let result = self.result_id(&index_name, &index_ty)?;
-        let true_index = &true_provenance.indices[0];
-        let false_index = &false_provenance.indices[0];
-        let true_id = self.value_id_in(&true_index.value, &true_index.ty, instructions)?;
-        let false_id = self.value_id_in(&false_index.value, &false_index.ty, instructions)?;
-        instructions.push(Self::inst(
-            Op::Select,
-            Some(result_type),
-            Some(result),
-            vec![
-                Operand::IdRef(cond_id),
-                Operand::IdRef(true_id),
-                Operand::IdRef(false_id),
-            ],
-        ));
+        // Validate every structural index before emitting any OpSelect so a mismatch
+        // at a later index position leaves `instructions` and `self.values` untouched.
+        let mut structural_flags = Vec::with_capacity(template.indices.len());
+        let mut selected_ty = template.source_ty.clone();
+        for (position, template_index) in template.indices.iter().enumerate() {
+            let Some(structural_literal) =
+                structural_pointer_index(position, &mut selected_ty, template_index, false)
+            else {
+                return Ok(None);
+            };
+            if structural_literal
+                && (true_provenance.indices[position].value != template_index.value
+                    || false_provenance.indices[position].value != template_index.value)
+            {
+                return Ok(None);
+            }
+            structural_flags.push(structural_literal);
+        }
+
+        let mut merged_indices = Vec::with_capacity(template.indices.len());
+        for ((position, template_index), structural_literal) in
+            template.indices.iter().enumerate().zip(structural_flags)
+        {
+            if structural_literal {
+                merged_indices.push(template_index.clone());
+                continue;
+            }
+            let true_index = &true_provenance.indices[position];
+            let false_index = &false_provenance.indices[position];
+            let index_name = if template.indices.len() == 1 {
+                pointer_index_name(name)
+            } else {
+                format!("{}.{position}", pointer_index_name(name))
+            };
+            if true_index.value == false_index.value && !self.values.contains_key(&index_name) {
+                merged_indices.push(true_index.clone());
+                continue;
+            }
+            let result_type = self.type_id(&template_index.ty)?;
+            let result = self.result_id(&index_name, &template_index.ty)?;
+            let true_id = self.value_id_in(&true_index.value, &true_index.ty, instructions)?;
+            let false_id = self.value_id_in(&false_index.value, &false_index.ty, instructions)?;
+            instructions.push(Self::inst(
+                Op::Select,
+                Some(result_type),
+                Some(result),
+                vec![
+                    Operand::IdRef(cond_id),
+                    Operand::IdRef(true_id),
+                    Operand::IdRef(false_id),
+                ],
+            ));
+            merged_indices.push(TypedValue {
+                ty: template_index.ty.clone(),
+                value: LlValue::Local(index_name),
+            });
+        }
         Ok(Some(GepProvenance {
             root: template.root,
             addrspace: template.addrspace,
             source_ty: template.source_ty,
-            indices: vec![TypedValue {
-                ty: index_ty,
-                value: LlValue::Local(index_name),
-            }],
+            indices: merged_indices,
             root_indices: None,
             root_is_indexed_container: template.root_is_indexed_container,
         }))
