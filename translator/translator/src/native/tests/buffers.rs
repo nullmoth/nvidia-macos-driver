@@ -14564,3 +14564,287 @@ declare { i32, float, i32, i32, i8 addrspace(1)*, i32, i32, <2 x float>, i1 } @a
     );
     tools::spirv_val_bytes(&spv, &tmp).expect("spirv-val");
 }
+
+#[test]
+fn native_chained_raw_pointer_phi_tracks_nullness_across_merges() {
+    let ll = r#"
+target triple = "spirv-unknown-vulkan1.2"
+define void @k(ptr addrspace(1) %buf, ptr addrspace(1) %flag, ptr addrspace(1) %out) {
+entry:
+  %f0 = load i32, ptr addrspace(1) %flag, align 4
+  %c0 = icmp ne i32 %f0, 0
+  %c1 = icmp ugt i32 %f0, 1
+  br i1 %c0, label %from_buf, label %merge1
+
+from_buf:
+  %start = getelementptr inbounds i8, ptr addrspace(1) %buf, i64 4
+  br label %merge1
+
+merge1:
+  %p1 = phi ptr addrspace(1) [ null, %entry ], [ %start, %from_buf ]
+  br i1 %c1, label %other, label %merge2
+
+other:
+  %alt = getelementptr inbounds i8, ptr addrspace(1) %buf, i64 8
+  br label %merge2
+
+merge2:
+  %p2 = phi ptr addrspace(1) [ %p1, %merge1 ], [ %alt, %other ]
+  %isnull = icmp eq ptr addrspace(1) %p2, null
+  %encoded = zext i1 %isnull to i32
+  store i32 %encoded, ptr addrspace(1) %out, align 4
+  ret void
+}
+
+!air.kernel = !{!0}
+!0 = !{ptr @k, !1, !2}
+!1 = !{}
+!2 = !{!3, !4, !5}
+!3 = !{i32 0, !"air.buffer", !"air.buffer_size", i32 16, !"air.location_index", i32 0, i32 1, !"air.read", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"uint", !"air.arg_name", !"buf"}
+!4 = !{i32 1, !"air.buffer", !"air.buffer_size", i32 4, !"air.location_index", i32 1, i32 1, !"air.read", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"uint", !"air.arg_name", !"flag"}
+!5 = !{i32 2, !"air.buffer", !"air.buffer_size", i32 4, !"air.location_index", i32 2, i32 1, !"air.write", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"uint", !"air.arg_name", !"out"}
+"#;
+    let raw_spv = super::super::emit_vulkan_spirv_all_buffers_raw(ll)
+        .expect("chained raw pointer phi nullness");
+    let raw_module = load_bytes(&raw_spv).expect("load spv");
+    let spv = passes::transform(
+        raw_module,
+        Stage::Kernel,
+        None,
+        None,
+        meta::parse_air_kernel_meta(ll).as_ref(),
+        meta::entry_name(ll, "kernel").as_deref(),
+    )
+    .expect("interface transform")
+    .assemble()
+    .iter()
+    .flat_map(|word| word.to_le_bytes())
+    .collect::<Vec<_>>();
+    let module = load_bytes(&spv).expect("load transformed spv");
+    let asm = disassemble(&spv).expect("disassemble");
+    let bool_types = module
+        .types_global_values
+        .iter()
+        .filter(|inst| inst.class.opcode == Op::TypeBool)
+        .filter_map(|inst| inst.result_id)
+        .collect::<HashSet<_>>();
+    let bool_phis = module
+        .functions
+        .iter()
+        .flat_map(|f| f.blocks.iter())
+        .flat_map(|b| b.instructions.iter())
+        .filter(|inst| {
+            inst.class.opcode == Op::Phi
+                && inst.result_type.is_some_and(|ty| bool_types.contains(&ty))
+        })
+        .count();
+    assert!(
+        bool_phis >= 2,
+        "expected nullness phis at both %p1 and %p2, found {bool_phis}:\n{asm}"
+    );
+    assert!(!asm.contains("OpPtrEqual"), "{asm}");
+    let tmp = std::env::temp_dir().join(format!(
+        "metal2vulkan_chained_raw_ptr_phi_nullness_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::create_dir_all(&tmp);
+    tools::spirv_val_bytes(&spv, &tmp).expect("spirv-val");
+}
+
+#[test]
+fn native_derived_gep_and_select_pointer_nullness_is_tracked_for_compare_and_call() {
+    let ll = r#"
+target triple = "spirv-unknown-vulkan1.2"
+define internal i1 @nullable_helper(ptr addrspace(1) %maybe, i1 %choose) {
+entry:
+  br i1 %choose, label %check, label %other
+check:
+  %isnull = icmp eq ptr addrspace(1) %maybe, null
+  br label %merge
+other:
+  br label %merge
+merge:
+  %res = phi i1 [ %isnull, %check ], [ false, %other ]
+  ret i1 %res
+}
+
+define void @k(ptr addrspace(1) %buf, ptr addrspace(1) %flag, ptr addrspace(1) %out) {
+entry:
+  %f = load i32, ptr addrspace(1) %flag, align 4
+  %cond = icmp ne i32 %f, 0
+  %a = getelementptr inbounds i8, ptr addrspace(1) %buf, i64 4
+  %b = getelementptr inbounds i8, ptr addrspace(1) %buf, i64 8
+  %sel = select i1 %cond, ptr addrspace(1) %a, ptr addrspace(1) %b
+  %sel_null = icmp eq ptr addrspace(1) %sel, null
+  %call_null = call i1 @nullable_helper(ptr addrspace(1) null, i1 %cond)
+  %call_nonnull = call i1 @nullable_helper(ptr addrspace(1) %a, i1 %cond)
+  %any0 = or i1 %sel_null, %call_null
+  %any1 = or i1 %any0, %call_nonnull
+  %word = zext i1 %any1 to i32
+  store i32 %word, ptr addrspace(1) %out, align 4
+  ret void
+}
+
+!air.kernel = !{!0}
+!0 = !{ptr @k, !1, !2}
+!1 = !{}
+!2 = !{!3, !4, !5}
+!3 = !{i32 0, !"air.buffer", !"air.buffer_size", i32 16, !"air.location_index", i32 0, i32 1, !"air.read", !"air.address_space", i32 1, !"air.arg_type_size", i32 1, !"air.arg_type_align_size", i32 1, !"air.arg_type_name", !"uchar", !"air.arg_name", !"buf"}
+!4 = !{i32 1, !"air.buffer", !"air.buffer_size", i32 4, !"air.location_index", i32 1, i32 1, !"air.read", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"uint", !"air.arg_name", !"flag"}
+!5 = !{i32 2, !"air.buffer", !"air.buffer_size", i32 4, !"air.location_index", i32 2, i32 1, !"air.write", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"uint", !"air.arg_name", !"out"}
+"#;
+    let raw_spv = emit_vulkan_spirv(ll).expect("derived gep and select nullness");
+    let raw_module = load_bytes(&raw_spv).expect("load spv");
+    let spv = passes::transform(
+        raw_module,
+        Stage::Kernel,
+        None,
+        None,
+        meta::parse_air_kernel_meta(ll).as_ref(),
+        meta::entry_name(ll, "kernel").as_deref(),
+    )
+    .expect("interface transform")
+    .assemble()
+    .iter()
+    .flat_map(|word| word.to_le_bytes())
+    .collect::<Vec<_>>();
+    let asm = disassemble(&spv).expect("disassemble");
+    assert!(asm.contains("OpConstantFalse"), "{asm}");
+    assert!(!asm.contains("OpPtrEqual"), "{asm}");
+    let tmp = std::env::temp_dir().join(format!(
+        "metal2vulkan_derived_ptr_nullness_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::create_dir_all(&tmp);
+    tools::spirv_val_bytes(&spv, &tmp).expect("spirv-val");
+}
+
+#[test]
+fn native_bda_loaded_pointer_alias_preserves_dynamic_nullness_through_phi() {
+    let ll = r#"
+target triple = "spirv-unknown-vulkan1.2"
+define void @k(ptr addrspace(1) %in, ptr addrspace(1) %flag, ptr addrspace(1) %out) {
+entry:
+  %f = load i32, ptr addrspace(1) %flag, align 4
+  %cond = icmp ne i32 %f, 0
+  br i1 %cond, label %loaded_branch, label %direct_branch
+
+loaded_branch:
+  %loaded = load ptr addrspace(1), ptr addrspace(1) %in, align 8
+  %alias = bitcast ptr addrspace(1) %loaded to ptr addrspace(1)
+  %zero_gep = getelementptr inbounds i8, ptr addrspace(1) %alias, i64 0
+  br label %merge
+
+direct_branch:
+  br label %merge
+
+merge:
+  %merged = phi ptr addrspace(1) [ %zero_gep, %loaded_branch ], [ %in, %direct_branch ]
+  %isnull = icmp eq ptr addrspace(1) %merged, null
+  %word = zext i1 %isnull to i32
+  store i32 %word, ptr addrspace(1) %out, align 4
+  ret void
+}
+
+!air.kernel = !{!0}
+!0 = !{ptr @k, !1, !2}
+!1 = !{}
+!2 = !{!3, !4, !5}
+!3 = !{i32 0, !"air.buffer", !"air.buffer_size", i32 8, !"air.location_index", i32 0, i32 1, !"air.read", !"air.address_space", i32 1, !"air.arg_type_size", i32 8, !"air.arg_type_align_size", i32 8, !"air.arg_type_name", !"ulong", !"air.arg_name", !"in"}
+!4 = !{i32 1, !"air.buffer", !"air.buffer_size", i32 4, !"air.location_index", i32 1, i32 1, !"air.read", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"uint", !"air.arg_name", !"flag"}
+!5 = !{i32 2, !"air.buffer", !"air.buffer_size", i32 4, !"air.location_index", i32 2, i32 1, !"air.write", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"uint", !"air.arg_name", !"out"}
+"#;
+    let raw_spv = super::super::emit_vulkan_spirv_all_buffers_raw_bda(ll)
+        .expect("bda alias nullness phi");
+    let raw_module = load_bytes(&raw_spv).expect("load spv");
+    let spv = passes::transform(
+        raw_module,
+        Stage::Kernel,
+        None,
+        None,
+        meta::parse_air_kernel_meta(ll).as_ref(),
+        meta::entry_name(ll, "kernel").as_deref(),
+    )
+    .expect("interface transform")
+    .assemble()
+    .iter()
+    .flat_map(|word| word.to_le_bytes())
+    .collect::<Vec<_>>();
+    let module = load_bytes(&spv).expect("load transformed spv");
+    let asm = disassemble(&spv).expect("disassemble");
+    let bool_types = module
+        .types_global_values
+        .iter()
+        .filter(|inst| inst.class.opcode == Op::TypeBool)
+        .filter_map(|inst| inst.result_id)
+        .collect::<HashSet<_>>();
+    let iequal_ids = module
+        .functions
+        .iter()
+        .flat_map(|f| f.blocks.iter())
+        .flat_map(|b| b.instructions.iter())
+        .filter(|inst| inst.class.opcode == Op::IEqual)
+        .filter_map(|inst| inst.result_id)
+        .collect::<HashSet<_>>();
+    assert!(
+        !iequal_ids.is_empty(),
+        "loaded device-address nullness must emit OpIEqual:\n{asm}"
+    );
+    let phi_uses_iequal = module
+        .functions
+        .iter()
+        .flat_map(|f| f.blocks.iter())
+        .flat_map(|b| b.instructions.iter())
+        .any(|inst| {
+            inst.class.opcode == Op::Phi
+                && inst.result_type.is_some_and(|ty| bool_types.contains(&ty))
+                && inst.operands.iter().any(|op| {
+                    matches!(op, Operand::IdRef(id) if iequal_ids.contains(id))
+                })
+        });
+    assert!(
+        phi_uses_iequal,
+        "loaded device-address nullness must be preserved through alias/zero-gep/phi:\n{asm}"
+    );
+    assert!(!asm.contains("OpPtrEqual"), "{asm}");
+    let tmp = std::env::temp_dir().join(format!(
+        "metal2vulkan_bda_alias_nullness_phi_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::create_dir_all(&tmp);
+    tools::spirv_val_bytes(&spv, &tmp).expect("spirv-val");
+}
+
+#[test]
+fn native_gep_of_nullable_select_does_not_assume_non_null() {
+    let ll = r#"
+target triple = "spirv-unknown-vulkan1.2"
+define void @k(ptr addrspace(1) %buf, ptr addrspace(1) %flag, ptr addrspace(1) %out) {
+entry:
+  %f = load i32, ptr addrspace(1) %flag, align 4
+  %cond = icmp ne i32 %f, 0
+  %a = getelementptr inbounds i8, ptr addrspace(1) %buf, i64 4
+  %sel = select i1 %cond, ptr addrspace(1) %a, ptr addrspace(1) null
+  %g = getelementptr inbounds i8, ptr addrspace(1) %sel, i64 4
+  %isnull = icmp eq ptr addrspace(1) %g, null
+  %word = zext i1 %isnull to i32
+  store i32 %word, ptr addrspace(1) %out, align 4
+  ret void
+}
+
+!air.kernel = !{!0}
+!0 = !{ptr @k, !1, !2}
+!1 = !{}
+!2 = !{!3, !4, !5}
+!3 = !{i32 0, !"air.buffer", !"air.buffer_size", i32 16, !"air.location_index", i32 0, i32 1, !"air.read", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"uint", !"air.arg_name", !"buf"}
+!4 = !{i32 1, !"air.buffer", !"air.buffer_size", i32 4, !"air.location_index", i32 1, i32 1, !"air.read", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"uint", !"air.arg_name", !"flag"}
+!5 = !{i32 2, !"air.buffer", !"air.buffer_size", i32 4, !"air.location_index", i32 2, i32 1, !"air.write", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"uint", !"air.arg_name", !"out"}
+"#;
+    if let Ok(spv) = emit_vulkan_spirv(ll) {
+        let asm = disassemble(&spv).expect("disassemble");
+        assert!(
+            !asm.contains("OpConstantFalse") || asm.contains("OpLogicalNot"),
+            "GEP of a nullable select must never silently fold to non-null:\n{asm}"
+        );
+    }
+}

@@ -637,12 +637,7 @@ impl Emitter {
             self.record_phi_edge_instructions(predecessor, edge_instructions);
         }
         instructions.push(Self::inst(Op::Phi, Some(result_type), Some(result), ops));
-        if incoming
-            .iter()
-            .any(|(value, _)| matches!(value, LlValue::Zero))
-        {
-            self.emit_pointer_nullness_phi(name, incoming, result_ty, instructions)?;
-        }
+        self.track_raw_pointer_phi_nullness(name, incoming, result_ty, instructions)?;
         self.pointer_storage
             .insert(name.to_string(), llvm_pointer_storage(*addrspace)?);
         self.pointer_pointees

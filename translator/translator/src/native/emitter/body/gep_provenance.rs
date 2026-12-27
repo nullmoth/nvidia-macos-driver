@@ -125,8 +125,9 @@ impl Emitter {
                 self.pointer_pointees
                     .insert(name.to_string(), pointee.clone());
                 if !self.pointer_phi_values.is_empty() {
-                    let is_null = self.const_bool(false)?;
-                    self.record_pointer_nullness(name.to_string(), is_null);
+                    if let Some(is_null) = self.resolve_pointer_nullness(&gep.base.value)? {
+                        self.record_pointer_nullness(name.to_string(), is_null);
+                    }
                     self.materialize_raw_byte_index(name, &raw, true, instructions)?;
                     if self.raw_pointer_word_aligned(&raw) {
                         self.materialize_raw_word_index(name, &raw, true, instructions)?;
