@@ -129,6 +129,29 @@ the budget is spent. Logged values on the test machine with the 4K 152 Hz extern
 display: `debug.nvrmfb_vram_budget_bytes` 59441152, `debug.nvrmfb_vram_display_bytes` 192217088,
 `debug.nvrmfb_vram_sysmem` 6.
 
+## Mode-6 GPU-VA release leak (VRAM accounting, RM allocation failures, NVDEC stalls)
+
+A mode-6 grant allocates real video memory (`fKms->allocateMemory`, `useVideoMemory`) and maps it through the GPU's page
+tables (`nvrm_gpuva_alloc` + `nvrm_gpuva_map`, one `NV50_MEMORY_VIRTUAL` object per grant). Its release path in
+`NVRMFB::vramRelease` was gated on `!r->kva && r->phys` to recognise a mode-6 grant, but NVAccel's release request
+(`NVVidMemory::releaseVram`) carries only handle/kva/size/cookie: `phys` is 0. The mode-6 branch therefore never ran —
+the GPU-VA object and its DMA mapping were never unmapped or freed, and `gMode6Bytes` never decremented. After ~1.5 h of
+Mirrorcord use the counter read 7.1 GB on the 4 GB card, `NVKMS-rm: ALLOC class 0x40 parent 0x10001 -> status 0x51`
+flooded the log, mode-6 grants and NVDEC sessions failed (`nvdecvt: startSession: NVDEC session failed`), and the app
+froze. The `NVMTL_NO_NVDEC=1` workaround only delayed it: the leak is in the generic mode-6 release path, not in a
+decoder.
+
+The fix finds a mode-6 grant by its allocation cookie (a 1024-entry record table; it was 256 entries and never drained
+because releases could not find the record), records the RM memory handle from the map reply so `nvrm_gpuva_free` can
+unmap (`NV04_UNMAP_MEMORY_DMA`) before freeing the VA, and decrements `gMode6Bytes` by the recorded size. The
+`nvrmfb_vram_mode6_count` / `_fail` sysctls were declared but never registered; they are now, with
+`nvrmfb_vram_mode6_va` (live GPU-VA records).
+
+Measured after the fix (same machine, Mirrorcord with `NVMTL_NVENCVT=Mirrorcord`, H.264 1200x1718 @ 60 fps, 12 min
+continuous): `nvrmfb_vram_mode6` 606 MB steady (490 grants, 455 releases, `nvrmfb_vram_mode6_va` 69),
+`nvaccel_vm_alloc` 540, zero `ALLOC class 0x40` failures, zero decode errors, `video feed: 60.0 fps, frame age median
+49 ms, dropped 0`. Before the fix the same run reached 7.1 GB and stalled.
+
 ## Related issues
 
 * #1405 / #1667: cold-boot DSC caps never read -> DSC-only modes pruned

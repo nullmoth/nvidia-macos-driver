@@ -125,14 +125,20 @@ static SInt64 gMode6Bytes = 0;
 static int gCntMode6 = 0, gCntMode6Fail = 0;
 struct NVRMGpuVaRequest gMode6Last;
 // The GPU-VA record of every mode-6 grant, keyed by allocation cookie: release needs hVirt/hClient/hDevice to unmap.
-struct NvrmMode6Va { unsigned long long cookie; unsigned hVirt, hClient, hDevice; unsigned long long gpuva, size; };
-static NvrmMode6Va gMode6Va[256];
+struct NvrmMode6Va { unsigned long long cookie; unsigned hVirt, hClient, hDevice, hMemory; unsigned long long gpuva, size; };
+static NvrmMode6Va gMode6Va[1024];
 static int gMode6VaN = 0;
 static void mode6VaAdd(unsigned long long cookie, const struct NVRMGpuVaRequest &a, unsigned long long gpuva, unsigned long long size)
 {
     for (int i = 0; i < gMode6VaN; i++) if (gMode6Va[i].cookie == cookie) return;
-    if (gMode6VaN >= 256) return;
-    gMode6Va[gMode6VaN++] = { cookie, a.hVirt, a.hClient, a.hDevice, gpuva, size };
+    if (gMode6VaN >= (int)(sizeof gMode6Va / sizeof gMode6Va[0])) {
+        static volatile SInt32 said = 0;
+        if (OSCompareAndSwap(0, 1, &said))
+            IOLog("NVRM-fb: mode-6 VA record table full (%d): later grants cannot be unmapped on release\n",
+                  (int)(sizeof gMode6Va / sizeof gMode6Va[0]));
+        return;
+    }
+    gMode6Va[gMode6VaN++] = { cookie, a.hVirt, a.hClient, a.hDevice, a.hMemory, gpuva, size };
 }
 static bool mode6VaTake(unsigned long long cookie, NvrmMode6Va *out)
 {
@@ -4959,6 +4965,7 @@ SYSCTL_INT(_debug, OID_AUTO, nvrmfb_vram_sysmem, CTLFLAG_RW | CTLFLAG_LOCKED, &g
 SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_vram_mode6, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gMode6Bytes, "bytes granted through GPU VA (mode 6)");
 SYSCTL_INT(_debug, OID_AUTO, nvrmfb_vram_mode6_count, CTLFLAG_RD | CTLFLAG_LOCKED, &gCntMode6, 0, "mode-6 grants");
 SYSCTL_INT(_debug, OID_AUTO, nvrmfb_vram_mode6_fail, CTLFLAG_RD | CTLFLAG_LOCKED, &gCntMode6Fail, 0, "mode-6 grant failures");
+SYSCTL_INT(_debug, OID_AUTO, nvrmfb_vram_mode6_va, CTLFLAG_RD | CTLFLAG_LOCKED, &gMode6VaN, 0, "mode-6 GPU-VA records held (live grants)");
 static void nvrmfbInstallSysctl(void)
 {
     if (gFbSysctl) return; gFbSysctl = true;
@@ -4969,6 +4976,8 @@ static void nvrmfbInstallSysctl(void)
     sysctl_register_oid(&sysctl__debug_nvrmfb_vram_mapped_bytes); sysctl_register_oid(&sysctl__debug_nvrmfb_vram_budget_bytes);
     sysctl_register_oid(&sysctl__debug_nvrmfb_vram_display_bytes); sysctl_register_oid(&sysctl__debug_nvrmfb_vram_display_aware);
     sysctl_register_oid(&sysctl__debug_nvrmfb_vram_sysmem); sysctl_register_oid(&sysctl__debug_nvrmfb_vram_mode6);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_vram_mode6_count); sysctl_register_oid(&sysctl__debug_nvrmfb_vram_mode6_fail);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_vram_mode6_va);
     sysctl_register_oid(&sysctl__debug_nvrmfb_vramtest); sysctl_register_oid(&sysctl__debug_nvrmfb_vramtest_mode);
     sysctl_register_oid(&sysctl__debug_nvrmfb_flip_interval); sysctl_register_oid(&sysctl__debug_nvrmfb_flip_us_sum);
     sysctl_register_oid(&sysctl__debug_nvrmfb_flip_n); sysctl_register_oid(&sysctl__debug_nvrmfb_flip_us_max);
@@ -5027,8 +5036,10 @@ bool NVRMNVDAFramebuffer::vramGrant(struct NVRMVramRequest *r)
                     struct NVRMGpuVaRequest m; nvu_zero(&m, sizeof m);
                     m.version = NVRM_GPUVA_ABI_VERSION; m.kapiDevice = fDev; m.kapiMemory = vm;
                     m.size = want; m.isVidmem = 1; m.hVirt = a.hVirt; m.hClient = a.hClient; m.hDevice = a.hDevice;
-                    if (fProvider->callPlatformFunction(fnM, false, &m, nullptr, nullptr, nullptr) == kIOReturnSuccess)
+                    if (fProvider->callPlatformFunction(fnM, false, &m, nullptr, nullptr, nullptr) == kIOReturnSuccess) {
                         gpuva = m.gpuva;
+                        gMode6Last.hMemory = m.hMemory;   // RM memory handle: free needs it to unmap
+                    }
                     if (!gpuva) {
                         const OSSymbol *fnF = OSSymbol::withCStringNoCopy(NVRM_GPUVA_FN_FREE);
                         if (fnF) { fProvider->callPlatformFunction(fnF, false, &a, nullptr, nullptr, nullptr); fnF->release(); }
@@ -5240,25 +5251,28 @@ bool NVRMNVDAFramebuffer::vramRelease(struct NVRMVramRequest *r)
     if (!mem || !fKms || !fDev) return false;
     if (!gAllocations.remove(mem, r->allocationCookie)) return false;
     advanceFlipEpoch();   // every cached surface made before this free stops matching (see gFlipEpoch)
-    if (!r->kva && r->phys && fProvider) {
-        // mode-6 grant: drop the GPU page-table mapping first, then the VA (NVRM unmaps when hMemory is set)
-        NvrmMode6Va rec;
-        if (mode6VaTake(r->allocationCookie, &rec)) {
-            struct NVRMGpuVaRequest g; nvu_zero(&g, sizeof g);
-            g.version = NVRM_GPUVA_ABI_VERSION; g.kapiDevice = fDev; g.kapiMemory = mem;
-            g.size = rec.size; g.isVidmem = 1;
-            g.hVirt = rec.hVirt; g.hClient = rec.hClient; g.hDevice = rec.hDevice;
-            g.gpuva = rec.gpuva; g.hMemory = 1;   // any non-zero: unmap, then free the VA
-            const OSSymbol *fnF = OSSymbol::withCStringNoCopy(NVRM_GPUVA_FN_FREE);
-            if (fnF) { fProvider->callPlatformFunction(fnF, false, &g, nullptr, nullptr, nullptr); fnF->release(); }
-        }
+    // A mode-6 grant is recorded by cookie at grant time: NVAccel's release request carries only handle/kva/bytes/
+    // cookie (no phys), so r->phys is 0 there and never selected this path.  Look the grant up by cookie instead.
+    NvrmMode6Va rec;
+    const bool mode6rec = mode6VaTake(r->allocationCookie, &rec);
+    const bool mode6 = mode6rec || (!r->kva && r->phys && r->actualSize);
+    if (mode6rec && fProvider) {
+        // drop the GPU page-table mapping first, then the VA (NVRM unmaps when hMemory is set)
+        struct NVRMGpuVaRequest g; nvu_zero(&g, sizeof g);
+        g.version = NVRM_GPUVA_ABI_VERSION; g.kapiDevice = fDev; g.kapiMemory = mem;
+        g.size = rec.size; g.isVidmem = 1;
+        g.hVirt = rec.hVirt; g.hClient = rec.hClient; g.hDevice = rec.hDevice;
+        g.gpuva = rec.gpuva; g.hMemory = rec.hMemory;   // RM memory handle: unmap, then free the VA
+        const OSSymbol *fnF = OSSymbol::withCStringNoCopy(NVRM_GPUVA_FN_FREE);
+        if (fnF) { fProvider->callPlatformFunction(fnF, false, &g, nullptr, nullptr, nullptr); fnF->release(); }
     }
     if (r->kva) fKms->unmapMemory(fDev, mem, NVKMS_KAPI_MAPPING_TYPE_KERNEL, r->kva);
     fKms->freeMemory(fDev, mem);
     // Only BAR1 grants (kva set) hold window bytes and holes; a mode-6 grant (kva NULL, phys = GPU VA) holds neither.
     if (r->kva && fBar1Base && r->phys >= fBar1Base && r->actualSize) nvrmHolesRemove(&gVramHoles, r->phys - fBar1Base, r->actualSize);
     if (r->kva && r->actualSize) OSAddAtomic64(-(SInt64)r->actualSize, &gVramMappedBytes);
-    if (!r->kva && r->phys && r->actualSize) OSAddAtomic64(-(SInt64)r->actualSize, &gMode6Bytes);
+    if (mode6 && (mode6rec ? rec.size : r->actualSize))
+        OSAddAtomic64(-(SInt64)(mode6rec && rec.size ? rec.size : r->actualSize), &gMode6Bytes);
     OSAddAtomic64(1, &gCntRelease); OSAddAtomic64((SInt64)r->actualSize, &gCntReleaseBytes);
     r->handle = nullptr; r->kva = nullptr; r->phys = 0; r->actualSize = 0; r->allocationCookie = 0;
     return true;
