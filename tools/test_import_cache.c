@@ -46,5 +46,9 @@ int main(void)
     ARM("a full table gives up the idle entry unused longest",
         nvmtl_ic_insert(c, 900, 64, 1, (uintptr_t)extra.buf, &extra, sizeof extra, ev, &evid) == 1 && evid == 0x10000 + 9 && ((H *)ev)->tag == 9);
     free(c);
+    /* the default surface cap: a 4K surface is 3840 * 2160 * 4 = 33.2 MB, the 8 GB card's heap reports 8151 MB */
+    ARM("an 8 GB card's heap gets the 64 MB cap, so its 33 MB 4K surface is cached",
+        nvmtl_ic_default_max_mb(8151ull << 20) == 64 && (3840ull * 2160 * 4) <= (64ull << 20));
+    ARM("a card under 7 GiB stays at the 16 MB cap", nvmtl_ic_default_max_mb(6100ull << 20) == 16);
     return fails ? 1 : 0;
 }

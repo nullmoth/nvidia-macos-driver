@@ -14,6 +14,13 @@
 
 #define NVMTL_IC_SLOTS 128
 #define NVMTL_IC_PAYLOAD 160
+/* The default cap on a cached surface (MB): cards whose VRAM heap reports at least 7 GiB get 64 MB, smaller ones 16 MB.
+   An 8 GB card reports 8151 MiB of VRAM on an RTX 5060, under 8 GiB: a threshold of 8 GiB put that card in the 16 MB
+   tier, which drops the 33 MB 4K surface WindowServer wraps every frame and leaves the cache doing nothing for it. */
+static inline unsigned nvmtl_ic_default_max_mb(uint64_t vram_bytes)
+{
+    return vram_bytes >= (7ull << 30) ? 64 : 16;
+}
 typedef struct {
     uint32_t sid; size_t need; uint64_t cookie;
     uintptr_t id;                       /* identity of the handle (its buffer pointer); 0 = slot free */
