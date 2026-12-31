@@ -57,6 +57,16 @@ pub(in crate::native) fn infer_use_pointees<B: AsRef<TirBlock>>(
                 }
                 record_use_pointee(&mut map, &mut conflicts, ptr, pointee);
             }
+            if let Some(call) = inst.call() {
+                use crate::air_intrinsics::{VLOAD_HALF4_GLOBAL, VSTORE_HALF4_GLOBAL_RTE};
+                let ptr = match (call.callee.as_str(), call.args.as_slice()) {
+                    (VLOAD_HALF4_GLOBAL, [_, ptr]) | (VSTORE_HALF4_GLOBAL_RTE, [_, _, ptr]) => Some(ptr),
+                    _ => None,
+                };
+                if let Some(TypedValue { ty: LlType::Ptr(1), value: LlValue::Local(ptr) }) = ptr {
+                    record_use_pointee(&mut map, &mut conflicts, ptr, LlType::Half);
+                }
+            }
             for (ptr, pointee) in atomic_call_pointees(inst) {
                 if pointee == LlType::Int(8) {
                     byte_viewed.insert(ptr.clone());
