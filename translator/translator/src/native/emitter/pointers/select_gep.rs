@@ -203,7 +203,10 @@ impl Emitter {
         Ok(true)
     }
 
-    fn selected_value_has_access_tree(&self, value: &LlValue) -> bool {
+    pub(in crate::native::emitter) fn selected_value_has_access_tree(
+        &self,
+        value: &LlValue,
+    ) -> bool {
         matches!(value, LlValue::Local(name) if self.selected_pointers.contains_key(name) || self.selected_access_trees.contains_key(name))
     }
 
