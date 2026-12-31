@@ -83,6 +83,7 @@ typedef struct {
 typedef struct {
     nvmtl_gpu_clock clock;
     uint64_t start_tick, end_tick, host_before_ns, host_after_ns;
+    uint64_t cbt_submit_enter_ns, cbt_qsub_done_ns;   /* NVMTL_CB_TIME (dev): host CLOCK_UPTIME_RAW at submit entry / right after pvkQueueSubmit */
     unsigned valid;
 } nvmtl_gpu_interval;
 void nvmtl_vk_clock_refresh(void);
