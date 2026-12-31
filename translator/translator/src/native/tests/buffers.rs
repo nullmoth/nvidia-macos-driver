@@ -14564,3 +14564,93 @@ declare { i32, float, i32, i32, i8 addrspace(1)*, i32, i32, <2 x float>, i1 } @a
     );
     tools::spirv_val_bytes(&spv, &tmp).expect("spirv-val");
 }
+
+#[test]
+fn native_global_half4_load_store() {
+    let ll = r#"
+target triple = "spirv-unknown-vulkan1.2"
+define void @k(i32 %gid, ptr addrspace(1) %src, ptr addrspace(1) %dst) {
+entry:
+  %idx = zext i32 %gid to i64
+  %v = tail call <4 x float> @air.vload_half.global.v4f32(i64 %idx, ptr addrspace(1) %src)
+  tail call void @air.vstore_half.global.rte.v4f32(<4 x float> %v, i64 3, ptr addrspace(1) %dst)
+  ret void
+}
+declare <4 x float> @air.vload_half.global.v4f32(i64, ptr addrspace(1))
+declare void @air.vstore_half.global.rte.v4f32(<4 x float>, i64, ptr addrspace(1))
+!air.kernel = !{!0}
+!0 = !{ptr @k, !1, !2}
+!1 = !{}
+!2 = !{!3, !4, !5}
+!3 = !{i32 0, !"air.thread_position_in_grid", !"air.arg_type_name", !"uint", !"air.arg_name", !"gid"}
+!4 = !{i32 1, !"air.buffer", !"air.location_index", i32 1, i32 1, !"air.read", !"air.address_space", i32 1, !"air.arg_type_size", i32 2, !"air.arg_type_align_size", i32 2, !"air.arg_type_name", !"half", !"air.arg_name", !"src"}
+!5 = !{i32 2, !"air.buffer", !"air.location_index", i32 2, i32 1, !"air.write", !"air.address_space", i32 1, !"air.arg_type_size", i32 2, !"air.arg_type_align_size", i32 2, !"air.arg_type_name", !"half", !"air.arg_name", !"dst"}
+"#;
+    let tmp = std::env::temp_dir();
+    let spv = crate::translate_sanitized_native(ll, Stage::Kernel, &tmp).expect("translate half4");
+    tools::spirv_val_bytes(&spv, &tmp).expect("in-process spirv-val");
+    let asm = disassemble(&spv).expect("disassemble");
+    assert_eq!(asm.matches("FPRoundingMode RTE").count(), 4, "{asm}");
+    assert_eq!(
+        asm.lines()
+            .filter(|line| line.starts_with("OpStore "))
+            .count(),
+        4,
+        "{asm}"
+    );
+    assert_eq!(asm.matches("Aligned 2").count(), 8, "{asm}");
+    let constants: std::collections::HashMap<_, _> = asm
+        .lines()
+        .filter_map(|line| {
+            let (name, value) = line.split_once(" = OpConstant ")?;
+            Some((name, value.split_whitespace().last()?))
+        })
+        .collect();
+    let multipliers: Vec<_> = asm
+        .lines()
+        .filter_map(|line| {
+            let (_, expr) = line.split_once(" = OpIMul ")?;
+            let mut operands = expr.split_whitespace().skip(1);
+            Some((operands.next()?, operands.next()?))
+        })
+        .collect();
+    assert_eq!(multipliers.len(), 2, "{asm}");
+    assert!(
+        multipliers
+            .iter()
+            .all(|(_, scale)| constants.get(scale) == Some(&"4")),
+        "{asm}"
+    );
+    assert!(
+        multipliers
+            .iter()
+            .any(|(offset, _)| constants.get(offset) == Some(&"3")),
+        "{asm}"
+    );
+
+    let invalid_offset = ll.replace("i64 %idx", "i32 %gid").replace(
+        "air.vload_half.global.v4f32(i64,",
+        "air.vload_half.global.v4f32(i32,",
+    );
+    let error =
+        crate::translate_sanitized_native(&invalid_offset, Stage::Kernel, &tmp).unwrap_err();
+    assert!(
+        error.contains("expects i64 offset and address-space-1 pointer"),
+        "{error}"
+    );
+
+    let invalid_space = ll.replace("addrspace(1)", "addrspace(2)");
+    let error = crate::translate_sanitized_native(&invalid_space, Stage::Kernel, &tmp).unwrap_err();
+    assert!(
+        error.contains("expects i64 offset and address-space-1 pointer"),
+        "{error}"
+    );
+
+    let unsupported_rounding = ll.replace("vstore_half.global.rte", "vstore_half.global.rtz");
+    let error =
+        crate::translate_sanitized_native(&unsupported_rounding, Stage::Kernel, &tmp).unwrap_err();
+    assert!(
+        error.contains("unrecognized AIR intrinsic family: air.vstore_half.global.rtz.v4f32"),
+        "{error}"
+    );
+}

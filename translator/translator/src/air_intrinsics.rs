@@ -1,5 +1,8 @@
 use std::collections::BTreeMap;
 
+pub(crate) const VLOAD_HALF4_GLOBAL: &str = "air.vload_half.global.v4f32";
+pub(crate) const VSTORE_HALF4_GLOBAL_RTE: &str = "air.vstore_half.global.rte.v4f32";
+
 pub(crate) fn integer_atomic_rmw(name: &str) -> Option<(spirv::Op, u32)> {
     let rest = name.strip_prefix("air.atomic.")?;
     let rest = rest
@@ -469,7 +472,9 @@ pub fn air_intrinsic_disposition(name: &str) -> Option<AirIntrinsicDisposition> 
 
     if matches!(
         name,
-        "air.simdgroup.barrier"
+        VLOAD_HALF4_GLOBAL
+            | VSTORE_HALF4_GLOBAL_RTE
+            | "air.simdgroup.barrier"
             | "air.wg.barrier"
             | "air.atomic.fence"
             | "air.atomic.local.store.i32"

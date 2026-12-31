@@ -1,12 +1,185 @@
 use super::*;
+use crate::air_intrinsics::{VLOAD_HALF4_GLOBAL, VSTORE_HALF4_GLOBAL_RTE};
 
 impl Emitter {
+    fn emit_global_half4(
+        &mut self,
+        call: &LlCall,
+        result: Option<&str>,
+        instructions: &mut Vec<Instruction>,
+    ) -> Result<(), String> {
+        let float4 = shaped_type(LlType::Float, 4);
+        let (store, offset, base) = match (result, call.args.as_slice()) {
+            (Some(_), [offset, base]) if call.ret == float4 => (None, offset, base),
+            (None, [value, offset, base]) if call.ret == LlType::Void && value.ty == float4 => {
+                (Some(value), offset, base)
+            }
+            _ => {
+                return Err(format!(
+                    "native emitter: {} has an invalid signature",
+                    call.callee
+                ))
+            }
+        };
+        if offset.ty != LlType::Int(64) || base.ty != LlType::Ptr(1) {
+            return Err(format!(
+                "native emitter: {} expects i64 offset and address-space-1 pointer",
+                call.callee
+            ));
+        }
+
+        let f16_type = self.type_id(&LlType::Half)?;
+        let f32_type = self.type_id(&LlType::Float)?;
+        let index_ty = LlType::Int(64);
+        let index_type = self.type_id(&index_ty)?;
+        let offset = self.value_id_in(&offset.value, &offset.ty, instructions)?;
+        let four = self.const_signed_int(64, 4)?;
+        let first = self.fresh();
+        instructions.push(Self::inst(
+            Op::IMul,
+            Some(index_type),
+            Some(first),
+            vec![Operand::IdRef(offset), Operand::IdRef(four)],
+        ));
+        let store = store
+            .map(|value| self.value_id_in(&value.value, &value.ty, instructions))
+            .transpose()?;
+        if store.is_some() {
+            self.require_capability(spirv::Capability::StorageBuffer16BitAccess);
+        }
+        let mut lanes = Vec::with_capacity(4);
+        // The offset counts four-half groups. The unaligned AIR form only
+        // requires half alignment, so access each lane through a scalar GEP.
+        for lane in 0..4 {
+            let index = if lane == 0 {
+                first
+            } else {
+                let step = self.const_signed_int(64, lane)?;
+                let index = self.fresh();
+                instructions.push(Self::inst(
+                    Op::IAdd,
+                    Some(index_type),
+                    Some(index),
+                    vec![Operand::IdRef(first), Operand::IdRef(step)],
+                ));
+                index
+            };
+            // LLVM value names carry a leading %, so these internal names
+            // cannot collide with source names.
+            let index_name = format!("half4.index.{index}");
+            self.values
+                .insert(index_name.clone(), (index, index_ty.clone()));
+            let ptr_name = format!("half4.ptr.{index}");
+            let gep = LlGep {
+                inbounds: false,
+                source_ty: LlType::Half,
+                base: base.clone(),
+                indices: vec![TypedValue {
+                    ty: index_ty.clone(),
+                    value: LlValue::Local(index_name),
+                }],
+            };
+            self.emit_gep_result(&ptr_name, &gep, instructions)?;
+            let pointer = TypedValue {
+                ty: LlType::Ptr(1),
+                value: LlValue::Local(ptr_name),
+            };
+            let half_name = format!("half4.value.{index}");
+            let half = self.result_id(&half_name, &LlType::Half)?;
+
+            if let Some(value) = store {
+                let component = self.fresh();
+                instructions.push(Self::inst(
+                    Op::CompositeExtract,
+                    Some(f32_type),
+                    Some(component),
+                    vec![Operand::IdRef(value), Operand::LiteralBit32(lane as u32)],
+                ));
+                instructions.push(Self::inst(
+                    Op::FConvert,
+                    Some(f16_type),
+                    Some(half),
+                    vec![Operand::IdRef(component)],
+                ));
+                let start = instructions.len();
+                self.emit_store_resolved(
+                    TypedValue {
+                        ty: LlType::Half,
+                        value: LlValue::Local(half_name),
+                    },
+                    pointer,
+                    Some(2),
+                    instructions,
+                )?;
+                // Shader FPRoundingMode permits direct 16-bit stores only.
+                // Raw word-backed buffers can introduce a bitcast or packing step.
+                let mut uses = instructions[start..]
+                    .iter()
+                    .filter(|inst| inst.operands.contains(&Operand::IdRef(half)));
+                if !uses.next().is_some_and(|inst| {
+                    inst.class.opcode == Op::Store
+                        && inst.operands.get(1) == Some(&Operand::IdRef(half))
+                }) || uses.next().is_some()
+                {
+                    return Err(format!(
+                        "native emitter: {} requires a direct half store",
+                        call.callee
+                    ));
+                }
+                self.module.annotations.push(Self::inst(
+                    Op::Decorate,
+                    None,
+                    None,
+                    vec![
+                        Operand::IdRef(half),
+                        Operand::Decoration(spirv::Decoration::FPRoundingMode),
+                        Operand::FPRoundingMode(spirv::FPRoundingMode::RTE),
+                    ],
+                ));
+            } else {
+                self.emit_load_resolved(
+                    half_name,
+                    LlLoad {
+                        result_ty: LlType::Half,
+                        ptr: pointer,
+                        align: Some(2),
+                    },
+                    LlType::Half,
+                    instructions,
+                )?;
+                let component = self.fresh();
+                instructions.push(Self::inst(
+                    Op::FConvert,
+                    Some(f32_type),
+                    Some(component),
+                    vec![Operand::IdRef(half)],
+                ));
+                lanes.push(Operand::IdRef(component));
+            }
+        }
+        if let Some(name) = result {
+            let ty = self.type_id(&float4)?;
+            let id = self.result_id(name, &float4)?;
+            instructions.push(Self::inst(
+                Op::CompositeConstruct,
+                Some(ty),
+                Some(id),
+                lanes,
+            ));
+        }
+        Ok(())
+    }
+
     pub(in crate::native::emitter) fn emit_void_air_call(
         &mut self,
         call: &LlCall,
         instructions: &mut Vec<Instruction>,
     ) -> Result<bool, String> {
         match call.callee.as_str() {
+            VSTORE_HALF4_GLOBAL_RTE => {
+                self.emit_global_half4(call, None, instructions)?;
+                Ok(true)
+            }
             "air.wg.barrier" | "air.simdgroup.barrier" => {
                 if call.args.len() != 2 && call.args.len() != 3 {
                     return Err(format!(
@@ -145,6 +318,10 @@ impl Emitter {
         instructions: &mut Vec<Instruction>,
     ) -> Result<bool, String> {
         match call.callee.as_str() {
+            VLOAD_HALF4_GLOBAL => {
+                self.emit_global_half4(call, Some(name), instructions)?;
+                Ok(true)
+            }
             "llvm.agx2.cluster.num" => {
                 if !call.args.is_empty() {
                     return Err(format!(
