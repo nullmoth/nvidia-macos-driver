@@ -549,13 +549,15 @@ static int nvmtl_skip_empty_on(void) {
 }
 - (void)nvmtlFinishCallbacks {
     if (nvmtl_cbt_on() && _cbtSeq)
-        // C seq create commit firstSubmit gpuStart gpuEnd fenceSeen done subEnter qsubDone nDispatch firstKernel (ns, CLOCK_UPTIME_RAW)
-        nvmtl_cbt_line("C %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %u %s\n", (unsigned long long)_cbtSeq,
-            (unsigned long long)_cbtCreate, (unsigned long long)_cbtCommit, (unsigned long long)(_legacyKernelStart * 1e9),
+        // C seq create commit sealDone pumpKick firstSubmit gpuStart gpuEnd fenceSeen done subEnter qsubDone fenceRet nDispatch firstKernel (ns, CLOCK_UPTIME_RAW)
+        nvmtl_cbt_line("C %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %u %s\n", (unsigned long long)_cbtSeq,
+            (unsigned long long)_cbtCreate, (unsigned long long)_cbtCommit, (unsigned long long)_cbtSealDone,
+            (unsigned long long)_cbtPumpKick, (unsigned long long)(_legacyKernelStart * 1e9),
             (unsigned long long)(_gpuStart * 1e9), (unsigned long long)(_gpuEnd * 1e9),
             (unsigned long long)(_gpuTimingSeen ? _gpuTiming.host_after_ns : 0), (unsigned long long)nvmtl_cbt_now(),
             (unsigned long long)(_gpuTimingSeen ? _gpuTiming.cbt_submit_enter_ns : 0),
             (unsigned long long)(_gpuTimingSeen ? _gpuTiming.cbt_qsub_done_ns : 0),
+            (unsigned long long)(_gpuTimingSeen ? _gpuTiming.cbt_fence_ret_ns : 0),
             _cbtND, _cbtK[0] ? _cbtK : "-");
     [_completionCondition lock];
     NSArray *handlers = [_handlers copy]; [_handlers removeAllObjects];
@@ -824,6 +826,7 @@ static void nvmtl_gsub_ahead_pass1(void) {
         if (!__atomic_load_n(&_rep, __ATOMIC_ACQUIRE)) __atomic_store_n(&_rep, nvmtl_ep_enter(), __ATOMIC_RELEASE);
         [_completionCondition lock]; _cbstatus = MTLCommandBufferStatusCommitted; [_completionCondition unlock];
         [self nvmtlSealPartWithSignal:nil value:0 restart:NO];
+        if (nvmtl_cbt_on()) _cbtSealDone = nvmtl_cbt_now();   // NVMTL_CB_TIME (dev)
     }
     // the commit's kernel marks can wait for the accelerator lock, so they go in outside the class lock (see
     // nvmtl_ws_mark_pending). This command buffer is committed and holds its queue reservation, but nothing submits it
@@ -835,8 +838,35 @@ static void nvmtl_gsub_ahead_pass1(void) {
         nvmtl_busy_mark_commit(self);
         if (!nvmtl_pending_buffers) nvmtl_pending_buffers = [NSMutableArray new];
         [nvmtl_pending_buffers addObject:self];
+        if (nvmtl_cbt_on()) _cbtPumpKick = nvmtl_cbt_now();   // NVMTL_CB_TIME (dev)
         nvmtl_pump_buffers();
     }
+}
+- (BOOL)nvmtlInlineCompleteIfEmpty {
+    // A committed command buffer whose single part is empty completes without touching the GPU: running it here
+    // instead of handing it to the execution worker saves the dispatch handoff (~13 us per commit measured with
+    // NVMTL_CB_TIME on an RTX 5060) for resource-free commits. The class lock is held only for bookkeeping: the
+    // eligibility checks guarantee no submit and no ioctl happens under it, so the commit-time-submission stall
+    // (I-069) does not apply.
+    if (!nvmtl_async_commit_on() || !nvmtl_skip_empty_on()) return NO;
+    if (_executionDone || _partsRetiring || _cbError || !_committed || _commitMarking) return NO;
+    if (_parts.count != 1 || _nextPart || _nextSubmit) return NO;
+    NVMTLSubmissionPart *part = _parts[0];
+    if (![part isKindOfClass:[NVMTLSubmissionPart class]]) return NO;
+    if (part->waitEvent || part->signalEvent || part->signals.count) return NO;
+    if (part->encoders || part->resources.count || part->surfaces.count || part->scratch.count) return NO;
+    if (!part->commands.cb) return NO;
+    NSMutableArray *reservations = _queue->_reservations;
+    while (reservations.count && !((NVMTLQueueReservation *)reservations.firstObject)->buffer)
+        [reservations removeObjectAtIndex:0];
+    if (reservations.firstObject != _reservation) return NO;
+    if (![self nvmtlAdvancePart]) return NO;   // abandons the empty part
+    if (!_executionDone) [self nvmtlAdvancePart];   // the follow-up call finishes execution
+    if (!_executionDone) return NO;
+    [self nvmtlReleaseReservation];
+    [nvmtl_pending_buffers removeObjectIdenticalTo:self];
+    [self nvmtlFinishCallbacks];
+    return YES;
 }
 @end
 
@@ -901,6 +931,10 @@ static void nvmtl_pump_buffers(void) {
             // the worker may be blocked on an earlier part; without this the commit is scheduled only after that wait
             if (nvmtl_commit_ahead_on() && nvmtl_gsub_ahead_on()) nvmtl_ahead_kick();
             return;
+        }
+        if (nvmtl_pending_buffers.count == 1) {
+            NVMTLCommandBuffer *cb = nvmtl_pending_buffers.firstObject;
+            if ([cb nvmtlInlineCompleteIfEmpty]) return;
         }
         nvmtl_pumping = YES;
         dispatch_async(worker, ^{

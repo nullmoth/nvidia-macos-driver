@@ -8551,6 +8551,7 @@ int nvmtl_vk_submit_finish(nvmtl_inflight *f)
             nvlog("vk: fence still pending after %ld ms (budget %ld ms) in %s - waiting on, the device has not reported a loss", waited_ms, budget_ms, getprogname());
         }
     }
+    c->timing.cbt_fence_ret_ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);   // NVMTL_CB_TIME (dev): host time when the fence wait returned
     pt[5] = nvmtl_perf_now();
     atomic_fetch_add(&g_submit_wait_ns, clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) - w0);
     atomic_fetch_add(&g_submit_waits, 1);
