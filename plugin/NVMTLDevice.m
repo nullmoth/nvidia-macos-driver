@@ -1582,10 +1582,12 @@ static void nvmtl_busy_wait(IOSurfaceRef surf, NSUInteger plane)
         if (now - t0 > NVMTL_BUSY_WAIT_NS || (t.stamp_ns <= now && now - t.stamp_ns > NVMTL_BUSY_STALE_NS)) return;
     }
 }
-// Shared family-VRAM imports (nvmtl_import_cache.h). OFF unless NVMTL_SURF_IMPORT_CACHE=1: it is proven by
-// tools/test_import_cache.c, but its effect on screen capture has to be measured on a card before it is the default.
+// Shared family-VRAM imports (nvmtl_import_cache.h). On by default; NVMTL_SURF_IMPORT_CACHE=0 turns it off. CoreAnimation
+// wraps each window surface again every frame, and sharing one import across those wrappers took a 4K wrap from 685 us
+// to 8 us and WindowServer's CPU use in idle, animated and dragged windows down by 22-39% on an RTX 5060 (macOS 26.7.5);
+// a 4K desktop screenshot (screencapture) stayed correct with it on.
 // NVMTL_SURF_IMPORT_CACHE_IDLE_MS (default 2000) is how long an import outlives its last wrapper; surfaces larger than
-// NVMTL_SURF_IMPORT_CACHE_MAX_MB (default 64, 16 below 8 GB of VRAM) are imported per wrapper as without the cache.
+// NVMTL_SURF_IMPORT_CACHE_MAX_MB (default 64, 16 on cards under 7 GiB of VRAM) are imported per wrapper as without the cache.
 #include "nvmtl_import_cache.h"
 #include <os/lock.h>
 _Static_assert(sizeof(nvk_buffer) <= NVMTL_IC_PAYLOAD, "an import cache slot must hold a whole nvk_buffer");
@@ -1599,7 +1601,7 @@ static uint64_t nvmtl_ic_env_u64(const char *name, uint64_t def)
 static int nvmtl_ic_on(void)
 {
     static int on = -1;
-    if (on < 0) { const char *e = getenv("NVMTL_SURF_IMPORT_CACHE"); on = e && e[0] == '1';
+    if (on < 0) { const char *e = getenv("NVMTL_SURF_IMPORT_CACHE"); on = !(e && e[0] == '0');
                   nvlog("family VRAM import cache %s (NVMTL_SURF_IMPORT_CACHE=%s)", on ? "on" : "off", e ?: "unset"); }
     return on;
 }
@@ -1607,7 +1609,7 @@ static uint64_t nvmtl_ic_idle_ns(void) { static uint64_t v; static dispatch_once
 static uint64_t nvmtl_ic_max_bytes(void)
 {
     static uint64_t v; static dispatch_once_t o;
-    dispatch_once(&o, ^{ v = nvmtl_ic_env_u64("NVMTL_SURF_IMPORT_CACHE_MAX_MB", nvmtl_vk_vram_bytes() >= (8ull << 30) ? 64 : 16) << 20; });
+    dispatch_once(&o, ^{ v = nvmtl_ic_env_u64("NVMTL_SURF_IMPORT_CACHE_MAX_MB", nvmtl_ic_default_max_mb(nvmtl_vk_vram_bytes())) << 20; });
     return v;
 }
 // The cookie an import stores in its surface; a surface id that is reused after the surface is freed carries none.
