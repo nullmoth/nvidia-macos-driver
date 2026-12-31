@@ -1585,6 +1585,26 @@ impl Emitter {
             }
             if let Some(selected) = self.selected_pointers.get(ptr_name).cloned() {
                 let object_id = self.value_id_in(&object.value, &object.ty, instructions)?;
+                // A nested select has no pointer ID. Replay the same guarded
+                // leaf stores as a selected GEP, without adding an offset.
+                if self.selected_value_has_access_tree(&selected.true_value)
+                    || self.selected_value_has_access_tree(&selected.false_value)
+                {
+                    let tree = self.build_selected_access_tree(
+                        &selected,
+                        &object.ty,
+                        &[],
+                        &mut HashSet::default(),
+                        instructions,
+                    )?;
+                    return self.emit_selected_access_tree_store(
+                        &object.ty,
+                        object_id,
+                        &tree,
+                        align,
+                        instructions,
+                    );
+                }
                 self.emit_selected_pointer_direct_store(
                     &object.ty,
                     object_id,

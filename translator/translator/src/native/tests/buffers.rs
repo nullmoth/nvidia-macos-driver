@@ -10391,6 +10391,62 @@ entry:
 }
 
 #[test]
+fn native_nested_pointer_select_direct_store_guards_each_buffer() {
+    let ll = r#"
+target triple = "spirv-unknown-vulkan1.2"
+define void @k(i32 %gid, ptr addrspace(1) %a, ptr addrspace(1) %b, ptr addrspace(1) %out) {
+entry:
+  %idx = zext i32 %gid to i64
+  %ab = icmp ult i32 %gid, 16
+  %abc = icmp ult i32 %gid, 32
+  %left = getelementptr inbounds i32, ptr addrspace(1) %a, i64 %idx
+  %right = getelementptr inbounds i32, ptr addrspace(1) %b, i64 %idx
+  %other = getelementptr inbounds i32, ptr addrspace(1) %out, i64 %idx
+  %cond = select i1 %ab, ptr addrspace(1) %left, ptr addrspace(1) %right
+  %dst = select i1 %abc, ptr addrspace(1) %cond, ptr addrspace(1) %other
+  store i32 %gid, ptr addrspace(1) %dst, align 4
+  ret void
+}
+!air.kernel = !{!0}
+!0 = !{ptr @k, !1, !2}
+!1 = !{}
+!2 = !{!3, !4, !5, !6}
+!3 = !{i32 0, !"air.thread_position_in_grid", !"air.arg_type_name", !"uint", !"air.arg_name", !"gid"}
+!4 = !{i32 1, !"air.buffer", !"air.location_index", i32 1, i32 1, !"air.write", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"uint", !"air.arg_name", !"a"}
+!5 = !{i32 2, !"air.buffer", !"air.location_index", i32 2, i32 1, !"air.write", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"uint", !"air.arg_name", !"b"}
+!6 = !{i32 3, !"air.buffer", !"air.location_index", i32 3, i32 1, !"air.write", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"uint", !"air.arg_name", !"out"}
+"#;
+    let tmp = std::env::temp_dir().join(format!(
+        "metal2vulkan_nested_direct_store_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::create_dir_all(&tmp);
+    for (inner, other) in [("%cond", "%other"), ("%other", "%cond")] {
+        let ll = ll.replace(
+            "%cond, ptr addrspace(1) %other",
+            &format!("{inner}, ptr addrspace(1) {other}"),
+        );
+        let spv = crate::translate_sanitized_native(&ll, Stage::Kernel, &tmp).expect("translate");
+        tools::spirv_val_bytes(&spv, &tmp).expect("spirv-val");
+        let asm = disassemble(&spv).expect("disassemble");
+        assert_eq!(asm.matches("OpStore ").count(), 3, "{asm}");
+        assert_eq!(asm.matches("OpBranchConditional ").count(), 3, "{asm}");
+        assert_eq!(asm.matches("OpLogicalAnd ").count(), 2, "{asm}");
+
+        // An explicit zero-offset GEP already lowers to guarded leaf stores.
+        let via_gep = ll.replace(
+            "store i32 %gid, ptr addrspace(1) %dst",
+            "%same = getelementptr i32, ptr addrspace(1) %dst, i64 0
+  store i32 %gid, ptr addrspace(1) %same",
+        );
+        let reference =
+            crate::translate_sanitized_native(&via_gep, Stage::Kernel, &tmp).expect("GEP");
+        assert_eq!(asm, disassemble(&reference).expect("disassemble GEP"));
+    }
+    let _ = std::fs::remove_dir_all(tmp);
+}
+
+#[test]
 fn native_nested_pointer_select_gep_store_replays_typed_leaf_accesses() {
     let ll = r#"
 target triple = "spirv-unknown-vulkan1.2"
