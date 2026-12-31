@@ -8924,12 +8924,19 @@ static void nvmtl_buffer_sync_in(NVMTLBuffer *b)
     nvmtl_perf_note(NVP_SYNCIN, t0, b->_hostLen);
 }
 
+// Managed GPU-write visibility: a completed part downloads buffers its shaders wrote, before completion is
+// published, so Metal's promise holds - after waitUntilCompleted returns, CPU reads of the buffer (including
+// pointers cached from an earlier contents call) see the GPU's writes. The dead _syncOut gate here had no
+// setter anywhere in the tree, so the download never ran and reads returned stale bytes (measured on RTX 5060).
 static void nvmtl_buffer_sync_out(NVMTLBuffer *b)
 {
     if (b && b->_swc && b->_shadow.map) { nvmtl_swc_sync_out(b); return; }
     if (b && b->_shadow.map) {
-        if (b->_syncOut) { b->_syncOut = 0; __atomic_store_n(&b->_zshadow, 0, __ATOMIC_RELEASE);
-            if (nvmtl_vk_copy_buffer(nvmtl_device_queue(), &b->_b, 0, &b->_shadow, 0, b->_b.size)) nvlog("commit: managed sync-out of %zu bytes FAILED", b->_b.size); }
+        __atomic_store_n(&b->_zshadow, 0, __ATOMIC_RELEASE);
+        const size_t n = b->_shadow.size < b->_b.size ? b->_shadow.size : b->_b.size;
+        if (nvmtl_vk_copy_buffer(nvmtl_device_queue(), &b->_b, 0, &b->_shadow, 0, n))
+            nvlog("commit: managed sync-out of %zu bytes FAILED", n);
+        else b->_syncOut = 0;
         return;
     }
     if (!b || !b->_hostPtr || !b->_b.map || !b->_hostLen) return;
