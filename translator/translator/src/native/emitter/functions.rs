@@ -1117,9 +1117,7 @@ impl Emitter {
                 &mut self.switch_merges,
             );
         }
-        let finalized_defuse = ReorderDefUse::from_blocks(&body_blocks)?;
-        reorder_forward_local_def_blocks(&mut body_blocks, &finalized_defuse)?;
-        crate::native::tir::canonicalize_single_predecessor_phis(&mut body_blocks);
+        order_blocks_for_emission(&mut body_blocks)?;
         let tir = crate::native::tir::build_from_blocks(&body_blocks)?;
         {
             let tir = &tir;
@@ -3195,6 +3193,14 @@ fn resolve_inline_substitution(
     Ok(replacement)
 }
 
+fn order_blocks_for_emission(body_blocks: &mut Vec<BodyBlock>) -> Result<(), String> {
+    // Folding an identity phi can turn its incoming value into an ordinary
+    // operand. Collect dependencies after that rewrite.
+    crate::native::tir::canonicalize_single_predecessor_phis(body_blocks);
+    let defuse = ReorderDefUse::from_blocks(body_blocks)?;
+    reorder_forward_local_def_blocks(body_blocks, &defuse)
+}
+
 fn reorder_forward_local_def_blocks(
     body_blocks: &mut Vec<BodyBlock>,
     defuse: &ReorderDefUse,
@@ -3603,6 +3609,39 @@ mod tests {
             .map(|block| block.name.as_str())
             .collect::<Vec<_>>();
         assert_eq!(names, ["%entry", "%def", "%use"]);
+    }
+
+    #[test]
+    fn final_block_order_accounts_for_folded_pointer_phi() {
+        let mut blocks = vec![
+            block("%entry", &["br label %select"]),
+            block(
+                "%load",
+                &[
+                    "%ptr = phi ptr addrspace(1) [ %cond59, %select ]",
+                    "%value = load i32, ptr addrspace(1) %ptr, align 4",
+                    "ret i32 %value",
+                ],
+            ),
+            block(
+                "%select",
+                &[
+                    "%cond59 = select i1 %choose, ptr addrspace(1) %a, ptr addrspace(1) %b",
+                    "br label %load",
+                ],
+            ),
+        ];
+
+        order_blocks_for_emission(&mut blocks).unwrap();
+
+        let names = blocks
+            .iter()
+            .map(|block| block.name.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(names, ["%entry", "%select", "%load"]);
+        let uses = ReorderDefUse::from_blocks(&blocks).unwrap();
+        assert!(uses.uses_by_block["%load"].contains("%cond59"));
+        assert!(!uses.uses_by_block["%load"].contains("%ptr"));
     }
 
     #[test]
