@@ -80,6 +80,7 @@ static MTLDataType nvmtl_air_fc_type(NSString *t) {
 static void nvmtl_buffer_sync_in(NVMTLBuffer *b);
 @class NVMTLCommandBuffer;
 static void nvmtl_buffer_sync_out(NVMTLBuffer *b);
+void nvmtl_buffer_sync_out_batch(NSArray<NVMTLBuffer *> *buffers);
 static void nvbt(const char *tag, int *count, int max) {
     if (*count >= max) return; (*count)++;
     NSArray *syms = [NSThread callStackSymbols];   // taken before the log lock so a slow symbolication never holds it
@@ -8943,4 +8944,34 @@ static void nvmtl_buffer_sync_out(NVMTLBuffer *b)
     const uint64_t t0 = nvmtl_perf_now();
     memcpy(b->_hostPtr, b->_b.map, b->_hostLen);
     nvmtl_perf_note(NVP_SYNCOUT, t0, b->_hostLen);
+}
+
+// A completion pass often has several managed buffers whose GPU writes must land in their CPU-visible shadows.
+// Downloading them one at a time pays a command-buffer allocation + submission + fence wait per buffer; recording
+// them all into one command buffer collapses those round trips. The swc (locked) and host-pointer (pure CPU) paths
+// are left untouched and drained individually here, so only the plain GPU-copy branch is batched.
+void nvmtl_buffer_sync_out_batch(NSArray<NVMTLBuffer *> *buffers)
+{
+    if (!buffers.count) return;
+    if (buffers.count == 1) { nvmtl_buffer_sync_out(buffers.firstObject); return; }
+    nvmtl_vk_bcopy *bc = (nvmtl_vk_bcopy *)alloca(buffers.count * sizeof(nvmtl_vk_bcopy));
+    int nb = 0;
+    for (NVMTLBuffer *b in buffers) {
+        if (b && !b->_swc && b->_shadow.map) {   // the plain GPU-copy branch, only
+            __atomic_store_n(&b->_zshadow, 0, __ATOMIC_RELEASE);
+            bc[nb++] = (nvmtl_vk_bcopy){ &b->_b, 0, &b->_shadow, 0, b->_shadow.size < b->_b.size ? b->_shadow.size : b->_b.size };
+        } else {
+            nvmtl_buffer_sync_out(b);            // swc (locked) and host-pointer (CPU) buffers, drained as before
+        }
+    }
+    if (!nb) return;
+    if (nvmtl_vk_copy_buffers(bc, nb)) {
+        // The batch failed: fall back to one-at-a-time so each buffer's own error is reported and _syncOut stays honest.
+        for (int i = 0; i < nb; i++) {
+            if (nvmtl_vk_copy_buffer(nvmtl_device_queue(), bc[i].src, 0, bc[i].dst, 0, bc[i].size))
+                nvlog("commit: managed sync-out of %zu bytes FAILED", bc[i].size);
+        }
+        return;
+    }
+    for (NVMTLBuffer *b in buffers) if (b && !b->_swc && b->_shadow.map) b->_syncOut = 0;
 }

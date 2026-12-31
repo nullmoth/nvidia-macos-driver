@@ -9314,6 +9314,25 @@ int nvmtl_vk_copy_buffer(nvk_queue *q, nvk_buffer *src, size_t srcOff, nvk_buffe
     return r;
 }
 
+int nvmtl_vk_copy_buffers(nvmtl_vk_bcopy *items, int count)
+{
+    if (!items || count <= 0) return 0;
+    if (count == 1)   // a lone copy keeps the single-buffer path (and its perf note) intact
+        return nvmtl_vk_copy_buffer(nvmtl_device_queue(), items[0].src, items[0].srcOff, items[0].dst, items[0].dstOff, items[0].size);
+    size_t bytes = 0; for (int i = 0; i < count; i++) bytes += items[i].size;
+    const uint64_t t0 = nvmtl_perf_now();
+    nvk_cmdbuf c; if (nvmtl_vk_cmd_begin(nvmtl_device_queue(), &c)) return -1;
+    int ok = 0;
+    for (int i = 0; i < count; i++) {
+        if (nvmtl_vk_cmd_copy_buffer(&c, items[i].src, items[i].srcOff, items[i].dst, items[i].dstOff, items[i].size)) { ok = -1; break; }
+    }
+    const int k0 = g_perf_kind; g_perf_kind |= 2;
+    const int r = ok ? nvmtl_vk_cmd_abandon(&c), -1 : nvmtl_vk_submit_wait(&c);
+    g_perf_kind = k0;
+    nvmtl_perf_note(NVP_COPY, t0, bytes);
+    return r;
+}
+
 int nvmtl_vk_image_read(nvk_queue *q, nvk_image *img, void *dst, size_t row_bytes)
 {
     nvmtl_vk_image_upload_barrier(img);   // a readback must observe a pending async upload: finish it first
