@@ -8451,6 +8451,7 @@ int nvmtl_vk_submit_begin_at(nvk_cmdbuf *c, nvmtl_inflight *f, const char *who)
     uint64_t *const pt = f->pt;
     if (c && c->dead) return -3;   // made after the loss: nothing was recorded, nothing is in flight
     if (g_state != 1 || !c || !c->cb) return -2;
+    c->timing.cbt_submit_enter_ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);   // NVMTL_CB_TIME (dev)
     if (c->counter_error || nvmtl_counter_flush(c)) { nvmtl_cmd_retire(c); return -1; }
     VkCommandBuffer counter_reset = VK_NULL_HANDLE;
     if (nvmtl_counter_reset_finish(c, &counter_reset)) { nvmtl_cmd_retire(c); return -1; }
@@ -8505,6 +8506,7 @@ int nvmtl_vk_submit_begin_at(nvk_cmdbuf *c, nvmtl_inflight *f, const char *who)
        A later submit must never acquire an earlier lifetime sequence. */
     c->fx_seq = nvmtl_life_submit();
     pthread_mutex_unlock(&nvmtl_submit_mutex);
+    c->timing.cbt_qsub_done_ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);   // NVMTL_CB_TIME (dev): covers pvkQueueSubmit incl. its kernel ioctl
     pt[4] = nvmtl_perf_now();
     for (nvmtl_address_page *pg = c->address_pages; pg; pg = pg->next) nvmtl_pl_stamp(&pg->life, c->fx_seq);
     if (pre->begun) for (nvmtl_address_page *pg = pre->cb.address_pages; pg; pg = pg->next) nvmtl_pl_stamp(&pg->life, c->fx_seq);
@@ -8549,6 +8551,7 @@ int nvmtl_vk_submit_finish(nvmtl_inflight *f)
             nvlog("vk: fence still pending after %ld ms (budget %ld ms) in %s - waiting on, the device has not reported a loss", waited_ms, budget_ms, getprogname());
         }
     }
+    c->timing.cbt_fence_ret_ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);   // NVMTL_CB_TIME (dev): host time when the fence wait returned
     pt[5] = nvmtl_perf_now();
     atomic_fetch_add(&g_submit_wait_ns, clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) - w0);
     atomic_fetch_add(&g_submit_waits, 1);
