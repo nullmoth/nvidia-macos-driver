@@ -57,6 +57,13 @@ static inline thread_call_t nvrmfbCall(thread_call_func_t fn, thread_call_param_
 #include "../nvrm_off_bar.h"
 #include "../nvrm_edp_backlight.h"
 #include "nvrm-allocation-table.h"
+// Console handoff for the BAR1 budget (issue #792): kapiInit disables the firmware kernel console before allocating
+// scanout. Once the first real modeset has succeeded (applyMode, not the console-aperture pass-through), the old
+// console range is no longer displayed, so console-only parked blocks are returned to the budget and new surface
+// grants may overlap the retired console instead of parking it forever.
+static volatile SInt32 gConsoleSilenced = 0;
+static volatile SInt32 gConsoleRetired = 0;
+static void nvrmRetireConsoleParked(struct NvKmsKapiFunctionsTable *kms, struct NvKmsKapiDevice *dev);
 static IORecursiveLock *startLock();
 class NVRMCallReference {
     OSObject *owner;
@@ -1618,6 +1625,7 @@ bool NVRMNVDAFramebuffer::kapiInit()
     if (fIndex == 0 && getPlatform()) {
         getPlatform()->setConsoleInfo(0, kPEDisableScreen);
         consoleSilenced = true;
+        OSAddAtomic(1, &gConsoleSilenced);
         FBLOG("kernel console DISABLED (kPEDisableScreen) before allocating");
     }
     static const NvBool kTryOrder[2] = { NV_TRUE, NV_FALSE };
@@ -1719,7 +1727,7 @@ bool NVRMNVDAFramebuffer::kapiInit()
     if (!haveAperture) {
         FBLOG("NEITHER vidmem NOR sysmem gave a CPU-writable scanout aperture -- refusing to "
               "light a head at memory WindowServer cannot reach");
-        if (consoleSilenced && getPlatform()) getPlatform()->setConsoleInfo(0, kPEEnableScreen);
+        if (consoleSilenced && getPlatform()) { getPlatform()->setConsoleInfo(0, kPEEnableScreen); OSAddAtomic(-1, &gConsoleSilenced); }
         return false;
     }
     publishTimingCaps();
@@ -1732,7 +1740,7 @@ bool NVRMNVDAFramebuffer::kapiInit()
     if (!fSurf) {
         FBLOG("createSurface failed");
         if (fScanoutBarBytes) { OSAddAtomic64(-(SInt64)fScanoutBarBytes, &gVramDisplayBytes); fScanoutBarBytes = 0; }
-        if (consoleSilenced && getPlatform()) getPlatform()->setConsoleInfo(0, kPEEnableScreen);
+        if (consoleSilenced && getPlatform()) { getPlatform()->setConsoleInfo(0, kPEEnableScreen); OSAddAtomic(-1, &gConsoleSilenced); }
         return false;
     }
     {
@@ -3275,6 +3283,8 @@ bool NVRMNVDAFramebuffer::applyMode()
         fKms->framebufferConsoleDisabled(fDev);
         FBLOG("framebufferConsoleDisabled() sent -- NVKMS releases the old GOP console");
     }
+    if (ok && !fConsoleAperture && OSAddAtomic(0, &gConsoleSilenced) > 0)
+        nvrmRetireConsoleParked(fKms, fDev);
     IOFree(cfg, sizeof *cfg); IOFree(rep, sizeof *rep);
     fModeSet = ok;
     fCurShownKnown = false;   // the mode set named no cursor
@@ -4833,9 +4843,31 @@ static inline SInt64 nvrmParkCeiling(NvU64 barLen)
     if (barLen && barLen < (256ull << 20)) return (SInt64)(barLen / 4);   // 64 MB BAR1: 16 MB, not half the window
     return (SInt64)(barLen && barLen < (1ull << 30) ? 32ull * 1024ull * 1024ull : NVRM_VRAM_PARK_CEILING);
 }
-static struct { struct NvKmsKapiMemory *m; void *k; NvU64 n; } gParkedForever[64];
+static struct { struct NvKmsKapiMemory *m; void *k; NvU64 n; NvU8 scanout; } gParkedForever[64];
 static int      gNParkedForever   = 0;
 static volatile SInt64 gVramParkedBytes = 0;
+// Called once, under the display gate, after the first real modeset has handed the panel to NVKMS. Console-only
+// parked blocks are no longer displayed; keep scanout-overlapping ones forever (a reuse would corrupt the picture).
+static void nvrmRetireConsoleParked(struct NvKmsKapiFunctionsTable *kms, struct NvKmsKapiDevice *dev)
+{
+    static volatile SInt32 once = 0;
+    if (!kms || !dev || !OSCompareAndSwap(0, 1, &once)) return;
+    OSAddAtomic(1, &gConsoleRetired);
+    SInt64 freed = 0; int slots = 0, kept = 0;
+    for (int i = 0; i < gNParkedForever; i++) {
+        if (!gParkedForever[i].m) continue;
+        if (gParkedForever[i].scanout) { kept++; continue; }
+        if (gParkedForever[i].k) kms->unmapMemory(dev, gParkedForever[i].m, NVKMS_KAPI_MAPPING_TYPE_KERNEL, gParkedForever[i].k);
+        kms->freeMemory(dev, gParkedForever[i].m);
+        freed += (SInt64)gParkedForever[i].n; slots++;
+        gParkedForever[i].m = nullptr; gParkedForever[i].k = nullptr; gParkedForever[i].n = 0; gParkedForever[i].scanout = 0;
+    }
+    if (freed) OSAddAtomic64(-freed, &gVramParkedBytes);
+    char msg[192];
+    snprintf(msg, sizeof msg, "console retired: released %d console-only parked slot(s), %lld bytes back to the BAR1 budget (%d scanout slot(s) kept, parked now %lld bytes)",
+             slots, (long long)freed, kept, (long long)gVramParkedBytes);
+    IOLog("NVRM-fb: %s\n", msg); kprintf("NVRM-fb: %s\n", msg);
+}
 static volatile SInt64 gCntGrant, gCntGrantBytes, gCntRelease, gCntReleaseBytes;
 // Refusals by kind (#399): the budget was spent; the kernel mapping failed with free bytes but no hole that fits
 // (fragmentation); the mapping failed although a recorded hole fits (RM's own mappings hold the rest).
@@ -4850,6 +4882,7 @@ SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_vram_refused_rm, CTLFLAG_RD | CTLFLAG_LOCKE
 static volatile SInt64 gVramBudgetBytes = 0;
 SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_vram_budget_bytes, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gVramBudgetBytes, "the BAR1 grant budget in force");
 SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_vram_mapped_bytes,  CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gVramMappedBytes,  "the BAR1 budget counter, live");
+SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_vram_parked_bytes,  CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gVramParkedBytes,  "BAR1 blocks parked over the boot console or scanout, counted against the budget");
 SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_vram_display_bytes, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gVramDisplayBytes, "scanout+cursor the framebuffer itself maps into BAR1");
 SYSCTL_INT(_debug, OID_AUTO, nvrmfb_vram_display_aware, CTLFLAG_RW | CTLFLAG_LOCKED, &gVramDisplayAware, 0, "1 = the accel budget reserves the BAR1 the display holds; 0 = the old fixed fraction");
 static struct NVRMVramRequest gVramTest[256]; static int gVramTestN; static int gVramTestMode;
@@ -4928,7 +4961,8 @@ static void nvrmfbInstallSysctl(void)
     sysctl_register_oid(&sysctl__debug_nvrmfb_vram_releases); sysctl_register_oid(&sysctl__debug_nvrmfb_vram_release_bytes);
     sysctl_register_oid(&sysctl__debug_nvrmfb_vram_refused_budget); sysctl_register_oid(&sysctl__debug_nvrmfb_vram_refused_frag);
     sysctl_register_oid(&sysctl__debug_nvrmfb_vram_refused_rm);
-    sysctl_register_oid(&sysctl__debug_nvrmfb_vram_mapped_bytes); sysctl_register_oid(&sysctl__debug_nvrmfb_vram_budget_bytes);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_vram_mapped_bytes); sysctl_register_oid(&sysctl__debug_nvrmfb_vram_parked_bytes);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_vram_budget_bytes);
     sysctl_register_oid(&sysctl__debug_nvrmfb_vram_display_bytes); sysctl_register_oid(&sysctl__debug_nvrmfb_vram_display_aware);
     sysctl_register_oid(&sysctl__debug_nvrmfb_vramtest); sysctl_register_oid(&sysctl__debug_nvrmfb_vramtest_mode);
     sysctl_register_oid(&sysctl__debug_nvrmfb_flip_interval); sysctl_register_oid(&sysctl__debug_nvrmfb_flip_us_sum);
@@ -5009,7 +5043,8 @@ bool NVRMNVDAFramebuffer::vramGrant(struct NVRMVramRequest *r)
         }
         NvU64 p = fPhysForVa ? fPhysForVa(k) : 0;
         bool onScanout = p && fPhys  && fSize     && p < (fPhys + fSize)         && (p + want) > fPhys;
-        bool onConsole = p && fConsPhys && fConsSize && p < (fConsPhys + fConsSize) && (p + want) > fConsPhys;
+        const bool consoleLive = OSAddAtomic(0, &gConsoleRetired) == 0;
+        bool onConsole = consoleLive && p && fConsPhys && fConsSize && p < (fConsPhys + fConsSize) && (p + want) > fConsPhys;
         if (!p) {
             // No physical address means RM's mapping table could not record this mapping. Parking it would hold one
             // more mapping per attempt and the next attempt fails the same way: release it and refuse this request.
@@ -5030,6 +5065,7 @@ bool NVRMNVDAFramebuffer::vramGrant(struct NVRMVramRequest *r)
                 gParkedForever[gNParkedForever].m = m;
                 gParkedForever[gNParkedForever].k = k;
                 gParkedForever[gNParkedForever].n = want;
+                gParkedForever[gNParkedForever].scanout = onScanout ? 1 : 0;
                 gNParkedForever++;
                 OSAddAtomic64((SInt64)want, &gVramParkedBytes);
             } else {
@@ -5056,6 +5092,7 @@ bool NVRMNVDAFramebuffer::vramGrant(struct NVRMVramRequest *r)
                             gParkedForever[gNParkedForever].m = gm;
                             gParkedForever[gNParkedForever].k = gk;
                             gParkedForever[gNParkedForever].n = g;
+                            gParkedForever[gNParkedForever].scanout = onScanout ? 1 : 0;
                             gNParkedForever++;
                             OSAddAtomic64((SInt64)g, &gVramParkedBytes);
                             guarded = true;
