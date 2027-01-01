@@ -98,6 +98,15 @@ public:
     void              *fParkHandle = nullptr;
     void              *fParkKva    = nullptr;
     unsigned long long fParkPhys = 0, fParkBytes = 0, fParkCookie = 0;
+    // Phase 3B grant attribution (read-only diagnostics, debug.nvaccel_vm_live): who holds each live BAR1 grant, how
+    // large it is, and when it was last seen in use. Nothing reads these for allocation decisions yet.
+    unsigned long long fGrantSerial = 0;              // 1-based serial of the current backing
+    unsigned long long fAllocAbs = 0, fLastUseAbs = 0; // mach_absolute_time of the grant and of its last observed use
+    unsigned long long fUseCount = 0, fDirtyCount = 0, fPageoffCount = 0, fShareCount = 0;
+    unsigned int fOwnerPid = 0, fSurfaceID = 0;
+    unsigned short fResType = 0, fResW = 0, fResH = 0;
+    unsigned char fPluginWrote = 0;
+    char fOwnerName[24] = {};
     void releaseVram(void *handle, void *kva, unsigned long long bytes, unsigned long long cookie);
     void releaseParked();
 
