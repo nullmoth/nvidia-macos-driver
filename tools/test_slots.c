@@ -9,8 +9,40 @@ static char out[32][512]; static unsigned nout;
 static void emit(void *ctx, const char *line) { (void)ctx; if (nout < 32) snprintf(out[nout++], sizeof out[0], "%s", line); }
 static int has(const char *needle) { for (unsigned i = 0; i < nout; i++) if (strstr(out[i], needle)) return 1; return 0; }
 
+static void test_live_memory(void)
+{
+    nvmtl_mm_state mm = {0};
+    const void *a = (void *)1, *b = NULL;
+    for (uintptr_t i = 2; i < 100000; i++) {
+        if (nvmtl_mm_bucket((void *)i) == nvmtl_mm_bucket(a)) { b = (void *)i; break; }
+    }
+    ARM("the test has two colliding handles", b != NULL);
+    if (!b) return;
+    nvmtl_mm_add(&mm, a, 4096, 64, 0, "first", 1);
+    nvmtl_mm_add(&mm, b, 8192, 64, 0, "second", 2);
+    for (uintptr_t i = 100000; i < 102048; i++) {
+        nvmtl_mm_add(&mm, (void *)i, 0, 64, 0, "temporary", 3);
+        nvmtl_mm_died(&mm, (void *)i, 4);
+    }
+    ARM("colliding live records survive table growth", mm.n == 2050 && mm.live == 2 &&
+        nvmtl_mm_live(&mm, a) == &mm.e[0] && nvmtl_mm_live(&mm, b) == &mm.e[1]);
+    nvmtl_mm_died(&mm, a, 5);
+    nvmtl_mm_died(&mm, a, 6);
+    ARM("a second free leaves the first death and the other binding intact", mm.live == 1 &&
+        !nvmtl_mm_live(&mm, a) && nvmtl_mm_by_mem(&mm, a)->died == 5 && nvmtl_mm_live(&mm, b) == &mm.e[1]);
+    nvmtl_mm_add(&mm, a, 12288, 128, 0, "reuse", 7);
+    ARM("a reused handle has a new binding and retains its old address history",
+        nvmtl_mm_live(&mm, a) == &mm.e[2050] && nvmtl_mm_at(&mm, 4096)->died == 5);
+    nvmtl_mm_add(&mm, b, 16384, 128, 0, "duplicate", 8);
+    nvmtl_mm_died(&mm, b, 0);
+    ARM("a duplicate cannot resurrect an older binding", !nvmtl_mm_live(&mm, b) &&
+        nvmtl_mm_by_mem(&mm, b)->died == 1 && nvmtl_mm_live(&mm, a) == &mm.e[2050]);
+    free(mm.e);
+}
+
 int main(void)
 {
+    test_live_memory();
     nvmtl_sl_state sl; nvmtl_im_state im; nvmtl_vw_state vw; memset(&sl, 0, sizeof sl); memset(&im, 0, sizeof im); memset(&vw, 0, sizeof vw);
     nvmtl_mm_state mm; memset(&mm, 0, sizeof mm); nvmtl_mb_state mb; memset(&mb, 0, sizeof mb);
     const void *memA = (void *)0xaa; nvmtl_mm_add(&mm, memA, 0x2ef000000ull, 64 << 20, 0, "nvmtl_vk_heap_create_body", 90);
