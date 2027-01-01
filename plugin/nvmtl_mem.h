@@ -13,7 +13,7 @@
 
 typedef struct { const void *mem; uint64_t base, size, seq, died; uint32_t type; char kind[40]; uint32_t next; } nvmtl_mm_entry;
 enum { NVMTL_MM_BUCKETS = 4096 };
-typedef struct { nvmtl_mm_entry *e; uint32_t n, cap; uint64_t live, unbased; uint32_t head[NVMTL_MM_BUCKETS]; } nvmtl_mm_state;
+typedef struct { nvmtl_mm_entry *e; uint32_t n, cap; uint64_t live, unbased; uint32_t head[NVMTL_MM_BUCKETS], last; } nvmtl_mm_state;
 typedef struct { const void *img, *mem; uint64_t off; } nvmtl_mb_entry;
 enum { NVMTL_MB_N = 4096 };
 typedef struct { nvmtl_mb_entry e[NVMTL_MB_N]; uint32_t n; } nvmtl_mb_state;   /* the last image binds: image -> memory + offset */
@@ -42,8 +42,10 @@ static inline uint32_t *nvmtl_mm_link(nvmtl_mm_state *s, const void *mem)
 }
 static inline nvmtl_mm_entry *nvmtl_mm_live(nvmtl_mm_state *s, const void *mem)
 {
-    const uint32_t row = *nvmtl_mm_link(s, mem);
-    return row ? &s->e[row - 1] : NULL;
+    /* Consecutive texture aliases often share a backing allocation. Cache its row, never a pointer into e. */
+    if (s->last && s->e[s->last - 1].mem == mem) return &s->e[s->last - 1];
+    s->last = *nvmtl_mm_link(s, mem);
+    return s->last ? &s->e[s->last - 1] : NULL;
 }
 static inline uint32_t nvmtl_mm_add(nvmtl_mm_state *s, const void *mem, uint64_t base, uint64_t size, uint32_t type, const char *kind, uint64_t seq)
 {
@@ -55,6 +57,7 @@ static inline uint32_t nvmtl_mm_add(nvmtl_mm_state *s, const void *mem, uint64_t
     uint32_t *link = nvmtl_mm_link(s, mem);
     e->next = *link ? s->e[*link - 1].next : 0;
     *link = s->n;
+    s->last = s->n;
     s->live++; if (!base) s->unbased++;
     return s->n;
 }
@@ -70,6 +73,7 @@ static inline void nvmtl_mm_died(nvmtl_mm_state *s, const void *mem, uint64_t se
     uint32_t *link = nvmtl_mm_link(s, mem);
     if (!*link) return;
     nvmtl_mm_entry *e = &s->e[*link - 1];
+    if (s->last == *link) s->last = 0;
     *link = e->next;
     e->died = seq ? seq : 1;
     s->live--;

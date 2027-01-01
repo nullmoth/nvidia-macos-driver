@@ -26,6 +26,8 @@ static void test_live_memory(void)
     }
     ARM("colliding live records survive table growth", mm.n == 2050 && mm.live == 2 &&
         nvmtl_mm_live(&mm, a) == &mm.e[0] && nvmtl_mm_live(&mm, b) == &mm.e[1]);
+    ARM("successive aliases find the same live row", nvmtl_mm_live(&mm, a) == &mm.e[0] &&
+        nvmtl_mm_live(&mm, a) == &mm.e[0]);
     nvmtl_mm_died(&mm, a, 5);
     nvmtl_mm_died(&mm, a, 6);
     ARM("a second free leaves the first death and the other binding intact", mm.live == 1 &&
@@ -33,7 +35,9 @@ static void test_live_memory(void)
     nvmtl_mm_add(&mm, a, 12288, 128, 0, "reuse", 7);
     ARM("a reused handle has a new binding and retains its old address history",
         nvmtl_mm_live(&mm, a) == &mm.e[2050] && nvmtl_mm_at(&mm, 4096)->died == 5);
+    ARM("the older binding is cached before replacement", nvmtl_mm_live(&mm, b) == &mm.e[1]);
     nvmtl_mm_add(&mm, b, 16384, 128, 0, "duplicate", 8);
+    ARM("recording the same handle replaces its cached row", nvmtl_mm_live(&mm, b) == &mm.e[2051]);
     nvmtl_mm_died(&mm, b, 0);
     ARM("a duplicate cannot resurrect an older binding", !nvmtl_mm_live(&mm, b) &&
         nvmtl_mm_by_mem(&mm, b)->died == 1 && nvmtl_mm_live(&mm, a) == &mm.e[2050]);
