@@ -51,12 +51,20 @@ with tempfile.TemporaryDirectory() as d:
         check('#602: the surface budget grows by more than 35 MB', new_b - old_b > 35 * MB, f'{old_b} -> {new_b}')
         check('#602: budget + display + 16 MB margin stay inside the aperture', new_b + new_d + 16 * MB <= 256 * MB)
         check('#602: the reserve still holds a 3440x1440 late monitor', fits == 1)
-        # a 4K monitor plugged in after boot: one head keeps the whole 4K floor whenever the window can hold it
+        # Issue #792: a single head on a small BAR1 (128-512 MB) sizes its reservation from its own mode list/boot raster
+        # instead of the 4K floor, so a 256 MB BAR1 is not charged ~33 MB before any surface is granted.
         new_d, new_b, old_d, old_b, fits, fits4k = run(256 * MB, 1)
-        check('one head on 256 MB reserves the 4K floor (a 4K monitor plugged in later fits)', fits4k == 1 and new_d == old_d, str(new_d))
+        check('control: the old rule charged one 1920x1080 head on 256 MB the 4K floor (33,488,896 bytes)', old_d == 33488896, str(old_d))
+        check('#792: one 1080p head on 256 MB now reserves only its boot/mode raster', new_d == 8585216 and new_d < old_d, f'{old_d} -> {new_d}')
+        check('#792: the surface budget on 256 MB single-head grows by about 24 MB', new_b - old_b == 24903680 and new_b >= 231 * MB, f'{old_b} -> {new_b}')
+        new_d, new_b, old_d, old_b, fits, fits4k = run(256 * MB, 1, 3840, 2160)
+        check('a 4K mode list on one 256 MB head still reserves the 4K size', new_d == old_d and fits4k == 1, str(new_d))
         check('control: three heads on 256 MB do not hold 4K each (that is the #602 case)', run(256 * MB, 3)[5] == 0)
         check('two heads on 256 MB still fit 4K each inside a quarter of the window', run(256 * MB, 2)[5] == 1 and run(256 * MB, 2)[0] <= 64 * MB)
-        check('one head on 128 MB reserves the 4K floor', run(128 * MB, 1)[5] == 1)
+        new_d, new_b, old_d, old_b, fits, fits4k = run(128 * MB, 1)
+        check('#792: one head on 128 MB also sizes from its mode list, not the 4K floor', new_d == 8585216 and new_d < old_d and fits4k == 0, f'{old_d} -> {new_d}')
+        new_d, new_b, old_d, old_b, fits, fits4k = run(512 * MB, 1)
+        check('one head on 512 MB keeps the 4K floor (outside the small-window rule)', new_d == old_d and fits4k == 1, str(new_d))
         check('one head on 64 MB cannot hold 4K and reserves 1920x1200 (#489)', run(64 * MB, 1)[5] == 0 and run(64 * MB, 1)[0] < 16 * MB)
         check('four heads on 512 MB still hold 4K each (4 x 33.5 MB is under a quarter)', run(512 * MB, 4)[5] == 1)
         check('five heads on 512 MB drop to 3440x1440 each, inside a quarter of the window', run(512 * MB, 5)[5] == 0 and run(512 * MB, 5)[4] == 1 and run(512 * MB, 5)[0] <= 128 * MB)
