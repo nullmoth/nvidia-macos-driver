@@ -17,7 +17,10 @@ t() { if "$@"; then echo 0; else echo 1; fi; }
 F=$W/files; mkdir -p "$F" "$W/tools"
 printf 'dlss runtime\n' > "$F/dlss.so"; printf 'dlssd runtime\n' > "$F/dlssd.so"; printf 'dlssg runtime\n' > "$F/dlssg.so"
 # stand-in for NVIDIA's makeself .run: a shell header with skip=N, then a zstd-compressed tar (as the real one is)
-ZSTD=${ZSTD:-$(command -v zstd || echo /opt/homebrew/bin/zstd)}   # only the fixture needs the compressor; the script under test never does
+ZSTD=${ZSTD:-$(command -v zstd || true)}   # only the fixture needs the compressor; the script under test never does
+[ -x "$ZSTD" ] || ZSTD=/opt/homebrew/bin/zstd
+[ -x "$ZSTD" ] || ZSTD=/usr/local/bin/zstd
+[ -x "$ZSTD" ] || ZSTD="$HOME/.local/bin/zstd"
 [ -x "$ZSTD" ] || { echo "test needs a zstd command (set ZSTD=) to build its fixture"; exit 2; }
 mkdir -p "$W/payload" && printf 'ngx core\n' > "$W/payload/libnvidia-ngx.so.620.70.06" && printf 'other\n' > "$W/payload/other.bin"
 { printf '#!/bin/sh\n# makeself stand-in\nCRCsum=0\nskip=6\n'; printf 'exit 1\n'; tar -C "$W/payload" -cf - . | "$ZSTD" -q -c; } > "$F/driver.run"
