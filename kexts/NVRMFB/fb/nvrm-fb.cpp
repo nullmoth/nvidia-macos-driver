@@ -4827,6 +4827,10 @@ bool NVRMNVDAFramebuffer::verifyAperture(NvU64 phys, const char *label)
 }
 
 static volatile SInt64 gVramMappedBytes = 0;
+// Phase 3A generic soft watermark (debug.nvrmfb_vram_soft_reserve_bytes, default 0 = old behaviour): bytes kept free
+// inside the BAR1 surface budget so new grants fall back to the existing host/copy path before the aperture runs out.
+// Configurable at run time (sudo sysctl -w debug.nvrmfb_vram_soft_reserve_bytes=<bytes>) without touching EFI/boot-args.
+static SInt64 gVramSoftReserveBytes = 0;
 #include "nvrm-vram-class.h"
 #include "nvrm-vram-holes.h"
 // Grants and releases run under NVRMDisplayGate, which serialises access to this table.
@@ -4883,6 +4887,7 @@ static volatile SInt64 gVramBudgetBytes = 0;
 SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_vram_budget_bytes, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gVramBudgetBytes, "the BAR1 grant budget in force");
 SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_vram_mapped_bytes,  CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gVramMappedBytes,  "the BAR1 budget counter, live");
 SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_vram_parked_bytes,  CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gVramParkedBytes,  "BAR1 blocks parked over the boot console or scanout, counted against the budget");
+SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_vram_soft_reserve_bytes, CTLFLAG_RW | CTLFLAG_LOCKED, (SInt64 *)&gVramSoftReserveBytes, "bytes kept free inside the BAR1 budget for the copy path; new grants are refused once mapped + parked would pass budget - this (0 = off)");
 SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_vram_display_bytes, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gVramDisplayBytes, "scanout+cursor the framebuffer itself maps into BAR1");
 SYSCTL_INT(_debug, OID_AUTO, nvrmfb_vram_display_aware, CTLFLAG_RW | CTLFLAG_LOCKED, &gVramDisplayAware, 0, "1 = the accel budget reserves the BAR1 the display holds; 0 = the old fixed fraction");
 static struct NVRMVramRequest gVramTest[256]; static int gVramTestN; static int gVramTestMode;
@@ -4962,6 +4967,7 @@ static void nvrmfbInstallSysctl(void)
     sysctl_register_oid(&sysctl__debug_nvrmfb_vram_refused_budget); sysctl_register_oid(&sysctl__debug_nvrmfb_vram_refused_frag);
     sysctl_register_oid(&sysctl__debug_nvrmfb_vram_refused_rm);
     sysctl_register_oid(&sysctl__debug_nvrmfb_vram_mapped_bytes); sysctl_register_oid(&sysctl__debug_nvrmfb_vram_parked_bytes);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_vram_soft_reserve_bytes);
     sysctl_register_oid(&sysctl__debug_nvrmfb_vram_budget_bytes);
     sysctl_register_oid(&sysctl__debug_nvrmfb_vram_display_bytes); sysctl_register_oid(&sysctl__debug_nvrmfb_vram_display_aware);
     sysctl_register_oid(&sysctl__debug_nvrmfb_vramtest); sysctl_register_oid(&sysctl__debug_nvrmfb_vramtest_mode);
@@ -4987,10 +4993,15 @@ bool NVRMNVDAFramebuffer::vramGrant(struct NVRMVramRequest *r)
 
     const SInt64 budget = (SInt64)nvrmSurfaceBudget(fBarLen, gVramDisplayBytes);
     gVramBudgetBytes = budget;
+    // Phase 3A soft watermark: clamp to [0, budget] so 0 keeps the original threshold byte-for-byte.
+    SInt64 softReserve = gVramSoftReserveBytes;
+    if (softReserve < 0) softReserve = 0;
+    if (softReserve > budget) softReserve = budget;
+    const SInt64 limit = budget - softReserve;
     // Parked blocks keep their BAR1 mapping (see below), so they count against the budget. On a 256 MB BAR1 (every
     // GTX 16, boards without Resizable BAR) the park ceiling is the smaller one, so surfaces keep most of the budget.
     SInt64 before = OSAddAtomic64((SInt64)want, &gVramMappedBytes) + gVramParkedBytes;
-    if (before + (SInt64)want > budget) {
+    if (before + (SInt64)want > limit) {
         OSAddAtomic64(-(SInt64)want, &gVramMappedBytes);
         // A full 256 MB window is refused thousands of times in a session (one size, retried every frame: 1,413 lines in
         // one user log), and each line costs a kernel log write on the path that is already out of room. Log the first
@@ -5001,8 +5012,9 @@ bool NVRMNVDAFramebuffer::vramGrant(struct NVRMVramRequest *r)
         OSAddAtomic64(1, &gCntRefusedBudget);
         if (nRefused <= 8 || (nRefused & 255) == 0)
             FBLOG("nvAllocVram(%llu): REFUSED (#%d) — BAR1 budget spent (%lld of %llu bytes). "
-                  "This is the resizable-BAR ceiling, not a VRAM shortage.",
-                  (unsigned long long)want, (int)nRefused, (long long)before, (unsigned long long)budget);
+                  "This is the resizable-BAR ceiling, not a VRAM shortage.%s",
+                  (unsigned long long)want, (int)nRefused, (long long)before, (unsigned long long)limit,
+                  softReserve ? " (soft reserve active)" : "");
         if (nRefused == 1)
             FBLOG("BAR1 full: %lld grants (%lld bytes) vs %lld releases (%lld bytes); live %lld, console parks %lld bytes "
                   "in %d slots, display %lld, budget %lld, BAR1 %llu",
