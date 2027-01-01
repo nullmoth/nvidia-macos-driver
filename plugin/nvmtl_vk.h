@@ -350,6 +350,12 @@ void nvmtl_vk_host_pages_drop(nvk_buffer *cache);
 /* The surface and cookie the next host-page copy on this thread belongs to (cookie 0 = none): lets wrappers of one surface share an import (NVMTL_HOST_PAGES_SHARE=1). */
 void nvmtl_vk_host_pages_key(uint32_t surface_id, uint64_t cookie);
 int  nvmtl_vk_copy_buffer(nvk_queue *q, nvk_buffer *src, size_t srcOff, nvk_buffer *dst, size_t dstOff, size_t size);
+/* One command buffer recording several buffer copies and one submit-wait: collapses N per-buffer round trips
+   (N command-buffer allocations + N submissions + N fence waits) into a single one. Used by the managed-buffer
+   completion path, where a command buffer often wrote many small buffers whose GPU writes must all land in the
+   CPU-visible shadow before completion is published. */
+typedef struct { nvk_buffer *src; size_t srcOff; nvk_buffer *dst; size_t dstOff; size_t size; } nvmtl_vk_bcopy;
+int  nvmtl_vk_copy_buffers(nvmtl_vk_bcopy *items, int count);
 int  nvmtl_vk_image_create_mips(uint32_t w, uint32_t h, int bgra, uint32_t mips, nvk_image *out);
 int  nvmtl_vk_image_create_ex(uint32_t w, uint32_t h, uint32_t vkfmt, uint32_t bpp, int a8, uint32_t mips, nvk_image *out);
 int  nvmtl_vk_image_create_ex2(uint32_t w, uint32_t h, uint32_t vkfmt, uint32_t bpp, int a8, uint32_t mips, int storage, nvk_image *out);

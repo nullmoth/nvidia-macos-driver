@@ -50,6 +50,12 @@ static int nvmtl_vk_copy_buffer(void *q, Buffer *from, size_t off,
                                Buffer *to, size_t dst, size_t size) {
     memcpy((char *)to->map + dst, (char *)from->map + off, size); managedCopies++; return 0;
 }
+typedef struct { Buffer *src; size_t srcOff; Buffer *dst; size_t dstOff; size_t size; } nvmtl_vk_bcopy;
+static int nvmtl_vk_copy_buffers(nvmtl_vk_bcopy *items, int count) {
+    for (int i = 0; i < count; i++)
+        nvmtl_vk_copy_buffer(NULL, items[i].src, items[i].srcOff, items[i].dst, items[i].dstOff, items[i].size);
+    return 0;
+}
 #define nvlog(...) ((void)0)
 // what the WindowServer capture path (NVMTLEventSync.m) asks of the kernel. The marks are off until an arm turns them
 // on; KERNEL_HALF=1 is an accelerator that publishes NVAccelSurfaceWait, 0 one without it. Every kernel mark is logged
@@ -92,6 +98,16 @@ int main(void) { @autoreleasepool {
     managed->_b=(Buffer){gpu,16}; managed->_shadow=(Buffer){shadow,16}; managed->_syncOut=1;
     for (NVMTLBuffer *b in nvmtl_submission_copies([NSSet setWithObject:managed],YES)) nvmtl_buffer_sync_out(b);
     assert(managedCopies==1 && !managed->_syncOut && !memcmp(gpu,shadow,16));
+    // Batch download: several managed buffers at once land their GPU writes in one command buffer (one copy per buffer).
+    { unsigned char g1[8]={0},g2[8]={0},s1[8]={0},s2[8]={0};
+      memset(g1,11,8); memset(g2,22,8);
+      NVMTLBuffer *m1=[NVMTLBuffer new]; m1->_b=(Buffer){g1,8}; m1->_shadow=(Buffer){s1,8}; m1->_syncOut=1;
+      NVMTLBuffer *m2=[NVMTLBuffer new]; m2->_b=(Buffer){g2,8}; m2->_shadow=(Buffer){s2,8}; m2->_syncOut=1;
+      NVMTLBuffer *host=[NVMTLBuffer new]; host->_hostPtr=cpu; host->_hostLen=16; host->_b=(Buffer){gpu,16};
+      unsigned c1=managedCopies;
+      nvmtl_buffer_sync_out_batch(@[m1, host, m2]);   // the host-pointer buffer drains its own (CPU) path, not the batch
+      assert(managedCopies==c1+2 && "two managed buffers = two copies in one batch");
+      assert(!m1->_syncOut && !m2->_syncOut && !memcmp(g1,s1,8) && !memcmp(g2,s2,8)); }
     NVMTLBuffer *imported=[NVMTLBuffer new]; imported->_b=(Buffer){gpu,16};
     assert(!nvmtl_submission_copies([NSSet setWithObjects:imported,ordinary,nil],NO));
     assert(!nvmtl_submission_copies([NSSet set],YES));
