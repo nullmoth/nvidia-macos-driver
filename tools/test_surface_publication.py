@@ -17,6 +17,7 @@ methods = methods[:y0] + methods[y1:]
 fixture = r'''
 #import <Foundation/Foundation.h>
 #include <assert.h>
+#include <mach/mach_vm.h>
 #include <os/lock.h>
 #include <stdatomic.h>
 #include <dispatch/dispatch.h>
@@ -104,7 +105,7 @@ checks = r'''
 int main(int argc, char **argv) { @autoreleasepool {
     Surface s={.seed=1};
     NVMTLTexture *t=[NVMTLTexture new]; t->_surf=&s; t->_i=(Image){.w=1,.h=1,.bpp=4,.gpu={0,128,255,255}};
-    NVMTLTexture *alias=[NVMTLTexture new];
+    NVMTLTexture *alias=[NVMTLTexture new]; alias->_i=t->_i;
     if (argc > 1) { alias->_surf=&s; alias->_vramOn=YES; t->_vramOn=YES; }
     else alias->_parent=t;
     entered=dispatch_semaphore_create(0); release_read=dispatch_semaphore_create(0);
