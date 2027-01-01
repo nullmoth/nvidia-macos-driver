@@ -5,6 +5,7 @@
  */
 
 #include <mach/mach.h>
+#include <mach/mach_vm.h>
 #include <mach/vm_map.h>
 #import <QuartzCore/QuartzCore.h>
 #include "nvmtl_format_twin.h"
@@ -1617,6 +1618,52 @@ static id nvmtl_surface_sync(NVMTLTexture *t) {
         return monitor;
     }
 }
+// G13 surface range guard BEGIN
+// A private-image upload/readback copies rows at the IOSurface's stride into its mapping. IOSurfaceLock and
+// IOSurfaceGetBaseAddressOfPlane can still report a range whose pages are not mapped with the needed protection
+// (observed in Safari: a 180x180 private readback landed in a PROT_NONE guard region, SIGSEGV in nvmtl_vk_image_read).
+// Verify the pages are actually mapped before importing or copying into the destination, and fail the publication
+// gracefully with diagnostics instead of faulting.
+static int nvmtl_range_access(const void *base, size_t bytes, int need_write)
+{
+    if (!base || !bytes) return 0;
+    vm_address_t a = (vm_address_t)base, end = a + bytes;
+    if (end < a) return 0;
+    while (a < end) {
+        mach_vm_address_t r = (mach_vm_address_t)a;
+        mach_vm_size_t sz = 0;
+        natural_t depth = 0;
+        vm_region_submap_info_data_64_t bi;
+        mach_msg_type_number_t cnt = VM_REGION_SUBMAP_INFO_COUNT_64;
+        const kern_return_t kr = mach_vm_region_recurse(mach_task_self(), &r, &sz, &depth,
+                                                        (vm_region_recurse_info_t)&bi, &cnt);
+        if (kr != KERN_SUCCESS || !sz || r > a || r + sz <= a) return 0;
+        const vm_prot_t want = VM_PROT_READ | (need_write ? VM_PROT_WRITE : 0);
+        if ((bi.protection & want) != want) return 0;
+        if (r + sz >= end) return 1;
+        a = (vm_address_t)(r + sz);
+    }
+    return 1;
+}
+static int nvmtl_iosurface_range_access(IOSurfaceRef surf, const void *base, size_t row,
+                                        uint32_t w, uint32_t h, uint32_t bpp, int need_write)
+{
+    if (!surf || !base || !row || !w || !h) return 0;
+    const size_t elem = bpp ? bpp : 4;
+    if ((size_t)w > SIZE_MAX / elem) return 0;
+    const size_t last = (size_t)w * elem;
+    if (last > row || (size_t)(h - 1) > (SIZE_MAX - last) / row) return 0;
+    const size_t bytes = (size_t)(h - 1) * row + last;
+    const uintptr_t b0 = (uintptr_t)IOSurfaceGetBaseAddress(surf);
+    const uintptr_t bp = (uintptr_t)base, alloc = IOSurfaceGetAllocSize(surf);
+    if (!b0 || !alloc || bp < b0) return 0;
+    const uintptr_t off = bp - b0;
+    if (off > alloc || bytes > alloc - off) return 0;
+    // The imported-page paths hand the whole plane tail (alloc - off) to RM, not only the image rows; require
+    // the complete range to be mapped with the needed protection so an import or CPU fallback cannot touch a hole.
+    return nvmtl_range_access(base, alloc - off, need_write);
+}
+// G13 surface range guard END
 // NVMTL_SURFIN_UPLOAD=cpu: surface-in copies with the CPU (nvmtl_vk_image_write) instead of importing the pages
 static bool nvmtl_surfin_import(void) {
     static int on = -1;
@@ -1715,13 +1762,21 @@ static uint64_t nvmtl_host_pages_cookie(IOSurfaceRef s)
     void *base = IOSurfaceGetBaseAddressOfPlane(r->_surf, (uint32_t)r->_plane);
     size_t row = IOSurfaceGetBytesPerRowOfPlane(r->_surf, (uint32_t)r->_plane);
     int rc = -1;
-    if (base && row && nvmtl_surfin_import()) {
-        const size_t off = (size_t)((uint8_t *)base - (uint8_t *)IOSurfaceGetBaseAddress(r->_surf));
-        nvmtl_vk_host_pages_key((uint32_t)IOSurfaceGetID(r->_surf), nvmtl_host_pages_cookie(r->_surf));
-        rc = nvmtl_vk_image_write_host(r->_q, &r->_i, base, row, IOSurfaceGetAllocSize(r->_surf) - off, &r->_hostPages);
-        nvmtl_vk_host_pages_key(0, 0);
+    if (base && row) {
+        if (!nvmtl_iosurface_range_access(r->_surf, base, row, r->_i.w, r->_i.h, r->_i.bpp, 0)) {
+            static unsigned ng; if (ng++ < 8 || ng % 2000 == 0)
+                nvlog("G13 surface-in: surface %u plane %lu base %p row %zu image %ux%u bpp %u alloc %zu is not a mapped readable range - upload skipped",
+                      (unsigned)IOSurfaceGetID(r->_surf), (unsigned long)r->_plane, base, row, r->_i.w, r->_i.h, r->_i.bpp, IOSurfaceGetAllocSize(r->_surf));
+        } else {
+            if (nvmtl_surfin_import()) {
+                const size_t off = (size_t)((uint8_t *)base - (uint8_t *)IOSurfaceGetBaseAddress(r->_surf));
+                nvmtl_vk_host_pages_key((uint32_t)IOSurfaceGetID(r->_surf), nvmtl_host_pages_cookie(r->_surf));
+                rc = nvmtl_vk_image_write_host(r->_q, &r->_i, base, row, IOSurfaceGetAllocSize(r->_surf) - off, &r->_hostPages);
+                nvmtl_vk_host_pages_key(0, 0);
+            }
+            if (rc) rc = nvmtl_vk_image_write(r->_q, &r->_i, base, row);
+        }
     }
-    if (rc) rc = (base && row) ? nvmtl_vk_image_write(r->_q, &r->_i, base, row) : -1;
     if (!rc && r->_i.bpp == 4) { char tag[24]; snprintf(tag, sizeof tag, "in%u-", (unsigned)IOSurfaceGetID(r->_surf)); nvmtl_frame_dump(tag, base, row, r->_i.w, r->_i.h); }
     IOSurfaceUnlock(r->_surf, kIOSurfaceLockReadOnly, NULL);
     if (rc) { nvlog("G13 surface-in: upload FAILED (%ux%u) — retried at the next use", r->_i.w, r->_i.h); return; }
@@ -1784,13 +1839,21 @@ static void nvmtl_surface_remark_later(NVMTLTexture *r, uint32_t seed) {
     void *base = IOSurfaceGetBaseAddressOfPlane(r->_surf, (uint32_t)r->_plane);
     size_t row = IOSurfaceGetBytesPerRowOfPlane(r->_surf, (uint32_t)r->_plane);
     int rc = -1;
-    if (base && row && nvmtl_surfout_import()) {
-        const size_t off = (size_t)((uint8_t *)base - (uint8_t *)IOSurfaceGetBaseAddress(r->_surf));
-        nvmtl_vk_host_pages_key((uint32_t)IOSurfaceGetID(r->_surf), nvmtl_host_pages_cookie(r->_surf));
-        rc = nvmtl_vk_image_read_host(r->_q, &r->_i, base, row, IOSurfaceGetAllocSize(r->_surf) - off, &r->_hostPages);
-        nvmtl_vk_host_pages_key(0, 0);
+    if (base && row) {
+        if (!nvmtl_iosurface_range_access(r->_surf, base, row, r->_i.w, r->_i.h, r->_i.bpp, 1)) {
+            static unsigned ng; if (ng++ < 8 || ng % 2000 == 0)
+                nvlog("G13 surface-out: surface %u plane %lu base %p row %zu image %ux%u bpp %u alloc %zu is not a mapped writable range - readback skipped",
+                      (unsigned)IOSurfaceGetID(r->_surf), (unsigned long)r->_plane, base, row, r->_i.w, r->_i.h, r->_i.bpp, IOSurfaceGetAllocSize(r->_surf));
+        } else {
+            if (nvmtl_surfout_import()) {
+                const size_t off = (size_t)((uint8_t *)base - (uint8_t *)IOSurfaceGetBaseAddress(r->_surf));
+                nvmtl_vk_host_pages_key((uint32_t)IOSurfaceGetID(r->_surf), nvmtl_host_pages_cookie(r->_surf));
+                rc = nvmtl_vk_image_read_host(r->_q, &r->_i, base, row, IOSurfaceGetAllocSize(r->_surf) - off, &r->_hostPages);
+                nvmtl_vk_host_pages_key(0, 0);
+            }
+            if (rc) rc = nvmtl_vk_image_read(r->_q, &r->_i, base, row);
+        }
     }
-    if (rc) rc = (base && row) ? nvmtl_vk_image_read(r->_q, &r->_i, base, row) : -1;
     if (!rc && r->_i.bpp == 4) { char tag[24]; snprintf(tag, sizeof tag, "out%u-", (unsigned)IOSurfaceGetID(r->_surf)); nvmtl_frame_dump(tag, base, row, r->_i.w, r->_i.h); }
     uint32_t seed = 0; IOReturn unlocked = IOSurfaceUnlock(r->_surf, lockopt, &seed); if (lockopt) seed = IOSurfaceGetSeed(r->_surf);
     if (nvmtl_plane_seed_on() && !lockopt && unlocked == kIOReturnSuccess && IOSurfaceGetPlaneCount(r->_surf) > 1) {
