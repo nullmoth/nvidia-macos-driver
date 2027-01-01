@@ -11,6 +11,7 @@
 #include "nvrm_bar_limits.h"
 #include "nvrm_off_bar.h"
 #include "nvrm_startup_policy.h"
+#include "nvrm_flip_policy.h"
 #include "nvrm_bar_move_policy.h"
 #include "nvrm_bar_recover.h"
 #include "nvrm_shutdown_plan.h"
@@ -1286,8 +1287,15 @@ void NVRM::autoGo(void *p0, wait_result_t)
             // An unplaced BAR1 of 512 MB or more holds the scan-out surfaces, so it may flip. A 256 MB firmware window
             // keeps the copy path: 12 machines in the field run that way with no iGPU, and none has been tested flipping.
             const uint64_t bar1MB = s->fNv.bars[NV_GPU_BAR_INDEX_FB].size >> 20;
-            if (!s->fBar1Placed && bar1MB < 512) why = "BAR1 not placed and below 512 MB (small firmware window)";
-            else if (!s->fBar1Placed) LOG("auto-go: BAR1 not placed (%llu MB) - flip allowed", bar1MB);
+            if (!s->fBar1Placed && bar1MB < 512) {
+                char flipSmall[16] = {0};
+                const bool flipOptIn = PE_parse_boot_argn("-nvrmflip256", flipSmall, sizeof(flipSmall)) != 0;
+                if (nvrmFlipSmallBarAllowed(flipOptIn, s->fBar1Placed, bar1MB)) {
+                    LOG("auto-go: -nvrmflip256 set - allowing zero-copy flip with BAR1 %llu MB not placed (experimental)", bar1MB);
+                } else {
+                    why = "BAR1 not placed and below 512 MB (small firmware window)";
+                }
+            } else if (!s->fBar1Placed) LOG("auto-go: BAR1 not placed (%llu MB) - flip allowed", bar1MB);
             if (!why) if (OSIterator *it = IOService::getMatchingServices(IOService::serviceMatching("IOAccelerator"))) {
                 while (OSObject *o = it->getNextObject()) {
                     const char *cn = o->getMetaClass()->getClassName();
