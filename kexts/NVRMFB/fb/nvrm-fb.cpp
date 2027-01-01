@@ -907,6 +907,7 @@ public:
                                   void *param1, void *param2, void *param3, void *param4) APPLE_KEXT_OVERRIDE;
     bool     vramGrant(struct NVRMVramRequest *r);
     bool     vramRelease(struct NVRMVramRequest *r);
+    bool     vramProbe3d0(unsigned mode);
     uint32_t fVramGrantLogged = 0;
     uint32_t fVramGrants = 0;
     IOReturn getAttribute(IOSelect attribute, uintptr_t *value) override;
@@ -4914,6 +4915,25 @@ static int nvrmfb_vramtest_sysctl SYSCTL_HANDLER_ARGS
 SYSCTL_PROC(_debug, OID_AUTO, nvrmfb_vramtest, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0, nvrmfb_vramtest_sysctl, "I",
             "grant N x 8 MB of VRAM through vramGrant (0 = release all)");
 SYSCTL_INT(_debug, OID_AUTO, nvrmfb_vramtest_mode, CTLFLAG_RW | CTLFLAG_LOCKED, &gVramTestMode, 0, "1 = release without the kernel unmap");
+// Phase 3D-0 probe (default idle): 1 = VIDMEM allocate/map/unmap/remap/unmap/free check, 2 = SYSMEM
+// allocate/map/unmap/free check, 3 = both. Read returns the last result (0 = not run, positive = mode passed, negative
+// = mode failed). No live surface or budget counter is touched; the probe allocation is unmapped and freed before it
+// returns, under the display gate so it cannot race vramGrant/vramRelease.
+static volatile SInt32 gProbe3d0Last = 0;
+static int nvrmfb_vram_probe3d0_sysctl SYSCTL_HANDLER_ARGS
+{
+    int v = gProbe3d0Last;
+    int err = sysctl_handle_int(oidp, &v, 0, req);
+    if (err || req->newptr == 0) return err;
+    if (v < 1 || v > 3) return EINVAL;
+    if (!gFB) return ENXIO;
+    const bool ok = gFB->vramProbe3d0((unsigned)v);
+    gProbe3d0Last = ok ? (SInt32)v : -(SInt32)v;
+    return ok ? 0 : EIO;
+}
+SYSCTL_PROC(_debug, OID_AUTO, nvrmfb_vram_probe3d0, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0,
+            nvrmfb_vram_probe3d0_sysctl, "I",
+            "Phase 3D-0 probe: write 1 = VIDMEM map/unmap/remap check, 2 = SYSMEM alloc/map/unmap check, 3 = both; read = last result (0 none, +/-mode)");
 static int gFlipInterval = 1;
 // gFlipLatch and the counters are defined above submitConfig, where the completion wait drives them.
 SYSCTL_INT(_debug, OID_AUTO, nvrmfb_flip_latch, CTLFLAG_RW | CTLFLAG_LOCKED, &gFlipLatch, 0, "1 = a committed flip waits for its completion before a surface retires (0 = debug bypass, 2 = deferred: the next submit verifies it)");
@@ -4971,6 +4991,7 @@ static void nvrmfbInstallSysctl(void)
     sysctl_register_oid(&sysctl__debug_nvrmfb_vram_budget_bytes);
     sysctl_register_oid(&sysctl__debug_nvrmfb_vram_display_bytes); sysctl_register_oid(&sysctl__debug_nvrmfb_vram_display_aware);
     sysctl_register_oid(&sysctl__debug_nvrmfb_vramtest); sysctl_register_oid(&sysctl__debug_nvrmfb_vramtest_mode);
+    sysctl_register_oid(&sysctl__debug_nvrmfb_vram_probe3d0);
     sysctl_register_oid(&sysctl__debug_nvrmfb_flip_interval); sysctl_register_oid(&sysctl__debug_nvrmfb_flip_us_sum);
     sysctl_register_oid(&sysctl__debug_nvrmfb_flip_n); sysctl_register_oid(&sysctl__debug_nvrmfb_flip_us_max);
     sysctl_register_oid(&sysctl__debug_nvrmfb_flip_lean);
@@ -5186,6 +5207,120 @@ bool NVRMNVDAFramebuffer::vramRelease(struct NVRMVramRequest *r)
     OSAddAtomic64(1, &gCntRelease); OSAddAtomic64((SInt64)r->actualSize, &gCntReleaseBytes);
     r->handle = nullptr; r->kva = nullptr; r->phys = 0; r->actualSize = 0; r->allocationCookie = 0;
     return true;
+}
+
+// Phase 3D-0: prove whether the NVKMS KAPI mapping can be removed and rebuilt on one memory object without disturbing
+// its RM handle, and whether a system-memory object (NV01_MEMORY_SYSTEM) can be mapped/unmapped. The KAPI maps are
+// tracked by NVRM's physForVa table; after unmapMemory the old kernel VA must no longer resolve to a physical address
+// (0), which is the direct check that unmap really dropped the mapping instead of merely returning. Nothing here uses
+// a live surface, and the probe's allocation is always freed before returning.
+bool NVRMNVDAFramebuffer::vramProbe3d0(unsigned mode)
+{
+    NVRMDisplayGate gate; if (!gate.valid()) { FBLOG("probe3d0: display gate closed"); return false; }
+    if (!fKms || !fDev || !fKms->allocateMemory || !fKms->mapMemory || !fKms->unmapMemory || !fKms->freeMemory || !fPhysForVa) {
+        FBLOG("probe3d0: NVKMS KAPI or physForVa missing (kms %d dev %d)", fKms ? 1 : 0, fDev ? 1 : 0);
+        return false;
+    }
+    static volatile SInt32 busy = 0;
+    if (!OSCompareAndSwap(0, 1, &busy)) { FBLOG("probe3d0: busy"); return false; }
+    bool allOk = true;
+    const NvU64 sz = 1ull << 20;   // 1 MiB: mirrors a small surface mapping and fits while a 256 MB BAR1 still has room
+
+    if (mode & 1u) {
+        struct NvKmsKapiAllocateMemoryParams mp; nvu_zero(&mp, sizeof mp);
+        NvU8 compressible = 0;
+        mp.layout = NvKmsSurfaceMemoryLayoutPitch;
+        mp.type   = NVKMS_KAPI_ALLOCATION_TYPE_SCANOUT;
+        mp.size   = sz;
+        mp.useVideoMemory = NV_TRUE;
+        mp.compressible = &compressible;
+        struct NvKmsKapiMemory *m = fKms->allocateMemory(fDev, &mp);
+        if (!m) {
+            FBLOG("probe3d0[vidmem]: allocateMemory(%llu) failed (BAR1 may be too full right now) -> FAIL",
+                  (unsigned long long)sz);
+            allOk = false;
+        } else {
+            bool ok = true;
+            const bool isVid = fKms->isVidmem ? fKms->isVidmem(m) : NV_TRUE;
+            const bool contig = fKms->isContiguous ? fKms->isContiguous(m) : NV_FALSE;
+            FBLOG("probe3d0[vidmem]: alloc ok isVidmem=%d contiguous=%d bytes=%llu",
+                  isVid ? 1 : 0, contig ? 1 : 0, (unsigned long long)sz);
+            void *k1 = nullptr;
+            const bool map1 = fKms->mapMemory(fDev, m, NVKMS_KAPI_MAPPING_TYPE_KERNEL, &k1) && k1 != nullptr;
+            const NvU64 p1 = map1 ? fPhysForVa(k1) : 0;
+            FBLOG("probe3d0[vidmem]: map1 %s phys=0x%llx (BAR1 0x%llx + 0x%llx)",
+                  map1 ? "ok" : "FAILED", (unsigned long long)p1,
+                  (unsigned long long)fBar1Base, (unsigned long long)fBarLen);
+            if (!map1 || !p1) ok = false;
+            if (map1) {
+                fKms->unmapMemory(fDev, m, NVKMS_KAPI_MAPPING_TYPE_KERNEL, k1);
+                const NvU64 after1 = fPhysForVa(k1);
+                FBLOG("probe3d0[vidmem]: unmap1 done, old kva phys=0x%llx (%s)",
+                      (unsigned long long)after1, after1 ? "STILL MAPPED" : "cleared");
+                if (after1) ok = false;
+            }
+            if (ok) {
+                void *k2 = nullptr;
+                const bool map2 = fKms->mapMemory(fDev, m, NVKMS_KAPI_MAPPING_TYPE_KERNEL, &k2) && k2 != nullptr;
+                const NvU64 p2 = map2 ? fPhysForVa(k2) : 0;
+                FBLOG("probe3d0[vidmem]: remap same handle %s phys=0x%llx (samePhys=%d)",
+                      map2 ? "ok" : "FAILED", (unsigned long long)p2,
+                      (p2 && p1 && p2 == p1) ? 1 : 0);
+                if (!map2 || !p2) ok = false;
+                if (map2) {
+                    fKms->unmapMemory(fDev, m, NVKMS_KAPI_MAPPING_TYPE_KERNEL, k2);
+                    const NvU64 after2 = fPhysForVa(k2);
+                    FBLOG("probe3d0[vidmem]: unmap2 done, old kva phys=0x%llx (%s)",
+                          (unsigned long long)after2, after2 ? "STILL MAPPED" : "cleared");
+                    if (after2) ok = false;
+                }
+            }
+            fKms->freeMemory(fDev, m);
+            FBLOG("probe3d0[vidmem]: %s (handle freed)", ok ? "PASS" : "FAIL");
+            if (!ok) allOk = false;
+        }
+    }
+
+    if (mode & 2u) {
+        struct NvKmsKapiAllocateMemoryParams mp; nvu_zero(&mp, sizeof mp);
+        NvU8 compressible = 0;
+        mp.layout = NvKmsSurfaceMemoryLayoutPitch;
+        mp.type   = NVKMS_KAPI_ALLOCATION_TYPE_SCANOUT;
+        mp.size   = sz;
+        mp.useVideoMemory = NV_FALSE;
+        mp.compressible = &compressible;
+        struct NvKmsKapiMemory *m = fKms->allocateMemory(fDev, &mp);
+        if (!m) {
+            FBLOG("probe3d0[sysmem]: allocateMemory(%llu, useVideoMemory=0) failed -> FAIL", (unsigned long long)sz);
+            allOk = false;
+        } else {
+            bool ok = true;
+            const bool isVid = fKms->isVidmem ? fKms->isVidmem(m) : NV_FALSE;
+            const bool contig = fKms->isContiguous ? fKms->isContiguous(m) : NV_FALSE;
+            FBLOG("probe3d0[sysmem]: alloc ok isVidmem=%d contiguous=%d bytes=%llu",
+                  isVid ? 1 : 0, contig ? 1 : 0, (unsigned long long)sz);
+            void *k = nullptr;
+            const bool mapped = fKms->mapMemory(fDev, m, NVKMS_KAPI_MAPPING_TYPE_KERNEL, &k) && k != nullptr;
+            const NvU64 p = mapped ? fPhysForVa(k) : 0;
+            FBLOG("probe3d0[sysmem]: map(KERNEL) %s phys=0x%llx",
+                  mapped ? "ok" : "FAILED", (unsigned long long)p);
+            if (!mapped) ok = false;
+            if (mapped) {
+                fKms->unmapMemory(fDev, m, NVKMS_KAPI_MAPPING_TYPE_KERNEL, k);
+                const NvU64 after = fPhysForVa(k);
+                FBLOG("probe3d0[sysmem]: unmap done, old kva phys=0x%llx (%s)",
+                      (unsigned long long)after, after ? "STILL MAPPED" : "cleared");
+                if (after) ok = false;
+            }
+            fKms->freeMemory(fDev, m);
+            FBLOG("probe3d0[sysmem]: %s (handle freed)", ok ? "PASS" : "FAIL");
+            if (!ok) allOk = false;
+        }
+    }
+
+    OSCompareAndSwap(1, 0, &busy);
+    FBLOG("probe3d0: mode %u -> %s", mode, allOk ? "OK" : "FAILED");
+    return allOk;
 }
 
 IOReturn NVRMNVDAFramebuffer::callPlatformFunction(const OSSymbol *functionName, bool waitForFunction,
