@@ -120,6 +120,7 @@ uint64_t mach_absolute_time(void);
 uint64_t mach_continuous_time(void);
 void absolutetime_to_nanoseconds(uint64_t abstime, uint64_t *result);
 void proc_selfname(char *buf, int size);
+int  proc_selfpid(void);
 }
 #include "nvrm_lograte.h"
 static bool nvAccelLogGate(uint32_t *dropped)
@@ -131,6 +132,71 @@ static bool nvAccelLogGate(uint32_t *dropped)
 }
 static volatile SInt64 gCntVmAlloc, gCntVmAllocBytes, gCntVmDealloc, gCntVmDeallocBytes, gCntVmRefused,
                        gCntResNew, gCntResFree, gCntMapCommit, gCntMapRelease, gCntMapFree;
+// Phase 3B attribution: a registry of every live NVVidMemory (one per video-memory object, whether backed or not) and a
+// small table of refused allocations by asker and size. Both are read-only diagnostics for debug.nvaccel_vm_live; they
+// change no allocation behaviour. The registry holds raw pointers only while the object is alive: free() removes the
+// entry under the same lock the snapshot takes, so a snapshot never touches a freed object.
+// 4096: a 20-minute desktop already held 692 live NVVidMemory objects (mostly unbacked), so 1024 would fill and hide
+// later grants from the dump; 4096 is 32 KB of pointers and covers several times the measured peak.
+enum { kNvVmReg = 4096, kNvVmRefKinds = 32 };
+static NVVidMemory *volatile gNvVmReg[kNvVmReg];
+static IOSimpleLock *gNvVmRegLock;
+static SInt64 gCntVmGrantSerial;
+static struct NVVmRefuseStat { unsigned int pid; char name[24]; unsigned long long bytes, count, lastAbs; } gNvVmRefuse[kNvVmRefKinds];
+static unsigned gNvVmRegLive, gNvVmRegDropped;
+static IOSimpleLock *nvVmRegLock(void)
+{
+    if (!gNvVmRegLock) {
+        IOSimpleLock *l = IOSimpleLockAlloc();
+        if (l && !OSCompareAndSwapPtr(nullptr, l, (void *volatile *)&gNvVmRegLock)) IOSimpleLockFree(l);
+    }
+    return gNvVmRegLock;
+}
+static void nvVmRegister(NVVidMemory *vm)
+{
+    IOSimpleLock *l = nvVmRegLock();
+    if (!l || !vm) { gNvVmRegDropped++; return; }
+    bool placed = false;
+    IOSimpleLockLock(l);
+    for (unsigned i = 0; i < kNvVmReg; i++) if (!gNvVmReg[i]) { gNvVmReg[i] = vm; placed = true; break; }
+    if (placed) gNvVmRegLive++; else gNvVmRegDropped++;
+    IOSimpleLockUnlock(l);
+}
+static void nvVmUnregister(NVVidMemory *vm)
+{
+    IOSimpleLock *l = gNvVmRegLock;
+    if (!l || !vm) return;
+    IOSimpleLockLock(l);
+    for (unsigned i = 0; i < kNvVmReg; i++) if (gNvVmReg[i] == vm) { gNvVmReg[i] = nullptr; if (gNvVmRegLive) gNvVmRegLive--; break; }
+    IOSimpleLockUnlock(l);
+}
+// Count a refused allocPhysical request by (pid, process name, rounded size). Small fixed table: the allocator's refusal
+// path is already hot, so this only replaces a matching row or the oldest one and never allocates.
+static void nvVmRefuseRecord(unsigned long long want)
+{
+    IOSimpleLock *l = nvVmRegLock();
+    if (!l) return;
+    char nm[sizeof gNvVmRefuse[0].name] = { 0 };
+    proc_selfname(nm, (int)sizeof nm);
+    for (unsigned i = 0; i < sizeof nm && nm[i]; i++) if (nm[i] == ' ' || nm[i] == '\t' || nm[i] == '\n') nm[i] = '_';
+    const unsigned pid = (unsigned)proc_selfpid();
+    const uint64_t now = mach_absolute_time();
+    IOSimpleLockLock(l);
+    unsigned slot = kNvVmRefKinds, oldest = 0;
+    for (unsigned i = 0; i < kNvVmRefKinds; i++) {
+        if (gNvVmRefuse[i].count && gNvVmRefuse[i].pid == pid && gNvVmRefuse[i].bytes == want && !strncmp(gNvVmRefuse[i].name, nm, sizeof nm)) { slot = i; break; }
+        if (!gNvVmRefuse[i].count && slot == kNvVmRefKinds) slot = i;
+        if (gNvVmRefuse[i].lastAbs < gNvVmRefuse[oldest].lastAbs) oldest = i;
+    }
+    if (slot == kNvVmRefKinds) slot = oldest;
+    struct NVVmRefuseStat *s = &gNvVmRefuse[slot];
+    if (!s->count || s->pid != pid || s->bytes != want || strncmp(s->name, nm, sizeof nm)) {
+        s->pid = pid; s->bytes = want; s->count = 0;
+        memcpy(s->name, nm, sizeof nm); s->name[sizeof nm - 1] = 0;
+    }
+    s->count++; s->lastAbs = now;
+    IOSimpleLockUnlock(l);
+}
 static void nvaccelInstallSysctl(void);
 static int gNvAccelArmed = 0;
 // 1 once the headless check restored the plugin name without arming (no NVIDIA display head). The Metal plugin reads it:
@@ -337,7 +403,7 @@ public:
     OSObject *new2DContext() APPLE_KEXT_OVERRIDE { NV2DContext *c = OSTypeAlloc(NV2DContext); ALOGV("new2DContext -> %p", c); return c; }
     OSObject *newVideoContext() APPLE_KEXT_OVERRIDE { NVVideoContext *c = OSTypeAlloc(NVVideoContext); ALOGV("newVideoContext -> %p", c); return c; }
     OSObject *newSysMemory() APPLE_KEXT_OVERRIDE { NVSysMemory *m = OSTypeAlloc(NVSysMemory); ALOGV("newSysMemory -> %p", m); return m; }
-    OSObject *newVidMemory() APPLE_KEXT_OVERRIDE { NVVidMemory *m = OSTypeAlloc(NVVidMemory); if (m) m->fAccel = this; ALOGV("newVidMemory -> %p", m); return m; }
+    OSObject *newVidMemory() APPLE_KEXT_OVERRIDE { NVVidMemory *m = OSTypeAlloc(NVVidMemory); if (m) { m->fAccel = this; nvVmRegister(m); } ALOGV("newVidMemory -> %p", m); return m; }
     OSObject *newResource() APPLE_KEXT_OVERRIDE { NVResource *r = OSTypeAlloc(NVResource); if (r) r->fAccel = this; OSAddAtomic64(1, &gCntResNew); ALOGV("newResource -> %p", r); return r; }
     OSObject *newMemoryMap() APPLE_KEXT_OVERRIDE { NVMemoryMap *m = OSTypeAlloc(NVMemoryMap); if (m) m->fAccel = this; ALOGV("newMemoryMap -> %p", m); return m; }
 
@@ -1225,6 +1291,45 @@ static NVVidMemory *nvres_vidmem(IOAccelResource2 *r)
     return OSDynamicCast(NVVidMemory, o);
 }
 
+// Phase 3B attribution: note the grant's use. A grant's backing is recorded when allocPhysical hands it out; every
+// path that already knows a resource and its video memory (surface dirty mark, page-off, surface share, display copy or
+// flip, made inactive) refreshes the last-use time, the use counters and the resource description the dump prints.
+enum { kNvUseDirty = 1, kNvUsePageoff, kNvUseShare, kNvUseDealloc, kNvUseDisplay };
+static inline void nvVmObserve(NVVidMemory *vm, NVResource *res, unsigned why, unsigned surfaceID)
+{
+    // Only activity while a backing exists counts: an unbacked VM (share that refused, display-resource mention before
+    // any grant) must not leave metadata/uses that make a later fresh grant look used.
+    if (!vm || (!vm->fRmHandle && !vm->fParkHandle)) return;
+    vm->fLastUseAbs = mach_absolute_time();
+    vm->fUseCount++;
+    if (why == kNvUseDirty) vm->fDirtyCount++;
+    else if (why == kNvUsePageoff) vm->fPageoffCount++;
+    else if (why == kNvUseShare) vm->fShareCount++;
+    if (res) {
+        const volatile unsigned char *r = (const volatile unsigned char *)res;
+        vm->fResType = r[kNvResType];
+        vm->fResW = *(const volatile unsigned short *)(r + kNvResWidth);
+        vm->fResH = *(const volatile unsigned short *)(r + kNvResHeight);
+        vm->fPluginWrote = (res->fPluginWroteCookie && res->fPluginWroteCookie == vm->fAllocationCookie) ? 1 : 0;
+    }
+    if (surfaceID) vm->fSurfaceID = surfaceID;
+}
+static void nvVmGranted(NVVidMemory *vm)
+{
+    if (!vm) return;
+    const uint64_t now = mach_absolute_time();
+    vm->fGrantSerial = (unsigned long long)(OSAddAtomic64(1, &gCntVmGrantSerial) + 1);
+    vm->fAllocAbs = vm->fLastUseAbs = now;
+    vm->fUseCount = vm->fDirtyCount = vm->fPageoffCount = vm->fShareCount = 0;
+    // The resource description is learned again from the first observation of this backing; stale metadata from an
+    // earlier grant (or an unbacked VM before wire) would otherwise look like both a used and an unused grant at once.
+    vm->fSurfaceID = 0; vm->fResType = 0; vm->fResW = vm->fResH = 0; vm->fPluginWrote = 0;
+    vm->fOwnerPid = (unsigned)proc_selfpid();
+    char nm[sizeof vm->fOwnerName] = { 0 };
+    proc_selfname(nm, (int)sizeof nm);
+    for (unsigned i = 0; i < sizeof nm; i++) vm->fOwnerName[i] = (nm[i] == ' ' || nm[i] == '\t' || nm[i] == '\n') ? '_' : nm[i];
+}
+
 bool NVResource::addToAperture()
 {
     NVVidMemory *m = nvres_vidmem(this);
@@ -1300,6 +1405,7 @@ bool NVVidMemory::allocPhysical()
             fParkHandle = nullptr; fParkKva = nullptr; fParkPhys = fParkBytes = fParkCookie = 0;
             *(volatile unsigned long long *)((unsigned char *)this + kNvVidMemPhysOff) = fPhys;
             OSAddAtomic64(1, &gCntVmUnparked);
+            nvVmGranted(this);
             return true;
         }
         releaseParked();   // the resource grew: its old VRAM cannot hold it
@@ -1318,6 +1424,7 @@ bool NVVidMemory::allocPhysical()
         if (nRefused <= 8 || (nRefused & 255) == 0)
             ALOG("NVVidMemory::allocPhysical(%p): %llu bytes REFUSED by the framebuffer (0x%x, #%lld)",
                  this, want, (unsigned)ret, (long long)nRefused);
+        nvVmRefuseRecord(want);
         // once per boot: how much of the window this side holds as sticky parks (kept across the family's dealloc)
         static volatile SInt32 said = 0;
         if (OSCompareAndSwap(0, 1, &said))
@@ -1327,6 +1434,7 @@ bool NVVidMemory::allocPhysical()
         return false;
     }
     fRmHandle = r.handle; fKva = r.kva; fPhys = r.phys; fBytes = r.actualSize; fAllocationCookie = r.allocationCookie;
+    nvVmGranted(this);
     OSAddAtomic64(1, &gCntVmAlloc); OSAddAtomic64((SInt64)fBytes, &gCntVmAllocBytes);
     *(volatile unsigned long long *)((unsigned char *)this + kNvVidMemPhysOff) = fPhys;
     ALOGV("NVVidMemory::allocPhysical(%p): %llu bytes of REAL VRAM -- phys 0x%llx kva %p [BAR1 %llu]",
@@ -1343,6 +1451,7 @@ void NVVidMemory::deallocPhysical()
         return;
     }
     if (!fRmHandle) return;
+    nvVmObserve(this, nullptr, kNvUseDealloc, 0);
     OSAddAtomic64(1, &gCntVmDealloc); OSAddAtomic64((SInt64)fBytes, &gCntVmDeallocBytes);
     // The family frees a surface's VRAM after copying it back for the CPU, and backs the surface with new VRAM when the
     // GPU needs it again. The Metal plugin imported the old VRAM once and keeps drawing into it, so from then on the
@@ -1379,6 +1488,7 @@ void NVVidMemory::releaseParked()
 
 void NVVidMemory::free()
 {
+    nvVmUnregister(this);
     if (fRmHandle && !fScanout) {
         releaseVram(fRmHandle, fKva, fBytes, fAllocationCookie);
         fRmHandle = nullptr; fKva = nullptr; fPhys = 0; fBytes = 0; fAllocationCookie = 0;
@@ -1505,6 +1615,7 @@ IOReturn NVDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *txn)
     unsigned srcFmt = NV_IOP_FMT_BGRA;   // the pixel layout of what is copied (nv_iop_pixel.h)
     NVResource *res = OSDynamicCast(NVResource, ro);
     NVVidMemory *vm = res ? nvres_vidmem(res) : nullptr;
+    if (vm) nvVmObserve(vm, res, kNvUseDisplay, s ? (unsigned)s->getSurfaceID() : 0u);
     static SInt32 gIopK6Logs;
     if (gIopK6Logs < 6) {
         OSIncrementAtomic(&gIopK6Logs);
@@ -1676,6 +1787,104 @@ SYSCTL_INT(_debug, OID_AUTO, nvaccel_vm_sticky, CTLFLAG_RW | CTLFLAG_LOCKED, &gV
 NVACCEL_CNT(nvaccel_vm_parked,        gCntVmParked,       "VRAM kept when the family freed a surface's VRAM");
 NVACCEL_CNT(nvaccel_vm_unparked,      gCntVmUnparked,     "allocations answered with the surface's kept VRAM");
 NVACCEL_CNT(nvaccel_vm_park_released, gCntVmParkReleased, "kept VRAM released (resource freed or grown)");
+// Phase 3B attribution: one line per live BAR1 grant, sorted by size, and one per refused asker/size. Read-only; it
+// reports sizes, owners and timestamps only (no pointers, physical addresses or pixel memory). Nothing in the
+// allocation path reads these records.
+struct NVVmLiveSnap {
+    unsigned long long bytes, cookie, serial, allocAbs, lastAbs, use, dirty, pageoff, share;
+    unsigned int pid, surfaceID;
+    unsigned short resType, w, h;
+    unsigned char state, scanout, pluginWrote;
+    char name[24];
+};
+static int nvaccel_vm_live_sysctl SYSCTL_HANDLER_ARGS
+{
+    const unsigned snapMax = 512;
+    const size_t cap = 96 * 1024;
+    char *buf = (char *)IOMalloc(cap);
+    struct NVVmLiveSnap *snaps = (struct NVVmLiveSnap *)IOMalloc(snapMax * sizeof *snaps);
+    struct NVVmRefuseStat *ref = (struct NVVmRefuseStat *)IOMalloc(kNvVmRefKinds * sizeof *ref);
+    if (!buf || !snaps || !ref) {
+        if (buf) IOFree(buf, cap);
+        if (snaps) IOFree(snaps, snapMax * sizeof *snaps);
+        if (ref) IOFree(ref, kNvVmRefKinds * sizeof *ref);
+        return ENOMEM;
+    }
+    unsigned n = 0, printed = 0, nref = 0, reg = 0, dropped = 0;
+    unsigned long long bytes = 0;
+    IOSimpleLock *l = nvVmRegLock();
+    if (l) IOSimpleLockLock(l);
+    for (unsigned i = 0; i < kNvVmReg; i++) {
+        NVVidMemory *vm = (NVVidMemory *)gNvVmReg[i];
+        if (!vm) continue;
+        const bool active = vm->fRmHandle != nullptr, parked = vm->fParkHandle != nullptr;
+        if (!active && !parked) continue;
+        n++;
+        bytes += active ? vm->fBytes : vm->fParkBytes;
+        if (printed >= snapMax) continue;
+        struct NVVmLiveSnap *s = &snaps[printed++];
+        s->bytes = active ? vm->fBytes : vm->fParkBytes;
+        s->cookie = vm->fAllocationCookie;
+        s->serial = vm->fGrantSerial;
+        s->allocAbs = vm->fAllocAbs; s->lastAbs = vm->fLastUseAbs;
+        s->use = vm->fUseCount; s->dirty = vm->fDirtyCount; s->pageoff = vm->fPageoffCount; s->share = vm->fShareCount;
+        s->pid = vm->fOwnerPid; s->surfaceID = vm->fSurfaceID;
+        s->resType = vm->fResType; s->w = vm->fResW; s->h = vm->fResH;
+        s->state = active ? 1 : 2; s->scanout = vm->fScanout ? 1 : 0; s->pluginWrote = vm->fPluginWrote;
+        for (unsigned k = 0; k < sizeof s->name; k++) s->name[k] = vm->fOwnerName[k];
+        s->name[sizeof s->name - 1] = 0;
+    }
+    reg = gNvVmRegLive; dropped = gNvVmRegDropped;
+    for (unsigned i = 0; i < kNvVmRefKinds; i++) if (gNvVmRefuse[i].count) ref[nref++] = gNvVmRefuse[i];
+    if (l) IOSimpleLockUnlock(l);
+    // biggest holder first; printed is small (hundreds) and this runs only when the dump is read
+    for (unsigned i = 1; i < printed; i++) {
+        struct NVVmLiveSnap key = snaps[i]; unsigned j = i;
+        while (j && snaps[j - 1].bytes < key.bytes) { snaps[j] = snaps[j - 1]; j--; }
+        snaps[j] = key;
+    }
+    for (unsigned i = 1; i < nref; i++) {
+        struct NVVmRefuseStat key = ref[i]; unsigned j = i;
+        while (j && ref[j - 1].count < key.count) { ref[j] = ref[j - 1]; j--; }
+        ref[j] = key;
+    }
+    const uint64_t now = mach_absolute_time();
+    size_t h = 0; int w; int err;
+    w = snprintf(buf, cap, "NVRM NVAccel VM grants: live=%u printed=%u bytes=%llu registered=%u dropped=%u\n"
+                 "# serial state bytes pid name resType w x h surface cookie age_ms idle_ms uses dirty pageoff share scanout pluginWrote\n",
+                 n, printed, bytes, reg, dropped);
+    if (w > 0) h = (size_t)w < cap ? (size_t)w : cap - 1;
+    for (unsigned i = 0; i < printed && h + 320 < cap; i++) {
+        const struct NVVmLiveSnap *s = &snaps[i];
+        long long age = -1, idle = -1;
+        uint64_t ns = 0;
+        if (s->allocAbs && now >= s->allocAbs) { absolutetime_to_nanoseconds(now - s->allocAbs, &ns); age = (long long)(ns / 1000000); }
+        ns = 0;
+        if (s->lastAbs && now >= s->lastAbs) { absolutetime_to_nanoseconds(now - s->lastAbs, &ns); idle = (long long)(ns / 1000000); }
+        w = snprintf(buf + h, cap - h, "%llu %s %llu %u %s 0x%x %ux%u %u %llu %lld %lld %llu %llu %llu %llu %u %u\n",
+                     s->serial ? s->serial : s->cookie, s->state == 1 ? "active" : "parked", s->bytes, s->pid,
+                     s->name[0] ? s->name : "?", (unsigned)s->resType, (unsigned)s->w, (unsigned)s->h, s->surfaceID,
+                     s->cookie, age, idle, s->use, s->dirty, s->pageoff, s->share, (unsigned)s->scanout, (unsigned)s->pluginWrote);
+        if (w > 0) h += (size_t)w < cap - h ? (size_t)w : cap - h - 1;
+    }
+    w = snprintf(buf + h, cap - h, "NVRM NVAccel VM refused requests by asker: rows=%u\n# pid name bytes count age_ms\n", nref);
+    if (w > 0) h += (size_t)w < cap - h ? (size_t)w : cap - h - 1;
+    for (unsigned i = 0; i < nref && h + 160 < cap; i++) {
+        long long age = -1; uint64_t ns = 0;
+        if (ref[i].lastAbs && now >= ref[i].lastAbs) { absolutetime_to_nanoseconds(now - ref[i].lastAbs, &ns); age = (long long)(ns / 1000000); }
+        w = snprintf(buf + h, cap - h, "%u %s %llu %llu %lld\n", ref[i].pid, ref[i].name[0] ? ref[i].name : "?", ref[i].bytes, ref[i].count, age);
+        if (w > 0) h += (size_t)w < cap - h ? (size_t)w : cap - h - 1;
+    }
+    if (h >= cap) h = cap - 1;
+    buf[h] = 0;
+    err = SYSCTL_OUT(req, buf, h + 1);
+    IOFree(snaps, snapMax * sizeof *snaps);
+    IOFree(ref, kNvVmRefKinds * sizeof *ref);
+    IOFree(buf, cap);
+    return err;
+}
+SYSCTL_PROC(_debug, OID_AUTO, nvaccel_vm_live, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, nvaccel_vm_live_sysctl, "A",
+            "live NVVidMemory BAR1 grants by owner/size/age/last use and refused requests by asker/size (read-only)");
 NVACCEL_CNT(nvaccel_res_new,          gCntResNew,         "NVResource objects created");
 NVACCEL_CNT(nvaccel_res_free,         gCntResFree,        "NVResource objects freed");
 NVACCEL_CNT(nvaccel_map_commit,       gCntMapCommit,      "GPU page-table commits (MAP_MEMORY_DMA ok)");
@@ -1872,6 +2081,7 @@ static void nvaccelInstallSysctl(void)
     sysctl_register_oid(&sysctl__debug_nvaccel_vm_sticky);
     sysctl_register_oid(&sysctl__debug_nvaccel_vm_parked);      sysctl_register_oid(&sysctl__debug_nvaccel_vm_unparked);
     sysctl_register_oid(&sysctl__debug_nvaccel_vm_park_released);
+    sysctl_register_oid(&sysctl__debug_nvaccel_vm_live);
     sysctl_register_oid(&sysctl__debug_nvaccel_res_new);        sysctl_register_oid(&sysctl__debug_nvaccel_res_free);
     sysctl_register_oid(&sysctl__debug_nvaccel_map_commit);     sysctl_register_oid(&sysctl__debug_nvaccel_map_release);
     sysctl_register_oid(&sysctl__debug_nvaccel_map_free);
@@ -2183,6 +2393,7 @@ static IOReturn nvAccelSurfVram(NVAccel *owner, struct NVRMSurfShareEsc *p, task
     NVVidMemory *vm = res ? nvres_vidmem(res) : nullptr;
     if (cmd == NVRM_ESC_SURF_DIRTY) {
         const bool sameBacking = nvAccelRestoreParkedForDirty(res, vm, p->plane);
+        nvVmObserve(vm, res, kNvUseDirty, p->surfaceID);   // after restore: a restore's allocPhysical resets the counters
         p->status = (sameBacking && cache && res && vm && vm->fRmHandle)
             ? nvAccelSurfDirty(cache, res, p->plane) : NVRM_SS_NO_CACHE;
         if (p->status == 0) gNVSVDirty++; else gNVSVDirtyRefused++;
@@ -2197,6 +2408,9 @@ static IOReturn nvAccelSurfVram(NVAccel *owner, struct NVRMSurfShareEsc *p, task
         return kIOReturnSuccess;
     }
     if (vm && !vm->fRmHandle && !vm->fScanout) _ZN16IOAccelVidMemory4wireEv(vm);
+    // after wire: wiring allocates a new backing and nvVmGranted resets the counters, so counting the share before wire
+    // lost it and made a freshly imported surface look unused
+    nvVmObserve(vm, res, kNvUseShare, p->surfaceID);
     if (!cache || !res) p->status = NVRM_SS_NO_CACHE;
     else if (!vm || !vm->fRmHandle || !vm->fBytes) p->status = NVRM_SS_NO_VRAM;
     else if (p->size > vm->fBytes) p->status = NVRM_SS_TOO_SMALL;
@@ -2274,6 +2488,7 @@ void NVResource::pageoff(IOAccelEvent *ev, bool a1, bool *out, unsigned long lon
         NV_FAM_PAGEOFF(ev, a1, out, a3);
         return;
     }
+    nvVmObserve(vm, this, kNvUsePageoff, _ZNK9IOSurface12getSurfaceIDEv(surf));
     // a CPU lock that arrives while WindowServer's GPU is still writing this surface waits for that write first, as a
     // normal IOSurfaceLock does on Apple's drivers (the commit marked it pending; see nvmtl_ws_mark_pending)
     // While the accelerator lock is free (the unlocked wait below) another thread may drop the last reference to this
@@ -3219,6 +3434,7 @@ static bool nvAccelCopyToScanout(IOAccelResource2 *res)
     if (gNvHeadsPiped & (gNvHeadsPiped - 1)) { NVFLIPWHY("copyToScanout: refused -- heads piped 0x%x, no way to tell whose frame this is", gNvHeadsPiped); return false; }
     NVVidMemory *vm = nvres_vidmem(res);
     if (!vm || !vm->fKva) { NVFLIPWHY("copyToScanout: source has no kva"); return false; }
+    nvVmObserve(vm, OSDynamicCast(NVResource, res), kNvUseDisplay, 0);
 
     const unsigned char *rr = (const unsigned char *)res;
     const unsigned w     = *(const volatile unsigned short *)(rr + 0xb0);
@@ -3269,6 +3485,7 @@ static bool nvAccelFlipTo(IOAccelResource2 *res)
                   vm, vm ? vm->fRmHandle : nullptr);
         return false;
     }
+    nvVmObserve(vm, OSDynamicCast(NVResource, res), kNvUseDisplay, 0);
     if (vm->fScanout) { NVFLIPWHY("nvAccelFlipTo: already the scanout"); return false; }
 
     const unsigned char *r = (const unsigned char *)res;
