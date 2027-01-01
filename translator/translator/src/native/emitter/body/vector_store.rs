@@ -1084,6 +1084,72 @@ impl Emitter {
         self.emit_scalar_array_as_vector_load(result, &array_ty, result_ty, array_ptr, instructions)
     }
 
+    /// A vector loaded through a pointer to a struct whose members are exactly its lanes (`{ i32, i32 }` read as float2):
+    /// each member is loaded on its own and becomes a lane. Members of one scalar width have no padding between them, so
+    /// member i holds the bits of lane i.
+    pub(in crate::native::emitter) fn emit_scalar_fields_as_vector_load(
+        &mut self,
+        result: Word,
+        pointee: &LlType,
+        result_ty: &LlType,
+        ptr_value: &TypedValue,
+        ptr: Word,
+        instructions: &mut Vec<Instruction>,
+    ) -> Result<bool, String> {
+        let (LlType::Struct(fields), LlType::Vector(lane_ty, lanes)) = (pointee, result_ty) else {
+            return Ok(false);
+        };
+        let Some(lane_bits) = bitcast_width(lane_ty) else {
+            return Ok(false);
+        };
+        if fields.len() != *lanes as usize
+            || !is_scalar_storage_type(lane_ty)
+            || !fields
+                .iter()
+                .all(|field| is_scalar_storage_type(field) && bitcast_width(field) == Some(lane_bits))
+        {
+            return Ok(false);
+        }
+        let LlType::Ptr(addrspace) = self.resolve_type(&ptr_value.ty)? else {
+            return Ok(false);
+        };
+        let storage = self.pointer_storage_for(&ptr_value.value, addrspace)?;
+        let lane_type = self.type_id(lane_ty)?;
+        let mut values = Vec::with_capacity(fields.len());
+        for (index, field) in (0u32..).zip(fields) {
+            let field_ptr = self.emit_aggregate_field_pointer(storage, field, ptr, &[index], instructions)?;
+            let field_type = self.type_id(field)?;
+            let loaded = self.fresh();
+            instructions.push(Self::inst(
+                Op::Load,
+                Some(field_type),
+                Some(loaded),
+                vec![Operand::IdRef(field_ptr)],
+            ));
+            let value = if field_type == lane_type {
+                loaded
+            } else {
+                let reinterpreted = self.fresh();
+                instructions.push(Self::inst(
+                    Op::Bitcast,
+                    Some(lane_type),
+                    Some(reinterpreted),
+                    vec![Operand::IdRef(loaded)],
+                ));
+                reinterpreted
+            };
+            values.push(Operand::IdRef(value));
+        }
+        let vector_type = self.type_id(result_ty)?;
+        instructions.push(Self::inst(
+            Op::CompositeConstruct,
+            Some(vector_type),
+            Some(result),
+            values,
+        ));
+        Ok(true)
+    }
+
     pub(in crate::native::emitter) fn emit_first_vector_aggregate_reinterpret_load(
         &mut self,
         result: Word,
