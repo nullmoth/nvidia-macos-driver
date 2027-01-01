@@ -58,6 +58,7 @@ struct IOService : OSObject {
 };
 struct IOSurface : OSObject { unsigned id = 0; unsigned getSurfaceID() const { return id; } };
 static bool nvSurfWaitReady(unsigned) { return true; }
+static void nvVmLegacyScanoutClear(void *) {}
 static const unsigned kNvMaxFB = 5;
 static IOSurface *gIopFlipFront[kNvMaxFB], *gIopFlipPrev[kNvMaxFB];
 static bool gIopFlipped[kNvMaxFB];

@@ -40,11 +40,22 @@ static inline unsigned long long nvrmfb_scanout_floor(unsigned long long barLen,
     if ((k34 + cursor) * n <= quarter) return k34;
     return nvrmfb_scanout_bytes(1920, 1200, align);
 }
+// On a small BAR1 window (128-512 MB) with a single connected head, the 4K floor costs up to ~33 MB of the aperture
+// before any surface is granted: on a 256 MB BAR1 with a 1920x1080 panel that left the accel budget ~24 MB smaller
+// and long-running desktops ran out of BAR1 for a 16 MB video surface (issue #792). A single head on such a window
+// reserves what its own mode list/boot raster asks for instead; a 4K panel still asks for its 4K mode size, only the
+// late-EDID 4K-after-1080p-placeholder case loses the guarantee and needs a cold start (the same trade documented for
+// nvrmfb_scanout_fits below). Larger windows, multi-head layouts (#602) and the 64 MB floor (#489) keep the old rule.
+static inline int nvrmfb_scanout_modes_only(unsigned long long barLen, unsigned heads)
+{
+    return heads <= 1 && barLen >= (128ull << 20) && barLen < (512ull << 20);
+}
 // What to reserve: the larger of what the mode list asks for, what the boot raster needs, and the floor for this window.
 static inline unsigned long long nvrmfb_scanout_reserve_for(unsigned long long modes, unsigned long long boot, unsigned align,
                                                            unsigned long long barLen, unsigned heads)
 {
     unsigned long long r = modes > boot ? modes : boot;
+    if (nvrmfb_scanout_modes_only(barLen, heads)) return r;
     const unsigned long long floor_ = nvrmfb_scanout_floor(barLen, align, heads);
     return r > floor_ ? r : floor_;
 }

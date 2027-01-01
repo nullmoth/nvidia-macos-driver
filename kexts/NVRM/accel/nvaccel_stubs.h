@@ -94,11 +94,44 @@ public:
     unsigned long long fPhys     = 0;
     unsigned long long fBytes    = 0;
     bool fScanout = false;
+    // Phase 3D-lite: fRmHandle is live and currently has a kernel BAR1 mapping (fKva/fPhys valid). Unmapping keeps the
+    // handle/cookie/VRAM object; CPU paths call nvVmEnsureMapped() and map it back on demand.
+    bool fBar1Mapped = false;
+    // Phase 3D-lite: the family has been given this grant's BAR1 aperture (addToAperture/getApertureMemoryDescriptor),
+    // so its kernel mapping and physical address must stay stable for the life of the resource; set before remapping,
+    // and re-checked under gNvVmMapLock in nvVmUnmap so a concurrent reclaim cannot remove a mapping being handed out.
+    bool fPinned = false;
+    // Phase 3C: grant is backed by NV01_MEMORY_SYSTEM (phys 0, kva valid, no BAR1 mapping/budget/hole). It never enters
+    // remap/unmap, aperture, zero-copy flip or p2p; CPU/display copy paths read fKva.
+    bool fSysmem = false;
     // VRAM kept across deallocPhysical/allocPhysical (debug.nvaccel_vm_sticky): see NVVidMemory::deallocPhysical
     void              *fParkHandle = nullptr;
     void              *fParkKva    = nullptr;
     unsigned long long fParkPhys = 0, fParkBytes = 0, fParkCookie = 0;
-    void releaseVram(void *handle, void *kva, unsigned long long bytes, unsigned long long cookie);
+    bool fParkMapped = false;
+    bool fParkSysmem = false;
+    // Phase 3B grant attribution (read-only diagnostics, debug.nvaccel_vm_live): who holds each live BAR1 grant, how
+    // large it is, and when it was last seen in use. Nothing reads these for allocation decisions yet.
+    unsigned long long fGrantSerial = 0;              // 1-based serial of the current backing
+    unsigned long long fAllocAbs = 0, fLastUseAbs = 0; // mach_absolute_time of the grant and of its last observed use
+    unsigned long long fUseCount = 0, fDirtyCount = 0, fPageoffCount = 0, fShareCount = 0;
+    unsigned int fOwnerPid = 0, fSurfaceID = 0;
+    unsigned short fResType = 0, fResW = 0, fResH = 0;
+    unsigned char fPluginWrote = 0;
+    char fOwnerName[24] = {};
+    // Phase 3B-2: an idle surface backing was released without freeing the NVVidMemory. Its pixels stay authoritative
+    // in the IOSurface pages; the next import/use must restore backing and page the surface's pages into it first.
+    bool fNeedsPagein = false;
+    // Phase 3B-2 fix: that backing was released while the family still holds this IOAccelVidMemory wired in its
+    // IOAccelVidMemoryList (IOAccelVidMemory::wire sets its wired bit and links the object via vidmem_wired; only an
+    // unwire/deallocPhysical removes it). Rebuilding the backing must NOT call IOAccelVidMemory::wire again, because
+    // addMemory would link the same node twice and leave a freed node in the list (shutdown unwireAllVidMemory UAF).
+    // Restore through allocPhysical until a real family unwire clears this state.
+    bool fBackingReleasedWired = false;
+    // Active GPU page-table mappings of this VM's KAPI memory (NVMemoryMap::commitIntoGPUPageTable). RM's MAP_MEMORY_DMA
+    // does not increment DupCount/RefCount, so idle backing release must also wait for this count to return to zero.
+    volatile SInt32 fGpuVaMaps = 0;
+    bool releaseVram(void *handle, void *kva, unsigned long long bytes, unsigned long long cookie);
     void releaseParked();
 
     bool allocPhysical() APPLE_KEXT_OVERRIDE;

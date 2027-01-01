@@ -28,7 +28,33 @@ WRITABLE = {"nvrmfb_backlight_restore", "nvaccel_igpu", "nvaccel_iop", "nvaccelf
             # (EINVAL), and all five are root-only.
             "nvrmfb_flip_latch_auto", "nvrmfb_color_bpc", "nvrmfb_color_format", "nvrmfb_color_range", "nvrmfb_color_vibrance",
             # Reviewed 2.9: the opt-in unlocked page-off wait, an on/off integer read only as zero/non-zero; root-only.
-            "nvaccel_pageoff_unlocked_wait"}
+            "nvaccel_pageoff_unlocked_wait",
+            # Reviewed for the Phase 3A soft-reserve PoC: bytes kept free inside the BAR1 budget; root-only,
+            # clamped to [0, budget] in vramGrant, 0 keeps the old behaviour.
+            "nvrmfb_vram_soft_reserve_bytes",
+            # Reviewed for the Phase 3D-0 KAPI probe: write 1/2/3 runs a closed-alloc/map/unmap/free self-test on a
+            # temporary 1 MiB dummy object under the display gate; root-only, touches no live surface or budget.
+            "nvrmfb_vram_probe3d0",
+            # Reviewed for Phase 3D-lite lazy BAR1 mapping: count/idle threshold switch (default 0 = off, 1 = unmap idle
+            # surface mappings when a new grant is refused) and root-only manual unmap-idle trigger; keep handles/VRAM.
+            "nvaccel_vm_lazy_bar1", "nvaccel_vm_unmap_idle",
+            # Reviewed for Phase 3C sysmem fallback (default off): root-only soft cap on live system-memory fallback
+            # bytes (default 128 MiB, 0/negative = no cap), closed 16 MiB sysmem KAPI probe (write 1/2), and the
+            # NVAccel fallback mode switch (0 off, 1 auto after VIDMEM/lazy failure, 2 force for non-scanout testing).
+            "nvrmfb_vram_sysmem_limit_bytes", "nvrmfb_vram_probe3c0", "nvaccel_vm_sysmem_fallback",
+            # Reviewed for Phase 3P2 CE zeroing of initially-unmapped grants (default off): root-only switch to zero
+            # deferred grants through NVRM's copy engine instead of a temporary KERNEL BAR1 map, and its closed 1 MiB
+            # self-test probe (write 1; refuses unless ce_zero=1, touches no live surface).
+            "nvrmfb_vram_ce_zero", "nvrmfb_vram_ce_probe",
+            # Reviewed for Phase 3B-2 idle backing release (default off): root-only pressure switch (1 = reclaim idle
+            # surface backings after a refused VIDMEM grant and retry) and manual trigger for one pass (write 1).
+            "nvaccel_vm_reclaim_backing", "nvaccel_vm_release_idle",
+            # Reviewed for Phase 3C12 plugin-side surface VRAM lease (default on, pressure-gated): root-only switch the Metal plugin
+            # polls; 1 = drop idle surface VRAM imports so NVAccel can release idle backings.
+            "nvaccel_vm_surface_lease",
+            # Reviewed for P4 pressure-gated lease/auto release (default on, watermarks 75/60): NVRMFB high/low watermarks (percent,
+            # clamped by consumers) and NVAccel's automatic idle-backing release switch; all root-only.
+            "nvrmfb_vram_pressure_high_pct", "nvrmfb_vram_pressure_low_pct", "nvaccel_vm_auto_release"}
 # Read-only diagnostics that print physical addresses or memory: registered only with boot-arg nvrmdiag=1, root only.
 PHYSICAL = {"nvrm_watchpage", "nvrm_physmap", "nvrm_pvsentinel", "nvrm_winwhy", "nvrm_pvchain", "nvrm_winraw"}
 DECL = re.compile(r"SYSCTL_(?:INT|UINT|QUAD|PROC|STRING|OPAQUE|LONG|ULONG)\s*\(\s*_debug\s*,\s*OID_AUTO\s*,\s*(\w+)\s*,(.*?)\)\s*;", re.S)

@@ -29,6 +29,7 @@ struct NVRMSurfShareEsc {
 #ifdef NVRM_SS_KERNEL_ABI
 #define NVACCEL_SS_FN   "nvSurfVram"
 #define NVRM_SS_FN_PAGEOFF "nvSurfPageoff"
+#define NVRM_SS_FN_PAGEIN  "nvSurfPagein"
 #define NVRM_SS_FN_RM   "nvSurfShareRm"
 #define NVRM_SS_RM_VERSION 2u
 enum { NVRM_SS_RM_SHARE_KAPI = 5 };
@@ -40,6 +41,15 @@ struct NVRMSurfShareRm {
     unsigned int status;
 };
 struct NVRMSurfPageoff {
+    unsigned int version;
+    unsigned int status;
+    void *kapiDevice, *kapiMemory;
+    const unsigned long long *pages;
+    unsigned long long pageCount;
+    unsigned long long length;
+    unsigned long long usec;
+};
+struct NVRMSurfPagein {
     unsigned int version;
     unsigned int status;
     void *kapiDevice, *kapiMemory;

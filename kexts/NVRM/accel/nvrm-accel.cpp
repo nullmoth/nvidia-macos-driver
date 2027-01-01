@@ -48,6 +48,8 @@ enum { kNvVidMemPhysOff = 0xc8 };
 #include "../nvrm_utilization_abi.h"
 class NVMemoryMap;
 class NVAccel;
+static bool               nvFamLock(NVAccel *a, bool tryOnly);
+static void               nvFamUnlock(NVAccel *a);
 static unsigned long long nvAccelGpuVaAlloc(IOAccelMemoryMap *map,
                                            unsigned long long len, unsigned long long align);
 static void               nvAccelGpuVaFree(IOAccelMemoryMap *map);
@@ -73,6 +75,7 @@ static bool nvaccel_verbose() { static int v = -1; if (v < 0) { int x = 0; v = P
 #define ALOGV(fmt, ...) do { if (nvaccel_verbose()) ALOG(fmt, ##__VA_ARGS__); } while (0)
 #include <libkern/c++/OSSymbol.h>
 #include "nvrm_vram_abi.h"
+#include "nvrm_kapi_ref_abi.h"
 #include <IOKit/IODeviceMemory.h>
 #include "tahoe_fwd.h"   // macOS 26: inherited slots Apple no longer exports, forwarded through its vtables
 #include "nvaccel_stubs.h"
@@ -120,6 +123,7 @@ uint64_t mach_absolute_time(void);
 uint64_t mach_continuous_time(void);
 void absolutetime_to_nanoseconds(uint64_t abstime, uint64_t *result);
 void proc_selfname(char *buf, int size);
+int  proc_selfpid(void);
 }
 #include "nvrm_lograte.h"
 static bool nvAccelLogGate(uint32_t *dropped)
@@ -131,6 +135,178 @@ static bool nvAccelLogGate(uint32_t *dropped)
 }
 static volatile SInt64 gCntVmAlloc, gCntVmAllocBytes, gCntVmDealloc, gCntVmDeallocBytes, gCntVmRefused,
                        gCntResNew, gCntResFree, gCntMapCommit, gCntMapRelease, gCntMapFree;
+// Phase 3D-lite: live grants whose kernel BAR1 mapping has been removed (handle/VRAM object stays), mappings restored
+// on demand, and the pressure/manual idle-reclaim policy (default 0 = off, 1 = reclaim on grant refusal).
+static volatile SInt64 gCntVmUnmapped, gCntVmUnmappedBytes, gCntVmRemapped, gCntVmMapFail;
+static volatile SInt64 gCntVmSysmem, gCntVmSysmemBytes;
+static volatile SInt64 gCntSysmemShareRefused;
+static volatile SInt64 gLastIdleUnmapBytes;
+static volatile SInt32 gLastIdleUnmapCount;
+static int gNvVmLazyBar1 = 0;
+// Phase 3B-2: actual idle surface backing release (default 0 = off). Unlike lazy BAR1 unmap, which only removes a
+// kernel mapping while keeping the RM VRAM object, this frees the idle backing after checking that no RM client
+// (plugin/NVK) holds a duplicate handle and no GPU/pending/page-off work owns the pixels. The IOSurface pages remain
+// authoritative; a later import restores a new backing and copies the pages into it through the copy engine.
+static volatile SInt64 gCntVmReleased, gCntVmReleasedBytes, gCntVmReleaseSkippedRefs, gCntVmReleaseSkippedQuery,
+                       gCntVmReleaseSkippedPending, gCntVmReleaseSkippedLegacy, gCntVmReleaseSkippedMapped,
+                       gCntVmReleaseSkippedBusy, gCntVmReleaseFail, gCntVmPagein, gCntVmPageinBytes, gCntVmPageinFail;
+static volatile SInt32 gLastReleaseCount;
+static volatile SInt64 gLastReleaseBytes;
+static int gNvVmReclaimBacking = 0;
+// Phase 3C12: root-only switch for the Metal plugin's idle surface-VRAM import release (the plugin polls this sysctl
+// and, while 1, drops idle surface imports back to private images so NVAccel can release the backing). Default 1 = on;
+// the plugin still gates conversions on NVRMFB pressure (default high 75 / low 60).
+static int gNvVmSurfaceLease = 1;
+// P4: automatic idle backing release under VRAM pressure (default 1 = on). Works with surface_lease=1; the
+// pressure/high/low watermarks come from NVRMFB's read-only nvVramPressure query. Hysteresis keeps the loop from
+// flipping between release and shared state at the threshold; the existing 5 s idle threshold and all release guards
+// (RM refs, pending marks, scanout, GPU mapping, busy family) stay in nvVmReclaimIdleBackings.
+static int gNvVmAutoRelease = 1;
+static volatile SInt32 gNvVmAutoReleaseHigh = 0;
+static volatile SInt64 gCntVmAutoReleasePasses, gCntVmAutoReleaseState;
+// Legacy submitSwapCopy flips hand a VM's KAPI memory directly to KMS (nvAccelFlipTo) without the display-pipe
+// zero-copy path (gIopFlip). Track the VM currently scanned out that way so idle backing release skips it; the pointer
+// is only compared (never dereferenced) by reclaim, and is cleared when another flip takes over, on display home, or in
+// NVVidMemory::free().
+static NVVidMemory *volatile gLegacyScanoutVM;
+static volatile SInt64 gLegacyScanoutAbs;
+static inline NVVidMemory *nvVmLegacyScanoutGet(void) { return __atomic_load_n(&gLegacyScanoutVM, __ATOMIC_ACQUIRE); }
+static inline void nvVmLegacyScanoutSet(NVVidMemory *vm)
+{
+    gLegacyScanoutAbs = (SInt64)mach_absolute_time();
+    __atomic_store_n(&gLegacyScanoutVM, vm, __ATOMIC_RELEASE);
+}
+static inline void nvVmLegacyScanoutClear(NVVidMemory *vm)
+{
+    if (!vm || nvVmLegacyScanoutGet() == vm) __atomic_store_n(&gLegacyScanoutVM, nullptr, __ATOMIC_RELEASE);
+}
+// Phase 3C policy: 0 = off (default; VIDMEM-only requests), 1 = after a VIDMEM grant fails (and lazy reclaim retry if
+// enabled) ask NVRMFB for a system-memory fallback, 2 = forced system-memory backing for non-scanout grants (testing).
+static int gNvVmSysmemFallback = 0;
+static unsigned long long nvVmReclaimIdleMappings(NVVidMemory *except, const char *why);
+static unsigned long long nvVmReclaimIdleBackings(NVVidMemory *except, const char *why, bool familyLocked);
+static IOLock *gNvVmMapLock;
+static IOLock *nvVmMapLock(void)
+{
+    if (!gNvVmMapLock) {
+        IOLock *l = IOLockAlloc();
+        if (l && !OSCompareAndSwapPtr(nullptr, l, (void *volatile *)&gNvVmMapLock)) IOLockFree(l);
+    }
+    return gNvVmMapLock;
+}
+// Serializes the idle-reclaim walk against NVVidMemory::free(): reclaim holds this lock across the whole walk, and
+// free acquires it before unregistering, so a VM seen in the registry cannot be destroyed while reclaim inspects it.
+static IOLock *gNvVmOpLock;
+static IOLock *nvVmOpLock(void)
+{
+    if (!gNvVmOpLock) {
+        IOLock *l = IOLockAlloc();
+        if (l && !OSCompareAndSwapPtr(nullptr, l, (void *volatile *)&gNvVmOpLock)) IOLockFree(l);
+    }
+    return gNvVmOpLock;
+}
+// Lock order for backing state: op lock (object liveness) -> map lock (mapping/backing fields), the same order
+// deallocPhysical and idle reclaim use. IOLock is not recursive, so callers drop this guard around wire/allocPhysical
+// (which may itself enter idle reclaim) and re-acquire it before inspecting or sharing the backing.
+struct NvVmOpMapGuard {
+    IOLock *op, *map;
+    NvVmOpMapGuard() : op(nvVmOpLock()), map(nvVmMapLock()) { lock(); }
+    void lock() {
+        if (!op) op = nvVmOpLock();
+        if (!map) map = nvVmMapLock();
+        if (op) IOLockLock(op);
+        if (map) IOLockLock(map);
+    }
+    void unlock() {
+        if (map) IOLockUnlock(map);
+        if (op) IOLockUnlock(op);
+        map = op = nullptr;
+    }
+    ~NvVmOpMapGuard() { unlock(); }
+};
+// Phase 3B attribution: a registry of every live NVVidMemory (one per video-memory object, whether backed or not) and a
+// small table of refused allocations by asker and size. Both are read-only diagnostics for debug.nvaccel_vm_live; they
+// change no allocation behaviour. The registry holds raw pointers only while the object is alive: free() removes the
+// entry under the same lock the snapshot takes, so a snapshot never touches a freed object.
+// Phase 3B-2 capacity guard: 16384 slots (was 4096). A 20-minute desktop already held 692 live NVVidMemory objects,
+// short desktop/video runs reached 665/4096, and longer sessions 1310+; 16384 leaves headroom past the 8 GiB VRAM
+// working range so vm_live's diagnostic registry does not silently stop tracking objects during long runs.
+enum { kNvVmReg = 16384, kNvVmRefKinds = 32 };
+static NVVidMemory *volatile gNvVmReg[kNvVmReg];
+static IOSimpleLock *gNvVmRegLock;
+static SInt64 gCntVmGrantSerial;
+static struct NVVmRefuseStat { unsigned int pid; char name[24]; unsigned long long bytes, count, lastAbs; } gNvVmRefuse[kNvVmRefKinds];
+static volatile SInt64 gNvVmRegLive, gNvVmRegDropped;
+// P0 diagnostics: registration failure used to increment dropped with no log or dedicated sysctl. Log the first eight
+// then every 256th drop so the 16384-entry registry silently ceasing to track objects is visible in the field.
+static volatile SInt32 gNvVmRegDropLogs;
+static void nvVmRegDropAlarm(const char *why, unsigned live, unsigned dropped)
+{
+    const SInt32 n = OSIncrementAtomic(&gNvVmRegDropLogs) + 1;
+    if (n <= 8 || (n & 255) == 0)
+        ALOG("NVVidMemory::register: registry %s (live %u/%u, dropped %u, #%d) — object is not tracked by vm_live or idle reclaim",
+             why, live, (unsigned)kNvVmReg, dropped, (int)n);
+}
+static IOSimpleLock *nvVmRegLock(void)
+{
+    if (!gNvVmRegLock) {
+        IOSimpleLock *l = IOSimpleLockAlloc();
+        if (l && !OSCompareAndSwapPtr(nullptr, l, (void *volatile *)&gNvVmRegLock)) IOSimpleLockFree(l);
+    }
+    return gNvVmRegLock;
+}
+static void nvVmRegister(NVVidMemory *vm)
+{
+    IOSimpleLock *l = nvVmRegLock();
+    if (!l || !vm) {
+        OSAddAtomic64(1, &gNvVmRegDropped);
+        nvVmRegDropAlarm("unavailable", (unsigned)gNvVmRegLive, (unsigned)gNvVmRegDropped);
+        return;
+    }
+    bool placed = false;
+    IOSimpleLockLock(l);
+    for (unsigned i = 0; i < kNvVmReg; i++) if (!gNvVmReg[i]) { gNvVmReg[i] = vm; placed = true; break; }
+    if (placed) OSAddAtomic64(1, &gNvVmRegLive);
+    else OSAddAtomic64(1, &gNvVmRegDropped);
+    const unsigned live = (unsigned)gNvVmRegLive, dropped = (unsigned)gNvVmRegDropped;
+    IOSimpleLockUnlock(l);
+    if (!placed) nvVmRegDropAlarm("FULL", live, dropped);
+}
+static void nvVmUnregister(NVVidMemory *vm)
+{
+    IOSimpleLock *l = gNvVmRegLock;
+    if (!l || !vm) return;
+    IOSimpleLockLock(l);
+    for (unsigned i = 0; i < kNvVmReg; i++) if (gNvVmReg[i] == vm) { gNvVmReg[i] = nullptr; if (gNvVmRegLive > 0) OSAddAtomic64(-1, &gNvVmRegLive); break; }
+    IOSimpleLockUnlock(l);
+}
+// Count a refused allocPhysical request by (pid, process name, rounded size). Small fixed table: the allocator's refusal
+// path is already hot, so this only replaces a matching row or the oldest one and never allocates.
+static void nvVmRefuseRecord(unsigned long long want)
+{
+    IOSimpleLock *l = nvVmRegLock();
+    if (!l) return;
+    char nm[sizeof gNvVmRefuse[0].name] = { 0 };
+    proc_selfname(nm, (int)sizeof nm);
+    for (unsigned i = 0; i < sizeof nm && nm[i]; i++) if (nm[i] == ' ' || nm[i] == '\t' || nm[i] == '\n') nm[i] = '_';
+    const unsigned pid = (unsigned)proc_selfpid();
+    const uint64_t now = mach_absolute_time();
+    IOSimpleLockLock(l);
+    unsigned slot = kNvVmRefKinds, oldest = 0;
+    for (unsigned i = 0; i < kNvVmRefKinds; i++) {
+        if (gNvVmRefuse[i].count && gNvVmRefuse[i].pid == pid && gNvVmRefuse[i].bytes == want && !strncmp(gNvVmRefuse[i].name, nm, sizeof nm)) { slot = i; break; }
+        if (!gNvVmRefuse[i].count && slot == kNvVmRefKinds) slot = i;
+        if (gNvVmRefuse[i].lastAbs < gNvVmRefuse[oldest].lastAbs) oldest = i;
+    }
+    if (slot == kNvVmRefKinds) slot = oldest;
+    struct NVVmRefuseStat *s = &gNvVmRefuse[slot];
+    if (!s->count || s->pid != pid || s->bytes != want || strncmp(s->name, nm, sizeof nm)) {
+        s->pid = pid; s->bytes = want; s->count = 0;
+        memcpy(s->name, nm, sizeof nm); s->name[sizeof nm - 1] = 0;
+    }
+    s->count++; s->lastAbs = now;
+    IOSimpleLockUnlock(l);
+}
 static void nvaccelInstallSysctl(void);
 static int gNvAccelArmed = 0;
 // 1 once the headless check restored the plugin name without arming (no NVIDIA display head). The Metal plugin reads it:
@@ -337,7 +513,7 @@ public:
     OSObject *new2DContext() APPLE_KEXT_OVERRIDE { NV2DContext *c = OSTypeAlloc(NV2DContext); ALOGV("new2DContext -> %p", c); return c; }
     OSObject *newVideoContext() APPLE_KEXT_OVERRIDE { NVVideoContext *c = OSTypeAlloc(NVVideoContext); ALOGV("newVideoContext -> %p", c); return c; }
     OSObject *newSysMemory() APPLE_KEXT_OVERRIDE { NVSysMemory *m = OSTypeAlloc(NVSysMemory); ALOGV("newSysMemory -> %p", m); return m; }
-    OSObject *newVidMemory() APPLE_KEXT_OVERRIDE { NVVidMemory *m = OSTypeAlloc(NVVidMemory); if (m) m->fAccel = this; ALOGV("newVidMemory -> %p", m); return m; }
+    OSObject *newVidMemory() APPLE_KEXT_OVERRIDE { NVVidMemory *m = OSTypeAlloc(NVVidMemory); if (m) { m->fAccel = this; nvVmRegister(m); } ALOGV("newVidMemory -> %p", m); return m; }
     OSObject *newResource() APPLE_KEXT_OVERRIDE { NVResource *r = OSTypeAlloc(NVResource); if (r) r->fAccel = this; OSAddAtomic64(1, &gCntResNew); ALOGV("newResource -> %p", r); return r; }
     OSObject *newMemoryMap() APPLE_KEXT_OVERRIDE { NVMemoryMap *m = OSTypeAlloc(NVMemoryMap); if (m) m->fAccel = this; ALOGV("newMemoryMap -> %p", m); return m; }
 
@@ -359,6 +535,7 @@ public:
     NVRMUtilization     fUtil = {};
     uint64_t            fUtilUpdated = 0;
     bool                fUtilValid = false;
+    uint64_t            fAutoReleaseLastAbs = 0;
     IONotifier *fFBNote = nullptr;
     IONotifier *fIntelNote = nullptr;
     IONotifier *fGopNote = nullptr;     // NMGopFB: an AMD integrated GPU's panel, published as head 4 with the hybrid switch on
@@ -718,14 +895,22 @@ public:
         if (after > before) { onCountGrewLocked(); return true; }
         return false;
     }
-    const OSSymbol *fSymAlloc = nullptr, *fSymFree = nullptr;
-    IOReturn askFramebufferForVram(struct NVRMVramRequest *r, bool alloc) {
+    const OSSymbol *fSymAlloc = nullptr, *fSymFree = nullptr, *fSymMap = nullptr, *fSymUnmap = nullptr;
+    // op: 0 = allocate (grant), 1 = free (release), 2 = map (restore BAR1 mapping of a live grant), 3 = unmap (remove
+    // its kernel BAR1 mapping while keeping the handle/cookie/VRAM object).
+    IOReturn askFramebufferForVramOp(struct NVRMVramRequest *r, unsigned op) {
         if (!fFB) return kIOReturnNotAttached;
-        if (!fSymAlloc) fSymAlloc = OSSymbol::withCStringNoCopy(NVRM_VRAM_FN_ALLOC);
-        if (!fSymFree)  fSymFree  = OSSymbol::withCStringNoCopy(NVRM_VRAM_FN_FREE);
-        const OSSymbol *fn = alloc ? fSymAlloc : fSymFree;
-        if (!fn) return kIOReturnNoMemory;
-        return fFB->callPlatformFunction(fn, false, r, nullptr, nullptr, nullptr);
+        const OSSymbol **slot = op == 0 ? &fSymAlloc : op == 1 ? &fSymFree : op == 2 ? &fSymMap : &fSymUnmap;
+        if (!*slot) {
+            const char *name = op == 0 ? NVRM_VRAM_FN_ALLOC : op == 1 ? NVRM_VRAM_FN_FREE :
+                               op == 2 ? NVRM_VRAM_FN_MAP : NVRM_VRAM_FN_UNMAP;
+            *slot = OSSymbol::withCStringNoCopy(name);
+        }
+        if (!*slot) return kIOReturnNoMemory;
+        return fFB->callPlatformFunction(*slot, false, r, nullptr, nullptr, nullptr);
+    }
+    IOReturn askFramebufferForVram(struct NVRMVramRequest *r, bool alloc) {
+        return askFramebufferForVramOp(r, alloc ? 0u : 1u);
     }
     IOReturn askFramebufferForScanout(struct NVRMVramRequest *r, IOService *fb = nullptr) {
         if (!fb) fb = fFB;
@@ -1038,6 +1223,9 @@ public:
     }
 
     void stopUtilization() {
+        __atomic_store_n(&gNvVmAutoReleaseHigh, 0, __ATOMIC_RELEASE);
+        gCntVmAutoReleaseState = 0;
+        fAutoReleaseLastAbs = 0;
         if (fUtilTimer) {
             fUtilTimer->cancelTimeout();
             // Removing the source takes the loop gate, so an in-flight RM query finishes
@@ -1101,6 +1289,52 @@ public:
             fUtilValid = false;
         }
         IOLockUnlock(fUtilLock);
+        autoReleaseTick();
+    }
+
+    // P4 auto release: every 5 s while debug.nvaccel_vm_auto_release=1 and surface_lease=1, query NVRMFB pressure and
+    // release idle surface backings when pressure crosses the high watermark; resume shared state at the low watermark.
+    // Default off: one atomic read and return. Never holds fUtilLock across reclaim; reclaim uses its own op/map locks
+    // and try-locks the accelerator family per candidate, exactly like the manual release_idle sysctl.
+    void autoReleaseTick() {
+        if (!__atomic_load_n(&gNvVmAutoRelease, __ATOMIC_ACQUIRE) ||
+            !__atomic_load_n(&gNvVmSurfaceLease, __ATOMIC_ACQUIRE)) {
+            __atomic_store_n(&gNvVmAutoReleaseHigh, 0, __ATOMIC_RELEASE);
+            gCntVmAutoReleaseState = 0;
+            return;
+        }
+        const uint64_t now = mach_absolute_time();
+        if (fAutoReleaseLastAbs) {
+            uint64_t ns = 0;
+            absolutetime_to_nanoseconds(now - fAutoReleaseLastAbs, &ns);
+            if (ns < 5000ull * 1000000ull) return;
+        }
+        fAutoReleaseLastAbs = now;
+        if (!fFB) return;
+        struct NVRMVramPressure pr;
+        bzero(&pr, sizeof pr);
+        pr.version = NVRM_VRAM_PRESSURE_ABI_VERSION;
+        const OSSymbol *sym = OSSymbol::withCStringNoCopy(NVRM_VRAM_FN_PRESSURE);
+        if (!sym) return;
+        const IOReturn r = fFB->callPlatformFunction(sym, false, &pr, nullptr, nullptr, nullptr);
+        sym->release();
+        if (r != kIOReturnSuccess || pr.version != NVRM_VRAM_PRESSURE_ABI_VERSION) return;
+        const unsigned high = pr.highPct ? pr.highPct : 75u;
+        const unsigned low = pr.lowPct < high ? pr.lowPct : (high ? high - 1u : 0u);
+        int state = __atomic_load_n(&gNvVmAutoReleaseHigh, __ATOMIC_ACQUIRE);
+        if (pr.pressure >= high) state = 1;
+        else if (pr.pressure <= low) state = 0;
+        __atomic_store_n(&gNvVmAutoReleaseHigh, state, __ATOMIC_RELEASE);
+        gCntVmAutoReleaseState = state;
+        if (!state) return;
+        OSAddAtomic64(1, &gCntVmAutoReleasePasses);
+        const unsigned long long freed = nvVmReclaimIdleBackings(nullptr, "auto", false);
+        if (freed) {
+            static unsigned nAuto;
+            if (nAuto++ < 8 || (nAuto & 63) == 0)
+                ALOG("auto release: freed %llu bytes (pressure %u%% high %u%% low %u%%)",
+                     freed, pr.pressure, high, low);
+        }
     }
 
     // Read-copy-modify-write: the family keeps 70-odd keys in this dictionary and replaces it
@@ -1224,10 +1458,151 @@ static NVVidMemory *nvres_vidmem(IOAccelResource2 *r)
     OSObject *o = *(OSObject **)((unsigned char *)r + kNvResVidMem);
     return OSDynamicCast(NVVidMemory, o);
 }
+// Phase 3C semantic helpers: a sysmem-backed grant has a valid kernel kva and RM handle/cookie but phys 0 and no BAR1
+// mapping (fBar1Mapped is always false). Only a live VIDMEM grant can be remapped into BAR1 or unmapped out of it.
+static inline bool nvVmIsSysmem(const NVVidMemory *vm) { return vm && vm->fSysmem; }
+static inline bool nvVmNeedsBar1Map(const NVVidMemory *vm)
+{
+    return vm && vm->fRmHandle && !vm->fScanout && !vm->fSysmem && !vm->fBar1Mapped;
+}
+
+static inline void nvVramReqZero(struct NVRMVramRequest *r)
+{
+    for (unsigned i = 0; i < sizeof *r; i++) ((volatile unsigned char *)r)[i] = 0;
+    r->version = NVRM_VRAM_ABI_VERSION;
+}
+// A VIDMEM grant response is either fully mapped (old response: MAPPED set, kva+phys valid) or, with
+// NVRM_VRAM_REQ_DEFER_MAP, initially unmapped (no MAPPED flag, kva/phys null, handle/cookie/VRAM valid). Reject mixed
+// or malformed responses; sysmem is classified separately.
+static inline bool nvVramResponseIsVidmem(const NVRMVramRequest *r)
+{
+    return r && r->handle && !(r->flags & NVRM_VRAM_GRANT_SYSMEM) &&
+           ((r->flags & NVRM_VRAM_GRANT_MAPPED) ? (r->kva != nullptr && r->phys != 0)
+                                                 : (r->kva == nullptr && r->phys == 0));
+}
+// Phase 3D-lite: restore the kernel BAR1 mapping of a live grant on demand (handle/cookie/VRAM object stay the same;
+// NVRMFB may place it at another BAR1 physical address). Serialized with nvVmUnmap by gNvVmMapLock.
+static bool nvVmEnsureMapped(NVVidMemory *vm, const char *why)
+{
+    if (!vm || vm->fScanout || nvVmIsSysmem(vm) || !vm->fRmHandle || vm->fNeedsPagein) return false;
+    if (vm->fBar1Mapped && vm->fKva && vm->fPhys) return true;
+    NVAccel *owner = NVAccel::resolve(vm->fAccel);
+    if (!owner) return false;
+    IOLock *lk = nvVmMapLock(); if (!lk) return false;
+    IOLockLock(lk);
+    bool ok = false;
+    if (vm->fRmHandle && !vm->fScanout && !nvVmIsSysmem(vm) && !vm->fNeedsPagein && vm->fBar1Mapped && vm->fKva && vm->fPhys) ok = true;
+    else if (vm->fRmHandle && !vm->fScanout && !nvVmIsSysmem(vm) && !vm->fNeedsPagein) {
+        struct NVRMVramRequest r; nvVramReqZero(&r);
+        r.handle = vm->fRmHandle; r.allocationCookie = vm->fAllocationCookie;
+        r.actualSize = vm->fBytes; r.size = vm->fBytes;
+        IOReturn ret = owner->askFramebufferForVramOp(&r, 2u);
+        if (ret == kIOReturnSuccess && r.kva && r.phys) {
+            vm->fKva = r.kva; vm->fPhys = r.phys;
+            if (r.actualSize) vm->fBytes = r.actualSize;
+            vm->fBar1Mapped = true;
+            *(volatile unsigned long long *)((unsigned char *)vm + kNvVidMemPhysOff) = vm->fPhys;
+            OSAddAtomic64(1, &gCntVmRemapped);
+            ok = true;
+        } else {
+            const SInt64 n = OSAddAtomic64(1, &gCntVmMapFail) + 1;
+            if (n <= 8 || (n & 255) == 0)
+                ALOG("NVVidMemory::mapBar1(%p): %llu bytes FAILED (ret 0x%x, %s, #%lld)",
+                     vm, vm->fBytes, (unsigned)ret, why, (long long)n);
+        }
+    }
+    IOLockUnlock(lk);
+    return ok;
+}
+// Phase 3D-lite: remove a live grant's kernel BAR1 mapping. The RM handle/cookie and VRAM stay valid for GPU/plugin
+// use; only CPU/copy paths need nvVmEnsureMapped() first. NVRMFB releases the BAR1 bytes back to the grant budget.
+static bool nvVmUnmap(NVVidMemory *vm, const char *why)
+{
+    if (!vm || nvVmIsSysmem(vm) || vm->fScanout || !vm->fRmHandle || !vm->fBar1Mapped || vm->fPinned) return false;
+    NVAccel *owner = NVAccel::resolve(vm->fAccel);
+    if (!owner) return false;
+    IOLock *lk = nvVmMapLock(); if (!lk) return false;
+    IOLockLock(lk);
+    bool ok = false;
+    if (vm->fRmHandle && !nvVmIsSysmem(vm) && !vm->fScanout && vm->fBar1Mapped && !vm->fPinned) {
+        struct NVRMVramRequest r; nvVramReqZero(&r);
+        r.handle = vm->fRmHandle; r.allocationCookie = vm->fAllocationCookie;
+        r.actualSize = vm->fBytes; r.kva = vm->fKva; r.phys = vm->fPhys; r.flags = NVRM_VRAM_GRANT_MAPPED;
+        IOReturn ret = owner->askFramebufferForVramOp(&r, 3u);
+        if (ret == kIOReturnSuccess && !r.kva && !r.phys) {
+            const unsigned long long bytes = r.actualSize ? r.actualSize : vm->fBytes;
+            vm->fKva = nullptr; vm->fPhys = 0; vm->fBar1Mapped = false;
+            *(volatile unsigned long long *)((unsigned char *)vm + kNvVidMemPhysOff) = 0;
+            OSAddAtomic64(1, &gCntVmUnmapped);
+            OSAddAtomic64((SInt64)bytes, &gCntVmUnmappedBytes);
+            ok = true;
+        } else {
+            const SInt64 n = OSAddAtomic64(1, &gCntVmMapFail) + 1;
+            if (n <= 8 || (n & 255) == 0)
+                ALOG("NVVidMemory::unmapBar1(%p): %llu bytes FAILED (ret 0x%x, %s, #%lld)",
+                     vm, vm->fBytes, (unsigned)ret, why, (long long)n);
+        }
+    }
+    IOLockUnlock(lk);
+    return ok;
+}
+
+// Phase 3B attribution: note the grant's use. A grant's backing is recorded when allocPhysical hands it out; every
+// path that already knows a resource and its video memory (surface dirty mark, page-off, surface share, display copy or
+// flip, made inactive) refreshes the last-use time, the use counters and the resource description the dump prints.
+enum { kNvUseDirty = 1, kNvUsePageoff, kNvUseShare, kNvUseDealloc, kNvUseDisplay };
+static inline void nvVmObserve(NVVidMemory *vm, NVResource *res, unsigned why, unsigned surfaceID)
+{
+    // Only activity while a backing exists counts: an unbacked VM (share that refused, display-resource mention before
+    // any grant) must not leave metadata/uses that make a later fresh grant look used.
+    if (!vm || (!vm->fRmHandle && !vm->fParkHandle)) return;
+    vm->fLastUseAbs = mach_absolute_time();
+    vm->fUseCount++;
+    if (why == kNvUseDirty) vm->fDirtyCount++;
+    else if (why == kNvUsePageoff) vm->fPageoffCount++;
+    else if (why == kNvUseShare) vm->fShareCount++;
+    if (res) {
+        const volatile unsigned char *r = (const volatile unsigned char *)res;
+        vm->fResType = r[kNvResType];
+        vm->fResW = *(const volatile unsigned short *)(r + kNvResWidth);
+        vm->fResH = *(const volatile unsigned short *)(r + kNvResHeight);
+        vm->fPluginWrote = (res->fPluginWroteCookie && res->fPluginWroteCookie == vm->fAllocationCookie) ? 1 : 0;
+    }
+    if (surfaceID) vm->fSurfaceID = surfaceID;
+}
+static void nvVmGranted(NVVidMemory *vm)
+{
+    if (!vm) return;
+    const uint64_t now = mach_absolute_time();
+    vm->fGrantSerial = (unsigned long long)(OSAddAtomic64(1, &gCntVmGrantSerial) + 1);
+    vm->fAllocAbs = vm->fLastUseAbs = now;
+    vm->fUseCount = vm->fDirtyCount = vm->fPageoffCount = vm->fShareCount = 0;
+    // The resource description is learned again from the first observation of this backing; stale metadata from an
+    // earlier grant (or an unbacked VM before wire) would otherwise look like both a used and an unused grant at once.
+    // fNeedsPagein is deliberately left alone: a fresh backing for a released surface holds zeroes until the share path
+    // restores the authoritative IOSurface pages through the copy engine and clears the flag.
+    vm->fSurfaceID = 0; vm->fResType = 0; vm->fResW = vm->fResH = 0; vm->fPluginWrote = 0;
+    vm->fOwnerPid = (unsigned)proc_selfpid();
+    char nm[sizeof vm->fOwnerName] = { 0 };
+    proc_selfname(nm, (int)sizeof nm);
+    for (unsigned i = 0; i < sizeof nm; i++) vm->fOwnerName[i] = (nm[i] == ' ' || nm[i] == '\t' || nm[i] == '\n') ? '_' : nm[i];
+}
 
 bool NVResource::addToAperture()
 {
     NVVidMemory *m = nvres_vidmem(this);
+    if (nvVmIsSysmem(m)) {
+        if (fApLogged < 4) { fApLogged++; ALOG("NVResource::addToAperture -> false (sysmem backing has no BAR1 aperture)"); }
+        return false;
+    }
+    if (m && m->fNeedsPagein) {
+        if (fApLogged < 4) { fApLogged++; ALOG("NVResource::addToAperture -> false (backing released; page-in pending)"); }
+        return false;
+    }
+    if (m && m->fRmHandle) {
+        m->fPinned = true;   // the family may keep the BAR1 address: pin before remapping
+        if (nvVmNeedsBar1Map(m)) nvVmEnsureMapped(m, "addToAperture");
+    }
     if (fApLogged < 4) { fApLogged++;
         ALOG("NVResource::addToAperture -> true (vidmem %p phys 0x%llx %llu bytes, already in BAR1)",
              m, m ? m->fPhys : 0ull, m ? m->fBytes : 0ull); }
@@ -1245,8 +1620,20 @@ void *NVResource::getApertureMemoryDescriptor(unsigned long long *a0)
                  "(sysctl debug.nvaccelfb=4 opens it)"); }
         return nullptr;
     }
-    if (fApDesc) return fApDesc;
     NVVidMemory *m = nvres_vidmem(this);
+    if (nvVmIsSysmem(m)) {
+        if (fApLogged < 8) { fApLogged++; ALOG("NVResource::getApertureMemoryDescriptor: sysmem backing -- no BAR1 descriptor"); }
+        return nullptr;
+    }
+    if (m && m->fNeedsPagein) {
+        if (fApLogged < 8) { fApLogged++; ALOG("NVResource::getApertureMemoryDescriptor: backing released -- page-in pending, no descriptor"); }
+        return nullptr;
+    }
+    if (m && m->fRmHandle) {
+        m->fPinned = true;   // the returned descriptor names m->fPhys: pin before remapping
+        if (nvVmNeedsBar1Map(m)) nvVmEnsureMapped(m, "getApertureMemoryDescriptor");
+    }
+    if (fApDesc) return fApDesc;
     if (!m || !m->fPhys || !m->fBytes) {
         if (fApLogged < 8) { fApLogged++;
             ALOG("NVResource::getApertureMemoryDescriptor: no BAR1-backed vidmem at +0x88 (mem %p)", m); }
@@ -1286,7 +1673,7 @@ bool NVVidMemory::allocPhysical()
         return true;
     }
     if (fRmHandle) {
-        ALOG("NVVidMemory::allocPhysical(%p): already backed by 0x%llx (%llu bytes) -- false, as AMD's does",
+        ALOG("NVVidMemory::allocPhysical(%p): already backed by phys 0x%llx (%llu bytes) -- false, as AMD's does",
              this, fPhys, fBytes);
         return false;
     }
@@ -1297,20 +1684,79 @@ bool NVVidMemory::allocPhysical()
     if (fParkHandle) {
         if (fParkBytes >= want) {
             fRmHandle = fParkHandle; fKva = fParkKva; fPhys = fParkPhys; fBytes = fParkBytes; fAllocationCookie = fParkCookie;
+            fBar1Mapped = fParkMapped; fSysmem = fParkSysmem;
+            fParkMapped = false; fParkSysmem = false;
             fParkHandle = nullptr; fParkKva = nullptr; fParkPhys = fParkBytes = fParkCookie = 0;
-            *(volatile unsigned long long *)((unsigned char *)this + kNvVidMemPhysOff) = fPhys;
+            if (fSysmem) fPhys = 0;
+            *(volatile unsigned long long *)((unsigned char *)this + kNvVidMemPhysOff) = fBar1Mapped ? fPhys : 0;
             OSAddAtomic64(1, &gCntVmUnparked);
+            nvVmGranted(this);
             return true;
         }
         releaseParked();   // the resource grew: its old VRAM cannot hold it
     }
 
     struct NVRMVramRequest r;
-    for (unsigned i = 0; i < sizeof r; i++) ((volatile unsigned char *)&r)[i] = 0;
-    r.version = NVRM_VRAM_ABI_VERSION;
-    r.size    = want;
-    IOReturn ret = owner->askFramebufferForVram(&r, true);
-    if (ret != kIOReturnSuccess || !r.handle || !r.phys) {
+    IOReturn ret = kIOReturnError;
+    const int sysMode = gNvVmSysmemFallback;
+    if (sysMode >= 2) {
+        // Forced 3C verification: skip VIDMEM/BAR1 entirely and ask NVRMFB for a system-memory backing. Only
+        // non-scanout resources reach here (fScanout returned above), so scanout is never sysmem.
+        nvVramReqZero(&r);
+        r.size = want;
+        r.requestFlags = NVRM_VRAM_REQ_FORCE_SYSMEM;
+        ret = owner->askFramebufferForVram(&r, true);
+    } else {
+        // Stage 1: VIDMEM-only request (no request flags). NVRMFB must never hand out sysmem silently here, so a
+        // failure is visible to lazy BAR1 reclaim and its retry below. Up to three attempts: the original request, a
+        // retry after lazy BAR1 unmap, and a retry after idle backing release (both may be needed in sequence).
+        bool triedBacking = false;
+        for (int pass = 0; pass < 3; pass++) {
+            nvVramReqZero(&r);
+            r.size = want;
+            r.requestFlags = NVRM_VRAM_REQ_DEFER_MAP;
+            ret = owner->askFramebufferForVram(&r, true);
+            if (ret == kIOReturnSuccess && nvVramResponseIsVidmem(&r)) break;
+            if (pass == 0 && gNvVmLazyBar1) {
+                const unsigned long long freed = nvVmReclaimIdleMappings(this, "pressure");
+                if (!freed && !gNvVmReclaimBacking) break;
+                if (freed) {
+                    static unsigned nReclaims;
+                    if (nReclaims++ < 8 || (nReclaims & 63) == 0)
+                        ALOG("NVVidMemory::allocPhysical(%p): lazy BAR1 reclaimed %llu bytes from idle grants; retrying %llu bytes",
+                             this, freed, want);
+                    continue;
+                }
+            }
+            if (gNvVmReclaimBacking && !triedBacking) {
+                triedBacking = true;
+                const unsigned long long freed = nvVmReclaimIdleBackings(this, "pressure", true);
+                if (!freed) break;
+                static unsigned nBackingReclaims;
+                if (nBackingReclaims++ < 8 || (nBackingReclaims & 63) == 0)
+                    ALOG("NVVidMemory::allocPhysical(%p): idle backing release freed %llu bytes; retrying %llu bytes",
+                         this, freed, want);
+                continue;
+            }
+            break;
+        }
+        // Stage 2: Phase 3C automatic fallback only after the VIDMEM attempt (and lazy reclaim retry, if enabled)
+        // failed. The explicit ALLOW_SYSMEM request flag is required so NVRMFB never falls back silently and bypasses
+        // 3D-lite. If the retry already got VIDMEM, no sysmem request is sent.
+        if (sysMode == 1) {
+            const bool vidmemOk = ret == kIOReturnSuccess && nvVramResponseIsVidmem(&r);
+            if (!vidmemOk) {
+                nvVramReqZero(&r);
+                r.size = want;
+                r.requestFlags = NVRM_VRAM_REQ_ALLOW_SYSMEM;
+                ret = owner->askFramebufferForVram(&r, true);
+            }
+        }
+    }
+    const bool vidmemOk = ret == kIOReturnSuccess && nvVramResponseIsVidmem(&r);
+    const bool sysmemOk = ret == kIOReturnSuccess && r.handle && (r.flags & NVRM_VRAM_GRANT_SYSMEM) != 0 &&
+        (r.flags & NVRM_VRAM_GRANT_MAPPED) == 0 && r.kva != nullptr && r.phys == 0;
+    if (!vidmemOk && !sysmemOk) {
         // A full BAR1 window refuses every frame (~100/s on a 256 MB BAR1, a third of everything the machine logs:
         // #387). Same throttle as the framebuffer's nvAllocVram: the first eight, then every 256th with the count;
         // debug.nvaccel_vm_refused keeps the exact total.
@@ -1318,6 +1764,7 @@ bool NVVidMemory::allocPhysical()
         if (nRefused <= 8 || (nRefused & 255) == 0)
             ALOG("NVVidMemory::allocPhysical(%p): %llu bytes REFUSED by the framebuffer (0x%x, #%lld)",
                  this, want, (unsigned)ret, (long long)nRefused);
+        nvVmRefuseRecord(want);
         // once per boot: how much of the window this side holds as sticky parks (kept across the family's dealloc)
         static volatile SInt32 said = 0;
         if (OSCompareAndSwap(0, 1, &said))
@@ -1327,22 +1774,51 @@ bool NVVidMemory::allocPhysical()
         return false;
     }
     fRmHandle = r.handle; fKva = r.kva; fPhys = r.phys; fBytes = r.actualSize; fAllocationCookie = r.allocationCookie;
+    fSysmem = sysmemOk;
+    fBar1Mapped = !fSysmem && vidmemOk && (r.flags & NVRM_VRAM_GRANT_MAPPED) != 0 && r.kva != nullptr && r.phys != 0;
+    if (fSysmem) fPhys = 0;
+    nvVmGranted(this);
     OSAddAtomic64(1, &gCntVmAlloc); OSAddAtomic64((SInt64)fBytes, &gCntVmAllocBytes);
-    *(volatile unsigned long long *)((unsigned char *)this + kNvVidMemPhysOff) = fPhys;
-    ALOGV("NVVidMemory::allocPhysical(%p): %llu bytes of REAL VRAM -- phys 0x%llx kva %p [BAR1 %llu]",
-         this, fBytes, fPhys, fKva, r.mappedTotal);
+    if (fSysmem) {
+        OSAddAtomic64(1, &gCntVmSysmem); OSAddAtomic64((SInt64)fBytes, &gCntVmSysmemBytes);
+        static unsigned nSysLog;
+        if (nSysLog++ < 8 || (nSysLog & 255) == 0)
+            ALOG("NVVidMemory::allocPhysical(%p): %llu bytes backed by SYSTEM memory (3C, allocs %lld, bytes %lld)",
+                 this, fBytes, (long long)gCntVmSysmem, (long long)gCntVmSysmemBytes);
+    }
+    *(volatile unsigned long long *)((unsigned char *)this + kNvVidMemPhysOff) = fBar1Mapped ? fPhys : 0;
+    ALOGV("NVVidMemory::allocPhysical(%p): %llu bytes of %s -- phys 0x%llx kva %p [BAR1 %llu]",
+         this, fBytes, fSysmem ? "SYSTEM MEMORY (3C)" : "REAL VRAM", fPhys, fKva, r.mappedTotal);
     return true;
 }
 
 void NVVidMemory::deallocPhysical()
 {
+    // Serialize deallocation with the idle-reclaim walk (gNvVmOpLock) and with on-demand remap/unmap (gNvVmMapLock).
+    // Lock order is op -> map, the same order nvVmReclaimIdleMappings -> nvVmUnmap uses; both are sleepable IOLocks,
+    // never held as spinlocks. Reclaim holds opLock across its walk, so without this a dealloc could clear fRmHandle /
+    // park or release the backing while reclaim read the object. free() already takes opLock; this closes the sibling.
+    IOLock *opLock = nvVmOpLock();
+    IOLock *mapLock = nvVmMapLock();
+    if (opLock) IOLockLock(opLock);
+    if (mapLock) IOLockLock(mapLock);
+    // The family called unwire: it will call vidmem_unwired (removing the IOAccelVidMemoryList node) after this returns,
+    // so a later restore must go through IOAccelVidMemory::wire again rather than the still-wired direct alloc path.
+    fBackingReleasedWired = false;
     if (fScanout) {
         ALOG("NVVidMemory::deallocPhysical(%p): SCANOUT -- not ours to free, only forgetting it", this);
         fPhys = 0; fBytes = 0; fScanout = false;
         *(volatile unsigned long long *)((unsigned char *)this + kNvVidMemPhysOff) = 0;
+        if (mapLock) IOLockUnlock(mapLock);
+        if (opLock) IOLockUnlock(opLock);
         return;
     }
-    if (!fRmHandle) return;
+    if (!fRmHandle) {
+        if (mapLock) IOLockUnlock(mapLock);
+        if (opLock) IOLockUnlock(opLock);
+        return;
+    }
+    nvVmObserve(this, nullptr, kNvUseDealloc, 0);
     OSAddAtomic64(1, &gCntVmDealloc); OSAddAtomic64((SInt64)fBytes, &gCntVmDeallocBytes);
     // The family frees a surface's VRAM after copying it back for the CPU, and backs the surface with new VRAM when the
     // GPU needs it again. The Metal plugin imported the old VRAM once and keeps drawing into it, so from then on the
@@ -1352,38 +1828,52 @@ void NVVidMemory::deallocPhysical()
     if (gVmSticky) {
         releaseParked();
         fParkHandle = fRmHandle; fParkKva = fKva; fParkPhys = fPhys; fParkBytes = fBytes; fParkCookie = fAllocationCookie;
+        fParkMapped = fBar1Mapped; fParkSysmem = fSysmem;
         OSAddAtomic64(1, &gCntVmParked);
     } else {
         releaseVram(fRmHandle, fKva, fBytes, fAllocationCookie);
+        fNeedsPagein = true;   // the family copied the surface back; its pages stay authoritative
     }
-    fRmHandle = nullptr; fKva = nullptr; fPhys = 0; fBytes = 0; fAllocationCookie = 0;
+    fRmHandle = nullptr; fKva = nullptr; fPhys = 0; fBytes = 0; fAllocationCookie = 0; fBar1Mapped = false; fSysmem = false;
     *(volatile unsigned long long *)((unsigned char *)this + kNvVidMemPhysOff) = 0;
+    if (mapLock) IOLockUnlock(mapLock);
+    if (opLock) IOLockUnlock(opLock);
 }
 
-void NVVidMemory::releaseVram(void *handle, void *kva, unsigned long long bytes, unsigned long long cookie)
+bool NVVidMemory::releaseVram(void *handle, void *kva, unsigned long long bytes, unsigned long long cookie)
 {
-    struct NVRMVramRequest r;
-    for (unsigned i = 0; i < sizeof r; i++) ((volatile unsigned char *)&r)[i] = 0;
-    r.version = NVRM_VRAM_ABI_VERSION;
+    struct NVRMVramRequest r; nvVramReqZero(&r);
     r.handle = handle; r.kva = kva; r.actualSize = bytes; r.allocationCookie = cookie;
-    if (NVAccel *owner = NVAccel::resolve(fAccel)) owner->askFramebufferForVram(&r, false);
+    if (NVAccel *owner = NVAccel::resolve(fAccel))
+        return owner->askFramebufferForVram(&r, false) == kIOReturnSuccess;
+    return false;
 }
 
 void NVVidMemory::releaseParked()
 {
     if (!fParkHandle) return;
     releaseVram(fParkHandle, fParkKva, fParkBytes, fParkCookie);
-    fParkHandle = nullptr; fParkKva = nullptr; fParkPhys = fParkBytes = fParkCookie = 0;
+    fParkHandle = nullptr; fParkKva = nullptr; fParkPhys = fParkBytes = fParkCookie = 0; fParkMapped = false; fParkSysmem = false;
     OSAddAtomic64(1, &gCntVmParkReleased);
 }
 
 void NVVidMemory::free()
 {
+    IOLock *opLock = nvVmOpLock();
+    IOLock *mapLock = nvVmMapLock();
+    if (opLock) IOLockLock(opLock);
+    if (mapLock) IOLockLock(mapLock);
+    nvVmLegacyScanoutClear(this);
+    nvVmUnregister(this);
     if (fRmHandle && !fScanout) {
         releaseVram(fRmHandle, fKva, fBytes, fAllocationCookie);
-        fRmHandle = nullptr; fKva = nullptr; fPhys = 0; fBytes = 0; fAllocationCookie = 0;
+        fRmHandle = nullptr; fKva = nullptr; fPhys = 0; fBytes = 0; fAllocationCookie = 0; fBar1Mapped = false; fSysmem = false;
     }
+    fNeedsPagein = false;
+    fBackingReleasedWired = false;
     releaseParked();
+    if (mapLock) IOLockUnlock(mapLock);
+    if (opLock) IOLockUnlock(opLock);
     IOAccelVidMemory::free();
 }
 
@@ -1505,6 +1995,10 @@ IOReturn NVDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *txn)
     unsigned srcFmt = NV_IOP_FMT_BGRA;   // the pixel layout of what is copied (nv_iop_pixel.h)
     NVResource *res = OSDynamicCast(NVResource, ro);
     NVVidMemory *vm = res ? nvres_vidmem(res) : nullptr;
+    if (!s && vm && vm->fNeedsPagein)
+        NVIOP_FAIL(kIOReturnNotReady, "plane resource %p: backing released, page-in pending", ro);
+    if (vm) nvVmObserve(vm, res, kNvUseDisplay, s ? (unsigned)s->getSurfaceID() : 0u);
+    if (!s && nvVmNeedsBar1Map(vm)) nvVmEnsureMapped(vm, "iop-resource");
     static SInt32 gIopK6Logs;
     if (gIopK6Logs < 6) {
         OSIncrementAtomic(&gIopK6Logs);
@@ -1672,10 +2166,181 @@ NVACCEL_CNT(nvaccel_vm_alloc_bytes,   gCntVmAllocBytes,   "bytes of VRAM granted
 NVACCEL_CNT(nvaccel_vm_dealloc,       gCntVmDealloc,      "NVVidMemory::deallocPhysical calls with a handle");
 NVACCEL_CNT(nvaccel_vm_dealloc_bytes, gCntVmDeallocBytes, "bytes of VRAM given back by NVVidMemory");
 NVACCEL_CNT(nvaccel_vm_refused,       gCntVmRefused,      "allocPhysical refused by the framebuffer");
+NVACCEL_CNT(nvaccel_vm_reg_used,      gNvVmRegLive,       "NVVidMemory registry slots in use (of 16384)");
+NVACCEL_CNT(nvaccel_vm_reg_dropped,   gNvVmRegDropped,    "NVVidMemory registrations dropped because the registry was full/unavailable");
 SYSCTL_INT(_debug, OID_AUTO, nvaccel_vm_sticky, CTLFLAG_RW | CTLFLAG_LOCKED, &gVmSticky, 0, "1 = a surface keeps its VRAM across the family's dealloc/alloc (the memory the plugin draws into)");
 NVACCEL_CNT(nvaccel_vm_parked,        gCntVmParked,       "VRAM kept when the family freed a surface's VRAM");
 NVACCEL_CNT(nvaccel_vm_unparked,      gCntVmUnparked,     "allocations answered with the surface's kept VRAM");
 NVACCEL_CNT(nvaccel_vm_park_released, gCntVmParkReleased, "kept VRAM released (resource freed or grown)");
+NVACCEL_CNT(nvaccel_vm_unmapped,      gCntVmUnmapped,      "live grants whose kernel BAR1 mapping was removed (handle/VRAM kept)");
+NVACCEL_CNT(nvaccel_vm_unmapped_bytes, gCntVmUnmappedBytes, "bytes of kernel BAR1 mappings removed from live grants");
+NVACCEL_CNT(nvaccel_vm_remapped,      gCntVmRemapped,      "kernel BAR1 mappings restored on demand");
+NVACCEL_CNT(nvaccel_vm_map_fail,      gCntVmMapFail,       "on-demand BAR1 map or grant unmap failures");
+NVACCEL_CNT(nvaccel_vm_unmap_idle_bytes, gLastIdleUnmapBytes, "bytes freed by the last idle lazy-BAR1 reclaim pass");
+NVACCEL_CNT(nvaccel_vm_released,       gCntVmReleased,     "idle surface backings released to NVRMFB");
+NVACCEL_CNT(nvaccel_vm_released_bytes, gCntVmReleasedBytes, "bytes of IDLE surface backing released");
+NVACCEL_CNT(nvaccel_vm_release_idle_bytes, gLastReleaseBytes, "bytes released by the last idle surface backing release pass");
+NVACCEL_CNT(nvaccel_vm_release_skipped_refs, gCntVmReleaseSkippedRefs, "idle backing candidates skipped because an RM client still holds a duplicate/reference");
+NVACCEL_CNT(nvaccel_vm_release_skipped_query, gCntVmReleaseSkippedQuery, "idle backing candidates skipped because the RM reference query failed");
+NVACCEL_CNT(nvaccel_vm_release_skipped_pending, gCntVmReleaseSkippedPending, "idle backing candidates skipped because a GPU/dirty/page-off mark is pending");
+NVACCEL_CNT(nvaccel_vm_release_skipped_legacy, gCntVmReleaseSkippedLegacy, "idle backing candidates skipped because legacy submitSwapCopy is scanning them out");
+NVACCEL_CNT(nvaccel_vm_release_skipped_mapped, gCntVmReleaseSkippedMapped, "idle backing candidates skipped because a GPU page-table mapping is active");
+NVACCEL_CNT(nvaccel_vm_release_skipped_busy, gCntVmReleaseSkippedBusy, "idle backing candidates skipped because the accelerator family lock was busy");
+NVACCEL_CNT(nvaccel_vm_release_fail,   gCntVmReleaseFail,   "idle backing releases refused by the framebuffer");
+NVACCEL_CNT(nvaccel_vm_pagein,         gCntVmPagein,       "released surface backings restored from IOSurface pages through the copy engine");
+NVACCEL_CNT(nvaccel_vm_pagein_bytes,   gCntVmPageinBytes,  "bytes restored from IOSurface pages into new VRAM backings");
+NVACCEL_CNT(nvaccel_vm_pagein_fail,    gCntVmPageinFail,   "page-in restores that failed (plugin keeps its private image + copies)");
+SYSCTL_INT(_debug, OID_AUTO, nvaccel_vm_lazy_bar1, CTLFLAG_RW | CTLFLAG_LOCKED, &gNvVmLazyBar1, 0,
+           "1 = when a new grant is refused, unmap idle surface BAR1 mappings and retry (default 0 = off)");
+NVACCEL_CNT(nvaccel_vm_sysmem,       gCntVmSysmem,      "NVVidMemory::allocPhysical grants backed by system memory (3C)");
+NVACCEL_CNT(nvaccel_vm_sysmem_bytes, gCntVmSysmemBytes, "bytes granted to NVVidMemory backed by system memory (3C, cumulative)");
+NVACCEL_CNT(nvaccel_sysmem_share_refused, gCntSysmemShareRefused, "surfvram shares refused for sysmem grants (plugin uses private image + copies)");
+SYSCTL_INT(_debug, OID_AUTO, nvaccel_vm_sysmem_fallback, CTLFLAG_RW | CTLFLAG_LOCKED, &gNvVmSysmemFallback, 0,
+           "Phase 3C: 0 = off (VIDMEM only), 1 = ask NVRMFB for system-memory backing after VIDMEM/lazy-reclaim failure, 2 = force system-memory backing for non-scanout grants (testing)");
+static int nvaccel_vm_unmap_idle_sysctl SYSCTL_HANDLER_ARGS
+{
+    int v = (int)gLastIdleUnmapCount;
+    int err = sysctl_handle_int(oidp, &v, 0, req);
+    if (err || req->newptr == 0) return err;
+    if (v <= 0) return 0;
+    if (!NVAccel::forDisplay()) return ENXIO;
+    nvVmReclaimIdleMappings(nullptr, "sysctl");
+    return 0;
+}
+SYSCTL_PROC(_debug, OID_AUTO, nvaccel_vm_unmap_idle, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0,
+            nvaccel_vm_unmap_idle_sysctl, "I",
+            "write 1 = unmap idle surface BAR1 mappings now (keeps handles/VRAM); read = grants unmapped by the last pass");
+SYSCTL_INT(_debug, OID_AUTO, nvaccel_vm_reclaim_backing, CTLFLAG_RW | CTLFLAG_LOCKED, &gNvVmReclaimBacking, 0,
+           "Phase 3B-2: 1 = when a new VIDMEM grant is refused, release idle surface backings (no RM refs/pending) and retry (default 0 = off)");
+SYSCTL_INT(_debug, OID_AUTO, nvaccel_vm_surface_lease, CTLFLAG_RW | CTLFLAG_LOCKED, &gNvVmSurfaceLease, 0,
+           "Phase 3C12: 1 = allow the Metal plugin to drop idle surface VRAM imports so idle backings can be released (default 1 = on; pressure-gated 75/60)");
+SYSCTL_INT(_debug, OID_AUTO, nvaccel_vm_auto_release, CTLFLAG_RW | CTLFLAG_LOCKED, &gNvVmAutoRelease, 0,
+           "P4: 1 = with surface_lease=1, release idle surface backings when NVRMFB VRAM pressure is above its high watermark (default 1 = on)")
+NVACCEL_CNT(nvaccel_vm_auto_release_passes, gCntVmAutoReleasePasses, "P4 auto release passes run while pressure was high");
+NVACCEL_CNT(nvaccel_vm_auto_release_state, gCntVmAutoReleaseState, "P4 auto release pressure hysteresis state (0 low, 1 high)");
+static int nvaccel_vm_release_idle_sysctl SYSCTL_HANDLER_ARGS
+{
+    int v = (int)gLastReleaseCount;
+    int err = sysctl_handle_int(oidp, &v, 0, req);
+    if (err || req->newptr == 0) return err;
+    if (v <= 0) return 0;
+    NVAccel *a = NVAccel::forDisplay();
+    if (!a) return ENXIO;
+    // No whole-pass family lock here: reclaim takes the family lock try-only per candidate (the lockless fKva readers
+    // still run under it, so query/release stays safe) and skips busy candidates instead of holding up display work.
+    nvVmReclaimIdleBackings(nullptr, "sysctl", false);
+    return 0;
+}
+SYSCTL_PROC(_debug, OID_AUTO, nvaccel_vm_release_idle, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0,
+            nvaccel_vm_release_idle_sysctl, "I",
+            "write 1 = release idle surface VRAM backings now (no RM refs or pending GPU/plugin work); read = backings released by the last pass");
+// Phase 3B attribution: one line per live BAR1 grant, sorted by size, and one per refused asker/size. Read-only; it
+// reports sizes, owners and timestamps only (no pointers, physical addresses or pixel memory). Nothing in the
+// allocation path reads these records.
+struct NVVmLiveSnap {
+    unsigned long long bytes, cookie, serial, allocAbs, lastAbs, use, dirty, pageoff, share;
+    unsigned int pid, surfaceID;
+    unsigned short resType, w, h;
+    unsigned char state, scanout, pluginWrote, bar1Mapped, sysmem;
+    char name[24];
+};
+static int nvaccel_vm_live_sysctl SYSCTL_HANDLER_ARGS
+{
+    const unsigned snapMax = 512;
+    const size_t cap = 96 * 1024;
+    char *buf = (char *)IOMalloc(cap);
+    struct NVVmLiveSnap *snaps = (struct NVVmLiveSnap *)IOMalloc(snapMax * sizeof *snaps);
+    struct NVVmRefuseStat *ref = (struct NVVmRefuseStat *)IOMalloc(kNvVmRefKinds * sizeof *ref);
+    if (!buf || !snaps || !ref) {
+        if (buf) IOFree(buf, cap);
+        if (snaps) IOFree(snaps, snapMax * sizeof *snaps);
+        if (ref) IOFree(ref, kNvVmRefKinds * sizeof *ref);
+        return ENOMEM;
+    }
+    unsigned n = 0, printed = 0, nref = 0, reg = 0, dropped = 0;
+    unsigned long long bytes = 0, mappedBytes = 0, unmappedBytes = 0, sysmemBytes = 0;
+    IOSimpleLock *l = nvVmRegLock();
+    if (l) IOSimpleLockLock(l);
+    for (unsigned i = 0; i < kNvVmReg; i++) {
+        NVVidMemory *vm = (NVVidMemory *)gNvVmReg[i];
+        if (!vm) continue;
+        const bool active = vm->fRmHandle != nullptr, parked = vm->fParkHandle != nullptr;
+        if (!active && !parked) continue;
+        n++;
+        const unsigned long long rowBytes = active ? vm->fBytes : vm->fParkBytes;
+        const bool rowSysmem = active ? vm->fSysmem : vm->fParkSysmem;
+        const bool rowMapped = !rowSysmem && (active ? vm->fBar1Mapped : vm->fParkMapped);
+        bytes += rowBytes;
+        if (rowSysmem) sysmemBytes += rowBytes;
+        else if (rowMapped) mappedBytes += rowBytes;
+        else unmappedBytes += rowBytes;
+        if (printed >= snapMax) continue;
+        struct NVVmLiveSnap *s = &snaps[printed++];
+        s->bytes = rowBytes;
+        s->cookie = vm->fAllocationCookie;
+        s->serial = vm->fGrantSerial;
+        s->allocAbs = vm->fAllocAbs; s->lastAbs = vm->fLastUseAbs;
+        s->use = vm->fUseCount; s->dirty = vm->fDirtyCount; s->pageoff = vm->fPageoffCount; s->share = vm->fShareCount;
+        s->pid = vm->fOwnerPid; s->surfaceID = vm->fSurfaceID;
+        s->resType = vm->fResType; s->w = vm->fResW; s->h = vm->fResH;
+        s->state = active ? 1 : 2; s->scanout = vm->fScanout ? 1 : 0; s->pluginWrote = vm->fPluginWrote;
+        s->bar1Mapped = rowMapped ? 1 : 0;
+        s->sysmem = rowSysmem ? 1 : 0;
+        for (unsigned k = 0; k < sizeof s->name; k++) s->name[k] = vm->fOwnerName[k];
+        s->name[sizeof s->name - 1] = 0;
+    }
+    reg = (unsigned)gNvVmRegLive; dropped = (unsigned)gNvVmRegDropped;
+    for (unsigned i = 0; i < kNvVmRefKinds; i++) if (gNvVmRefuse[i].count) ref[nref++] = gNvVmRefuse[i];
+    if (l) IOSimpleLockUnlock(l);
+    // biggest holder first; printed is small (hundreds) and this runs only when the dump is read
+    for (unsigned i = 1; i < printed; i++) {
+        struct NVVmLiveSnap key = snaps[i]; unsigned j = i;
+        while (j && snaps[j - 1].bytes < key.bytes) { snaps[j] = snaps[j - 1]; j--; }
+        snaps[j] = key;
+    }
+    for (unsigned i = 1; i < nref; i++) {
+        struct NVVmRefuseStat key = ref[i]; unsigned j = i;
+        while (j && ref[j - 1].count < key.count) { ref[j] = ref[j - 1]; j--; }
+        ref[j] = key;
+    }
+    const uint64_t now = mach_absolute_time();
+    size_t h = 0; int w; int err;
+    w = snprintf(buf, cap, "NVRM NVAccel VM grants: live=%u printed=%u bytes=%llu mapped_bytes=%llu unmapped_bytes=%llu sysmem_bytes=%llu registered=%u dropped=%u\n"
+                 "# serial state bytes pid name resType w x h surface cookie age_ms idle_ms uses dirty pageoff share scanout pluginWrote bar1Mapped sysmem\n",
+                 n, printed, bytes, mappedBytes, unmappedBytes, sysmemBytes, reg, dropped);
+    if (w > 0) h = (size_t)w < cap ? (size_t)w : cap - 1;
+    for (unsigned i = 0; i < printed && h + 320 < cap; i++) {
+        const struct NVVmLiveSnap *s = &snaps[i];
+        long long age = -1, idle = -1;
+        uint64_t ns = 0;
+        if (s->allocAbs && now >= s->allocAbs) { absolutetime_to_nanoseconds(now - s->allocAbs, &ns); age = (long long)(ns / 1000000); }
+        ns = 0;
+        if (s->lastAbs && now >= s->lastAbs) { absolutetime_to_nanoseconds(now - s->lastAbs, &ns); idle = (long long)(ns / 1000000); }
+        w = snprintf(buf + h, cap - h, "%llu %s %llu %u %s 0x%x %ux%u %u %llu %lld %lld %llu %llu %llu %llu %u %u %u %u\n",
+                     s->serial ? s->serial : s->cookie, s->state == 1 ? "active" : "parked", s->bytes, s->pid,
+                     s->name[0] ? s->name : "?", (unsigned)s->resType, (unsigned)s->w, (unsigned)s->h, s->surfaceID,
+                     s->cookie, age, idle, s->use, s->dirty, s->pageoff, s->share, (unsigned)s->scanout, (unsigned)s->pluginWrote,
+                     (unsigned)s->bar1Mapped, (unsigned)s->sysmem);
+        if (w > 0) h += (size_t)w < cap - h ? (size_t)w : cap - h - 1;
+    }
+    w = snprintf(buf + h, cap - h, "NVRM NVAccel VM refused requests by asker: rows=%u\n# pid name bytes count age_ms\n", nref);
+    if (w > 0) h += (size_t)w < cap - h ? (size_t)w : cap - h - 1;
+    for (unsigned i = 0; i < nref && h + 160 < cap; i++) {
+        long long age = -1; uint64_t ns = 0;
+        if (ref[i].lastAbs && now >= ref[i].lastAbs) { absolutetime_to_nanoseconds(now - ref[i].lastAbs, &ns); age = (long long)(ns / 1000000); }
+        w = snprintf(buf + h, cap - h, "%u %s %llu %llu %lld\n", ref[i].pid, ref[i].name[0] ? ref[i].name : "?", ref[i].bytes, ref[i].count, age);
+        if (w > 0) h += (size_t)w < cap - h ? (size_t)w : cap - h - 1;
+    }
+    if (h >= cap) h = cap - 1;
+    buf[h] = 0;
+    err = SYSCTL_OUT(req, buf, h + 1);
+    IOFree(snaps, snapMax * sizeof *snaps);
+    IOFree(ref, kNvVmRefKinds * sizeof *ref);
+    IOFree(buf, cap);
+    return err;
+}
+SYSCTL_PROC(_debug, OID_AUTO, nvaccel_vm_live, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, nvaccel_vm_live_sysctl, "A",
+            "live NVVidMemory grants by owner/size/age/last use (BAR1 mapped/unmapped/sysmem totals and rows) and refused requests by asker/size (read-only)");
 NVACCEL_CNT(nvaccel_res_new,          gCntResNew,         "NVResource objects created");
 NVACCEL_CNT(nvaccel_res_free,         gCntResFree,        "NVResource objects freed");
 NVACCEL_CNT(nvaccel_map_commit,       gCntMapCommit,      "GPU page-table commits (MAP_MEMORY_DMA ok)");
@@ -1869,9 +2534,34 @@ static void nvaccelInstallSysctl(void)
     sysctl_register_oid(&sysctl__debug_nvaccel_vm_alloc);       sysctl_register_oid(&sysctl__debug_nvaccel_vm_alloc_bytes);
     sysctl_register_oid(&sysctl__debug_nvaccel_vm_dealloc);     sysctl_register_oid(&sysctl__debug_nvaccel_vm_dealloc_bytes);
     sysctl_register_oid(&sysctl__debug_nvaccel_vm_refused);
+    sysctl_register_oid(&sysctl__debug_nvaccel_vm_reg_used);      sysctl_register_oid(&sysctl__debug_nvaccel_vm_reg_dropped);
     sysctl_register_oid(&sysctl__debug_nvaccel_vm_sticky);
     sysctl_register_oid(&sysctl__debug_nvaccel_vm_parked);      sysctl_register_oid(&sysctl__debug_nvaccel_vm_unparked);
     sysctl_register_oid(&sysctl__debug_nvaccel_vm_park_released);
+    sysctl_register_oid(&sysctl__debug_nvaccel_vm_unmapped);   sysctl_register_oid(&sysctl__debug_nvaccel_vm_unmapped_bytes);
+    sysctl_register_oid(&sysctl__debug_nvaccel_vm_remapped);   sysctl_register_oid(&sysctl__debug_nvaccel_vm_map_fail);
+    sysctl_register_oid(&sysctl__debug_nvaccel_vm_unmap_idle_bytes);
+    sysctl_register_oid(&sysctl__debug_nvaccel_vm_lazy_bar1);  sysctl_register_oid(&sysctl__debug_nvaccel_vm_unmap_idle);
+    sysctl_register_oid(&sysctl__debug_nvaccel_vm_reclaim_backing); sysctl_register_oid(&sysctl__debug_nvaccel_vm_release_idle);
+    sysctl_register_oid(&sysctl__debug_nvaccel_vm_surface_lease);
+    sysctl_register_oid(&sysctl__debug_nvaccel_vm_auto_release);
+    sysctl_register_oid(&sysctl__debug_nvaccel_vm_auto_release_passes);
+    sysctl_register_oid(&sysctl__debug_nvaccel_vm_auto_release_state);
+    sysctl_register_oid(&sysctl__debug_nvaccel_vm_released);      sysctl_register_oid(&sysctl__debug_nvaccel_vm_released_bytes);
+    sysctl_register_oid(&sysctl__debug_nvaccel_vm_release_idle_bytes);
+    sysctl_register_oid(&sysctl__debug_nvaccel_vm_release_skipped_refs);
+    sysctl_register_oid(&sysctl__debug_nvaccel_vm_release_skipped_query);
+    sysctl_register_oid(&sysctl__debug_nvaccel_vm_release_skipped_pending);
+    sysctl_register_oid(&sysctl__debug_nvaccel_vm_release_skipped_legacy);
+    sysctl_register_oid(&sysctl__debug_nvaccel_vm_release_skipped_mapped);
+    sysctl_register_oid(&sysctl__debug_nvaccel_vm_release_skipped_busy);
+    sysctl_register_oid(&sysctl__debug_nvaccel_vm_release_fail);
+    sysctl_register_oid(&sysctl__debug_nvaccel_vm_pagein);        sysctl_register_oid(&sysctl__debug_nvaccel_vm_pagein_bytes);
+    sysctl_register_oid(&sysctl__debug_nvaccel_vm_pagein_fail);
+    sysctl_register_oid(&sysctl__debug_nvaccel_vm_sysmem);    sysctl_register_oid(&sysctl__debug_nvaccel_vm_sysmem_bytes);
+    sysctl_register_oid(&sysctl__debug_nvaccel_vm_sysmem_fallback);
+    sysctl_register_oid(&sysctl__debug_nvaccel_sysmem_share_refused);
+    sysctl_register_oid(&sysctl__debug_nvaccel_vm_live);
     sysctl_register_oid(&sysctl__debug_nvaccel_res_new);        sysctl_register_oid(&sysctl__debug_nvaccel_res_free);
     sysctl_register_oid(&sysctl__debug_nvaccel_map_commit);     sysctl_register_oid(&sysctl__debug_nvaccel_map_release);
     sysctl_register_oid(&sysctl__debug_nvaccel_map_free);
@@ -2092,6 +2782,297 @@ static void nvSVForgetResource(NVResource *resource)
 static void    *gNVSVRoot;
 static unsigned gNVSVOk, gNVSVRefused;
 static inline void nvSVZero(void *p, unsigned long n) { volatile unsigned char *b = (volatile unsigned char *)p; while (n--) *b++ = 0; }
+// Phase 3D-lite idle reclaim: walk live NVVidMemory objects (serialized with free() by gNvVmOpLock) and unmap the BAR1
+// mappings of old surface grants. Eligibility is deliberately conservative: only resType 0xc0 surfaces with a known
+// surface id, non-scanout, mapped, not parked, unpinned by the aperture path, and idle at least 1 s. A pending surface
+// page-off/GPU mark is a pixel-residency flag (newest pixels are still in VRAM for page-off/display copy); it does not
+// own the kernel BAR1 mapping, so an idle pending surface is eligible too: the handle/cookie/VRAM and pending mark stay
+// intact, plugin/WindowServer/GPU paths use the stable handle, and CPU/display paths remap on demand. Running with
+// debug.nvaccelfb=4 (the aperture gate open) is fine: only resources whose addToAperture/getApertureMemoryDescriptor
+// handed the family a BAR1 address are pinned and skipped.
+static unsigned long long nvVmReclaimIdleMappings(NVVidMemory *except, const char *why)
+{
+    IOSimpleLock *regLock = nvVmRegLock();
+    if (!regLock) return 0;
+    IOLock *opLock = nvVmOpLock();
+    if (!opLock) return 0;
+    IOLockLock(opLock);
+    const uint64_t now = mach_absolute_time();
+    const unsigned long long idleNs = 1000ull * 1000000ull;
+    unsigned long long freedBytes = 0;
+    unsigned freedCount = 0, pendingEligible = 0;
+    for (unsigned i = 0; i < kNvVmReg; i++) {
+        IOSimpleLockLock(regLock);
+        NVVidMemory *vm = (NVVidMemory *)gNvVmReg[i];
+        IOSimpleLockUnlock(regLock);
+        if (!vm) continue;
+        if (vm != except && !vm->fScanout && !nvVmIsSysmem(vm) && vm->fRmHandle && !vm->fParkHandle && vm->fBar1Mapped && !vm->fPinned &&
+            vm->fResType == 0xc0 && vm->fSurfaceID != 0) {
+            bool idle = true;
+            if (vm->fLastUseAbs && now > vm->fLastUseAbs) {
+                uint64_t ns = 0;
+                absolutetime_to_nanoseconds(now - vm->fLastUseAbs, &ns);
+                idle = ns >= idleNs;
+            }
+            if (idle) {
+                if (nvSVPend(vm->fSurfaceID, 2, nullptr)) pendingEligible++;
+                const unsigned long long bytes = vm->fBytes;
+                if (nvVmUnmap(vm, why)) { freedCount++; freedBytes += bytes; }
+            }
+        }
+    }
+    IOLockUnlock(opLock);
+    gLastIdleUnmapBytes = (SInt64)freedBytes;
+    gLastIdleUnmapCount = (SInt32)freedCount;
+    if (freedCount) {
+        static unsigned nLog;
+        if (nLog++ < 8 || (nLog & 63) == 0)
+            ALOG("lazy bar1: unmapped %u idle surface grant(s), %llu bytes freed from BAR1 (%s); remapped %lld, map failures %lld; idle pending included %u",
+                 freedCount, freedBytes, why, (long long)gCntVmRemapped, (long long)gCntVmMapFail, pendingEligible);
+    } else if (why && why[0] == 's') {
+        ALOG("lazy bar1: manual pass freed 0 grants (aperture gate %d, scanned %u slots)", gNvAperture, (unsigned)kNvVmReg);
+    }
+    return freedBytes;
+}
+
+// Phase 3B-2: ask NVRM for the RM duplicate/reference counts of a live KAPI memory object. Only when both are 1
+// does the KAPI owner (NVAccel) hold the sole Memory object for the backing: any plugin/NVK import is a duplicate
+// Memory sharing the same descriptor (DupCount increments on NV04_DUP_OBJECT), so releasing with more references
+// would pull VMCA/incoherent backing out from under another client.
+static bool nvVmKapiQueryRefs(NVAccel *owner, const struct NVRMRmHandles *h, void *kapiMemory,
+                              unsigned int *dupCount, unsigned int *refCount)
+{
+    if (!owner || !h || !h->kapiDevice || !kapiMemory || !dupCount || !refCount) return false;
+    IOService *nvrm = nvAccelNVRM(owner);
+    if (!nvrm) return false;
+    struct NVRMKapiRefsRequest r;
+    nvSVZero(&r, sizeof r);
+    r.version = NVRM_KAPI_REF_ABI_VERSION;
+    r.kapiDevice = h->kapiDevice; r.kapiMemory = kapiMemory;
+    const OSSymbol *sym = OSSymbol::withCStringNoCopy(NVRM_KAPI_REF_FN);
+    if (!sym) return false;
+    const IOReturn ret = nvrm->callPlatformFunction(sym, false, &r, nullptr, nullptr, nullptr);
+    sym->release();
+    if (ret != kIOReturnSuccess || r.status != 0 || !r.allocated) return false;
+    *dupCount = r.dupCount; *refCount = r.refCount;
+    return true;
+}
+
+// Restore a released idle surface's pixels into its newly allocated backing through NVRM's copy engine. The
+// surface's pages are authoritative (the backing is only released when no dirty/GPU completion mark is pending),
+// so copying them into the new VRAM makes it safe even if the plugin's per-surface "VRAM current" tag still matches.
+// Called under the family and backing locks; any failure makes the share refuse so the plugin keeps its private image
+// and copies over the same pages.
+static bool nvVmPageinFromSurface(NVVidMemory *vm, IOSurface *surf, NVAccel *a, const struct NVRMRmHandles *h)
+{
+    if (!vm || !surf || !a || !h || !vm->fRmHandle || !vm->fBytes || !h->kapiDevice) return false;
+    IOMemoryDescriptor *md = surf->getMemoryDescriptor();
+    if (!md || md->prepare(kIODirectionNone) != kIOReturnSuccess) {
+        OSAddAtomic64(1, &gCntVmPageinFail);
+        static unsigned nPrep;
+        if (nPrep++ < 8 || (nPrep & 255) == 0)
+            ALOG("idle backing pagein: surface %u pages could not be wired (md %p) — plugin keeps private image + copies",
+                 _ZNK9IOSurface12getSurfaceIDEv((void *)surf), md);
+        return false;
+    }
+    bool ok = false;
+    unsigned long long len = md->getLength(), usec = 0;
+    if (len > vm->fBytes) len = vm->fBytes;
+    const unsigned long long pages = (len + 4095) >> 12;
+    unsigned long long *pa = (pages && len) ? (unsigned long long *)IOMalloc(pages * sizeof *pa) : nullptr;
+    if (pa) {
+        unsigned long long i = 0;
+        for (IOByteCount off = 0; i < pages; ) {
+            IOByteCount seglen = 0;
+            addr64_t phys = md->getPhysicalSegment(off, &seglen, kIOMemoryMapperNone);
+            if (!phys || !seglen) break;
+            for (IOByteCount k = 0; k < seglen && i < pages; k += 4096, off += 4096) pa[i++] = phys + k;
+        }
+        if (i == pages) {
+            struct NVRMSurfPagein q;
+            nvSVZero(&q, sizeof q);
+            q.version = NVRM_SS_RM_VERSION; q.status = NVRM_SS_OFF;
+            q.kapiDevice = h->kapiDevice; q.kapiMemory = vm->fRmHandle;
+            q.pages = pa; q.pageCount = pages; q.length = len;
+            IOService *nvrm = nvAccelNVRM(a);
+            const OSSymbol *sym = OSSymbol::withCStringNoCopy(NVRM_SS_FN_PAGEIN);
+            if (nvrm && sym) nvrm->callPlatformFunction(sym, false, &q, nullptr, nullptr, nullptr);
+            if (sym) sym->release();
+            ok = q.status == 0;
+            usec = q.usec;
+        }
+        IOFree(pa, pages * sizeof *pa);
+    }
+    md->complete(kIODirectionNone);
+    if (ok) {
+        vm->fNeedsPagein = false;
+        vm->fBackingReleasedWired = false;
+        OSAddAtomic64(1, &gCntVmPagein); OSAddAtomic64((SInt64)len, &gCntVmPageinBytes);
+        static unsigned nOk;
+        if (nOk++ < 8 || (nOk & 255) == 0)
+            ALOG("idle backing pagein: surface %u restored %llu bytes into VRAM through CE (%llu us; grants %lld, bytes %lld)",
+                 _ZNK9IOSurface12getSurfaceIDEv((void *)surf), len, usec, (long long)gCntVmPagein, (long long)gCntVmPageinBytes);
+        return true;
+    }
+    OSAddAtomic64(1, &gCntVmPageinFail);
+    static unsigned nFail;
+    if (nFail++ < 8 || (nFail & 255) == 0)
+        ALOG("idle backing pagein: surface %u FAILED for %llu bytes (%llu us) — plugin keeps private image + copies",
+             _ZNK9IOSurface12getSurfaceIDEv((void *)surf), len, usec);
+    return false;
+}
+
+// A backing is idle only after a known last use at least idleNs in the past; an unbacked/never-used VM is not eligible.
+static bool nvVmIdleFor(const NVVidMemory *vm, uint64_t now, unsigned long long idleNs)
+{
+    if (!vm->fLastUseAbs || now <= vm->fLastUseAbs) return false;
+    uint64_t ns = 0;
+    absolutetime_to_nanoseconds(now - vm->fLastUseAbs, &ns);
+    return ns >= idleNs;
+}
+static long long nvVmLegacyScanoutAgeMs(uint64_t now)
+{
+    const SInt64 abs = gLegacyScanoutAbs;
+    if (!abs || now <= (uint64_t)abs) return -1;
+    uint64_t ns = 0;
+    absolutetime_to_nanoseconds(now - (uint64_t)abs, &ns);
+    return (long long)(ns / 1000000);
+}
+
+// Phase 3B-2: release idle surface VRAM backings (default off; manual trigger and pressure retry). A candidate must
+// be a known 0xc0 surface, non-scanout, VIDMEM (not sysmem), mapped or unmapped, not pinned by the aperture path, not
+// parked, not already awaiting page-in, idle for at least 5 s, not currently scanned out by the legacy flip path, not
+// GPU-page-table mapped, and have neither a WindowServer GPU completion mark nor a plugin dirty/page-off mark pending.
+// NVRM's RM query must also report DupCount == 1 and RefCount == 1: no RM client (plugin/NVK/NVKMS) owns a duplicated
+// reference to the memory. The operation lock is held across the walk to keep registry pointers alive; the accelerator
+// family lock (which lockless fKva readers hold) is held by the caller when familyLocked is true (allocPhysical is
+// reached under it) and try-locked per candidate otherwise (the sysctl trigger), so a busy family never blocks the
+// whole pass and the family lock is not held across the scan or a busy candidate. Under the operation lock and
+// per-candidate map lock, releaseVram frees the KAPI memory through NVRMFB; the NVVidMemory/NVResource identity stays
+// alive, fields clear, and fNeedsPagein records that the IOSurface pages are authoritative until the next import copies
+// them back.
+static unsigned long long nvVmReclaimIdleBackings(NVVidMemory *except, const char *why, bool familyLocked)
+{
+    IOSimpleLock *regLock = nvVmRegLock();
+    IOLock *opLock = nvVmOpLock();
+    if (!regLock || !opLock) return 0;
+    if (gIopFlip || gNmHybrid) {
+        gLastReleaseCount = 0; gLastReleaseBytes = 0;
+        if (why && why[0] == 's') ALOG("idle backing: skipped (zero-copy flip %d or hybrid %d active)", gIopFlip, gNmHybrid);
+        return 0;
+    }
+    IOLock *mapLock = nvVmMapLock();
+    IOLockLock(opLock);
+    const uint64_t now = mach_absolute_time();
+    const unsigned long long idleNs = 5000ull * 1000000ull;
+    unsigned long long freedBytes = 0;
+    unsigned freedCount = 0, skippedRefs = 0, skippedQuery = 0, skippedPending = 0, skippedLegacy = 0, skippedMapped = 0, skippedBusy = 0, failed = 0;
+    for (unsigned i = 0; i < kNvVmReg; i++) {
+        IOSimpleLockLock(regLock);
+        NVVidMemory *vm = (NVVidMemory *)gNvVmReg[i];
+        IOSimpleLockUnlock(regLock);
+        if (!vm || vm == except || vm->fScanout || nvVmIsSysmem(vm) || !vm->fRmHandle || vm->fParkHandle ||
+            vm->fPinned || vm->fNeedsPagein || vm->fResType != 0xc0 || !vm->fSurfaceID) continue;
+        if (!nvVmIdleFor(vm, now, idleNs)) continue;
+        if (nvVmLegacyScanoutGet() == vm) {
+            OSAddAtomic64(1, &gCntVmReleaseSkippedLegacy); skippedLegacy++; continue;
+        }
+        if (vm->fGpuVaMaps) {
+            OSAddAtomic64(1, &gCntVmReleaseSkippedMapped); skippedMapped++; continue;
+        }
+        if (nvSVPend(vm->fSurfaceID, 2, nullptr) || nvSurfIsPending(vm->fSurfaceID)) {
+            OSAddAtomic64(1, &gCntVmReleaseSkippedPending); skippedPending++; continue;
+        }
+        NVAccel *owner = NVAccel::resolve(vm->fAccel);
+        if (!owner) continue;
+        // Callers that already hold the family lock (pressure reclaim from wire/allocPhysical) keep it; the manual
+        // sysctl does not hold it across the whole pass, so take it try-only per candidate. Try-lock never blocks, so
+        // holding opLock while acquiring family cannot deadlock with family->op callers (share/wire); a busy candidate
+        // is simply skipped and counted.
+        if (!familyLocked && !nvFamLock(owner, true)) {
+            OSAddAtomic64(1, &gCntVmReleaseSkippedBusy);
+            skippedBusy++;
+            continue;
+        }
+        struct NvReclaimCandUnlock {
+            IOLock *map; NVAccel *fam;
+            ~NvReclaimCandUnlock() { if (map) IOLockUnlock(map); if (fam) nvFamUnlock(fam); }
+        } candUnlock{nullptr, familyLocked ? nullptr : owner};
+        struct NVRMRmHandles h;
+        if (!nvAccelRmHandles(owner, &h)) continue;
+        if (mapLock) { IOLockLock(mapLock); candUnlock.map = mapLock; }
+        bool ok = vm->fRmHandle && !vm->fScanout && !nvVmIsSysmem(vm) && !vm->fParkHandle && !vm->fPinned &&
+                  !vm->fNeedsPagein && vm->fResType == 0xc0 && vm->fSurfaceID != 0 && vm->fGpuVaMaps == 0 &&
+                  nvVmLegacyScanoutGet() != vm && nvVmIdleFor(vm, now, idleNs);
+        if (ok && (nvSVPend(vm->fSurfaceID, 2, nullptr) || nvSurfIsPending(vm->fSurfaceID))) {
+            OSAddAtomic64(1, &gCntVmReleaseSkippedPending); skippedPending++; ok = false;
+        }
+        if (ok && nvVmLegacyScanoutGet() == vm) {
+            OSAddAtomic64(1, &gCntVmReleaseSkippedLegacy); skippedLegacy++; ok = false;
+        }
+        if (ok && vm->fGpuVaMaps) {
+            OSAddAtomic64(1, &gCntVmReleaseSkippedMapped); skippedMapped++; ok = false;
+        }
+        if (!ok) continue;
+        void *const handle = vm->fRmHandle;
+        unsigned int dupCount = 0, refCount = 0;
+        const bool queryOk = nvVmKapiQueryRefs(owner, &h, handle, &dupCount, &refCount);
+        if (!queryOk) {
+            OSAddAtomic64(1, &gCntVmReleaseSkippedQuery); skippedQuery++;
+            static unsigned nQuery;
+            if (nQuery++ < 8 || (nQuery & 255) == 0)
+                ALOG("idle backing: RM ref query FAILED for surface %u (%s) %llu bytes handle %p (query skips %u)",
+                     vm->fSurfaceID, why ? why : "?", vm->fBytes, handle, skippedQuery);
+            continue;
+        }
+        if (dupCount != 1 || refCount != 1) {
+            OSAddAtomic64(1, &gCntVmReleaseSkippedRefs);
+            skippedRefs++;
+            static unsigned nRefLog;
+            if (nRefLog++ < 8 || (nRefLog & 255) == 0)
+                ALOG("idle backing: skipped surface %u (%s) %llu bytes: RM dup=%u refs=%u (need 1/1; ref skips %u)",
+                     vm->fSurfaceID, why ? why : "?", vm->fBytes, dupCount, refCount, skippedRefs);
+            continue;
+        }
+        // Re-check after the RM query (the query drops the RM lock before returning): the surface may have become active
+        // or pending, or the handle may have changed, while NVRM inspected it.
+        bool still = vm->fRmHandle == handle && !vm->fScanout && !nvVmIsSysmem(vm) && !vm->fParkHandle &&
+                     !vm->fPinned && !vm->fNeedsPagein && vm->fResType == 0xc0 && vm->fSurfaceID != 0 &&
+                     vm->fGpuVaMaps == 0 && nvVmLegacyScanoutGet() != vm && nvVmIdleFor(vm, now, idleNs);
+        if (still && (nvSVPend(vm->fSurfaceID, 2, nullptr) || nvSurfIsPending(vm->fSurfaceID))) {
+            OSAddAtomic64(1, &gCntVmReleaseSkippedPending); skippedPending++; still = false;
+        }
+        if (!still) continue;
+        void *const kva = vm->fKva;
+        const unsigned long long bytes = vm->fBytes, cookie = vm->fAllocationCookie;
+        const unsigned int sid = vm->fSurfaceID;
+        const bool released = vm->releaseVram(handle, kva, bytes, cookie);
+        if (released) {
+            vm->fRmHandle = nullptr; vm->fKva = nullptr; vm->fPhys = 0; vm->fBytes = 0;
+            vm->fAllocationCookie = 0; vm->fBar1Mapped = false; vm->fSysmem = false; vm->fNeedsPagein = true;
+            vm->fBackingReleasedWired = true;
+            *(volatile unsigned long long *)((unsigned char *)vm + kNvVidMemPhysOff) = 0;
+            freedCount++; freedBytes += bytes;
+            OSAddAtomic64(1, &gCntVmReleased); OSAddAtomic64((SInt64)bytes, &gCntVmReleasedBytes);
+            if (freedCount <= 8 || (freedCount & 63) == 0)
+                ALOG("idle backing: released surface %u (%s) %llu bytes from VM %p (dup=%u refs=%u; page-in on next import)",
+                     sid, why ? why : "?", bytes, vm, dupCount, refCount);
+        } else {
+            failed++; OSAddAtomic64(1, &gCntVmReleaseFail);
+            static unsigned nFail;
+            if (nFail++ < 8 || (nFail & 255) == 0)
+                ALOG("idle backing: release FAILED for surface %u (%s) %llu bytes handle %p (%u failures)",
+                     sid, why ? why : "?", bytes, handle, nFail);
+        }
+    }
+    IOLockUnlock(opLock);
+    gLastReleaseCount = (SInt32)freedCount; gLastReleaseBytes = (SInt64)freedBytes;
+    if (freedCount || failed || skippedRefs || skippedQuery || skippedLegacy || skippedMapped || skippedBusy || (why && why[0] == 's'))
+        ALOG("idle backing: released %u idle surface backing(s), %llu bytes (%s); skipped %u with RM refs, %u RM query failed, %u pending, %u legacy scanout (age %lld ms), %u GPU-mapped, %u family busy, %u failed; page-in restores on demand",
+             freedCount, freedBytes, why ? why : "?", skippedRefs, skippedQuery, skippedPending, skippedLegacy,
+             nvVmLegacyScanoutAgeMs(now), skippedMapped, skippedBusy, failed);
+    return freedBytes;
+}
 
 static unsigned gNVSVDirty, gNVSVDirtyRefused, gNVSVPageoff, gNVSVPageoffFail;
 // sysctl debug.nvaccel_svdiag=N logs the next N surface dirty marks and page-offs (surface, result, path); 0 = off
@@ -2119,13 +3100,18 @@ static unsigned nvAccelSurfDirty(void *cache, NVResource *res, unsigned plane)
 static bool nvAccelRestoreParkedForDirty(NVResource *res, NVVidMemory *vm, unsigned plane)
 {
     if (!res || !vm || vm->fRmHandle || !vm->fParkHandle) return true;
+    if (vm->fNeedsPagein) return false;   // the pages stay authoritative until the share path page-ins a new backing
     const volatile unsigned char *r = (const volatile unsigned char *)res;
     const unsigned flags = *(const volatile unsigned *)(r + kNvResFlags);
     const volatile unsigned short *valid = *(unsigned short *volatile const *)(r + kNvResValid);
     const unsigned long long want = *(const volatile unsigned long long *)((const unsigned char *)vm + 0x40);
     if (vm->fScanout || r[kNvResType] != 0xc0 || (flags & 0x8000) || !valid || plane > 15 ||
-        !want || vm->fParkBytes < want || !vm->fParkPhys || !vm->fParkKva)
+        !want || vm->fParkBytes < want)
         return true;  // Preserve the original refusal and CPU-copy fallback.
+    const bool wasMapped = vm->fParkMapped || (vm->fParkKva != nullptr && vm->fParkPhys != 0);
+    const bool wasSysmem = vm->fParkSysmem;
+    if (wasMapped && (!vm->fParkPhys || !vm->fParkKva)) return true;
+    if (wasSysmem && (!vm->fParkKva || vm->fParkPhys)) return true;
     void *const handle = vm->fParkHandle;
     void *const mapping = vm->fParkKva;
     const unsigned long long bytes = vm->fParkBytes, phys = vm->fParkPhys, cookie = vm->fParkCookie;
@@ -2133,8 +3119,25 @@ static bool nvAccelRestoreParkedForDirty(NVResource *res, NVVidMemory *vm, unsig
     // it does not page CPU pixels in. The size check above selects allocPhysical's
     // retained-allocation branch, which moves the existing backing without copying.
     _ZN16IOAccelVidMemory4wireEv(vm);
-    return vm->fRmHandle == handle && vm->fKva == mapping && vm->fPhys == phys &&
-        vm->fBytes == bytes && vm->fAllocationCookie == cookie && !vm->fParkHandle;
+    if (vm->fRmHandle != handle || vm->fBytes != bytes || vm->fAllocationCookie != cookie || vm->fParkHandle) return false;
+    if (wasSysmem) return vm->fSysmem && !vm->fBar1Mapped && vm->fKva == mapping && !vm->fPhys;
+    if (wasMapped) return vm->fBar1Mapped && vm->fKva == mapping && vm->fPhys == phys;
+    return !vm->fBar1Mapped && !vm->fKva && !vm->fPhys;
+}
+// Restore backing for a non-scanout VM whose fRmHandle is null before the share/page-in path. IOAccelVidMemory::wire
+// is required only when the family unwired the object (never wired, or unwired into a park): wire allocates through
+// allocPhysical and then calls vidmem_wired -> IOAccelVidMemoryList::addMemory. A VM whose backing was released by
+// idle reclaim while the family still holds it wired is ALREADY in that list; calling wire again would addMemory an
+// already-linked node and corrupt/dangle the list (the shutdown unwireAllVidMemory UAF). Restore its backing directly
+// through allocPhysical, keeping the existing family wire/list state; a later real family unwire clears the flag.
+static void nvVmRestoreBacking(NVVidMemory *vm)
+{
+    if (!vm || vm->fRmHandle || vm->fScanout) return;
+    if (vm->fBackingReleasedWired) {
+        if (vm->allocPhysical()) vm->fBackingReleasedWired = false;
+        return;
+    }
+    _ZN16IOAccelVidMemory4wireEv(vm);
 }
 // The marks arrive through NVK's surface escape (NVRM_ESC_SURF_DIRTY with plane NVRM_SS_PLANE_GPU_MARK | pending): the
 // WindowServer sandbox denies sysctl writes. Only WindowServer's own marks are taken, so no other process can hold a swap.
@@ -2182,8 +3185,11 @@ static IOReturn nvAccelSurfVram(NVAccel *owner, struct NVRMSurfShareEsc *p, task
     NVResource *res = OSDynamicCast(NVResource, ctx);
     NVVidMemory *vm = res ? nvres_vidmem(res) : nullptr;
     if (cmd == NVRM_ESC_SURF_DIRTY) {
+        // Restore a parked backing without our locks (wire -> allocPhysical may itself reclaim another idle backing).
         const bool sameBacking = nvAccelRestoreParkedForDirty(res, vm, p->plane);
-        p->status = (sameBacking && cache && res && vm && vm->fRmHandle)
+        NvVmOpMapGuard vmLocks;   // family -> op -> map: serialize against idle backing release/page-in
+        nvVmObserve(vm, res, kNvUseDirty, p->surfaceID);   // after restore: a restore's allocPhysical resets the counters
+        p->status = (sameBacking && cache && res && vm && vm->fRmHandle && !vm->fNeedsPagein)
             ? nvAccelSurfDirty(cache, res, p->plane) : NVRM_SS_NO_CACHE;
         if (p->status == 0) gNVSVDirty++; else gNVSVDirtyRefused++;
         if (nvSVDiag()) ALOG("SVDIAG dirty surface %u plane %u -> %#x (cache %d res %d vm %d)", p->surfaceID, p->plane, p->status,
@@ -2191,15 +3197,46 @@ static IOReturn nvAccelSurfVram(NVAccel *owner, struct NVRMSurfShareEsc *p, task
         if (gNVSVDirty + gNVSVDirtyRefused <= 6 || ((gNVSVDirty + gNVSVDirtyRefused) & 4095) == 0)
             ALOG("surfvram dirty: surface %u plane %u type 0x%x -> %#x (dirty %u, refused %u)", p->surfaceID, p->plane,
                  res ? (unsigned)((volatile unsigned char *)res)[kNvResType] : 0u, p->status, gNVSVDirty, gNVSVDirtyRefused);
+        vmLocks.unlock();
         if (cache) ((OSObject *)cache)->release();
         nvFamUnlock(a);
         ((OSObject *)surf)->release();
         return kIOReturnSuccess;
     }
-    if (vm && !vm->fRmHandle && !vm->fScanout) _ZN16IOAccelVidMemory4wireEv(vm);
+    // Wire without the backing locks (wire -> allocPhysical may call idle reclaim), then serialize with idle release
+    // under family -> op -> map. If idle release raced the first restore, retry once with the locks dropped.
+    if (vm && !vm->fRmHandle && !vm->fScanout) nvVmRestoreBacking(vm);
+    NvVmOpMapGuard vmLocks;   // family -> op -> map: serialize backing release/page-in against this escape
+    if (vm && !vm->fRmHandle && !vm->fScanout) {
+        vmLocks.unlock();
+        nvVmRestoreBacking(vm);
+        vmLocks.lock();
+    }
+    // A released idle backing is restored before any share/grant. The pages are authoritative; page-in copies them
+    // into the new VRAM through the CE (no BAR1 mapping). If it fails, refuse the share so the plugin uses its
+    // private image + copies over those same pages.
+    bool pageinFailed = false;
+    if (vm && vm->fNeedsPagein && vm->fRmHandle && !nvVmIsSysmem(vm)) {
+        if (!nvVmPageinFromSurface(vm, (IOSurface *)surf, a, &h)) pageinFailed = true;
+    }
+    // after wire: wiring allocates a new backing and nvVmGranted resets the counters, so counting the share before wire
+    // lost it and made a freshly imported surface look unused
+    nvVmObserve(vm, res, kNvUseShare, p->surfaceID);
     if (!cache || !res) p->status = NVRM_SS_NO_CACHE;
     else if (!vm || !vm->fRmHandle || !vm->fBytes) p->status = NVRM_SS_NO_VRAM;
+    else if (nvVmIsSysmem(vm)) {
+        // Phase 3C: never share a system-memory grant's RM handle. NVK imports surface handles as VRAM/GART (cache
+        // snoop disabled, direct-map/device-local semantics); importing an NV01_MEMORY_SYSTEM handle that way corrupted
+        // ordinary window surfaces (forced-mode test: Terminal/OpenCode garbling). Refusing the share makes the plugin
+        // fall back to its private image + copies over the IOSurface pages, which every client already implements.
+        p->status = NVRM_SS_NO_VRAM;
+        const SInt64 n = OSAddAtomic64(1, &gCntSysmemShareRefused) + 1;
+        if (n <= 8 || (n & 1023) == 0)
+            ALOG("surfvram: surface %u plane %u sysmem backing (%llu B) -> share refused, plugin private image + copies (#%lld)",
+                 p->surfaceID, p->plane, (unsigned long long)vm->fBytes, (long long)n);
+    }
     else if (p->size > vm->fBytes) p->status = NVRM_SS_TOO_SMALL;
+    else if (pageinFailed) p->status = NVRM_SS_NO_VRAM;
     else {
         struct NVRMSurfShareRm g; nvSVZero(&g, sizeof g);
         g.version = NVRM_SS_RM_VERSION; g.op = NVRM_SS_RM_SHARE_KAPI;
@@ -2214,6 +3251,7 @@ static IOReturn nvAccelSurfVram(NVAccel *owner, struct NVRMSurfShareEsc *p, task
     if (gNVSVOk + gNVSVRefused <= 8 || ((gNVSVOk + gNVSVRefused) & 1023) == 0)
         ALOG("surfvram: surface %u plane %u -> cache %p res %p vidmem %p (%llu B) -> client %#x mem %#x status %#x (ok %u, refused %u)",
              p->surfaceID, p->plane, cache, res, vm, vm ? vm->fBytes : 0ull, p->hSrcClient, p->hSrcMemory, p->status, gNVSVOk, gNVSVRefused);
+    vmLocks.unlock();
     if (cache) ((OSObject *)cache)->release();
     nvFamUnlock(a);
     ((OSObject *)surf)->release();
@@ -2270,10 +3308,29 @@ void NVResource::pageoff(IOAccelEvent *ev, bool a1, bool *out, unsigned long lon
         ALOG("SVDIAG pageoff surface %u type 0x%x vm %d rm %d scanout %d valid0 %#x valid6 %#x", surf ? _ZNK9IOSurface12getSurfaceIDEv(surf) : 0u,
              (unsigned)r[kNvResType], vm ? 1 : 0, (vm && vm->fRmHandle) ? 1 : 0, vm ? (int)vm->fScanout : -1, vd ? vd[0] : 0xffff, vd ? vd[6] : 0xffff);
     }
-    if (!surf || !vm || !vm->fRmHandle || vm->fScanout || !vm->fBytes || !nvAccelRmHandles(fAccel, &h)) {
+    if (!surf || !vm || vm->fScanout) {
         NV_FAM_PAGEOFF(ev, a1, out, a3);
         return;
     }
+    // Phase 3B-2: the backing was released while idle. The surface pages are authoritative and no client can have
+    // written the unbacked VM; a page-off is already complete. Keep the family's valid/system-current state.
+    if (vm->fNeedsPagein) {
+        if (out) *out = true;
+        nvSVPend(_ZNK9IOSurface12getSurfaceIDEv(surf), 0);
+        volatile unsigned short *valid = *(unsigned short *volatile *)(r + kNvResValid);
+        if (valid) valid[0] |= 1;
+        gNVSVPageoff++;
+        return;
+    }
+    if (!vm->fRmHandle || !vm->fBytes || !nvAccelRmHandles(fAccel, &h)) {
+        NV_FAM_PAGEOFF(ev, a1, out, a3);
+        return;
+    }
+    nvVmObserve(vm, this, kNvUsePageoff, _ZNK9IOSurface12getSurfaceIDEv(surf));
+    // Phase 3C: sysmem grants are never shared with the plugin/NVK (nvAccelSurfVram refuses the share), so no client or
+    // GPU writes the RM system-memory object: every client renders into its private image and exchanges through the
+    // IOSurface's pages. A page-off must not copy the unused kva over those pages; the surface copy is already current.
+    if (nvVmIsSysmem(vm)) { if (out) *out = true; return; }
     // a CPU lock that arrives while WindowServer's GPU is still writing this surface waits for that write first, as a
     // normal IOSurfaceLock does on Apple's drivers (the commit marked it pending; see nvmtl_ws_mark_pending)
     // While the accelerator lock is free (the unlocked wait below) another thread may drop the last reference to this
@@ -2301,6 +3358,23 @@ void NVResource::pageoff(IOAccelEvent *ev, bool a1, bool *out, unsigned long lon
             if (gPoUnlocked && a && nvSurfIsPending(sid)) OSAddAtomic64(1, &gCntPoNotOwner);
             nvSurfWaitReady(sid);
         }
+    }
+    IOLock *mapLock = nvVmMapLock();
+    if (mapLock) IOLockLock(mapLock);
+    struct NvPageoffUnlock { IOLock *l; ~NvPageoffUnlock() { if (l) IOLockUnlock(l); } } poUnlock{mapLock};
+    // Re-check under the backing lock: idle reclaim serializes against page-off here, and a release that raced with
+    // the wait above left the pages authoritative (no copy of zeroed/new VRAM over them).
+    if (vm->fNeedsPagein) {
+        if (out) *out = true;
+        nvSVPend(_ZNK9IOSurface12getSurfaceIDEv(surf), 0);
+        volatile unsigned short *valid = *(unsigned short *volatile *)(r + kNvResValid);
+        if (valid) valid[0] |= 1;
+        gNVSVPageoff++;
+        return;
+    }
+    if (!vm->fRmHandle || vm->fScanout || !vm->fBytes) {
+        NV_FAM_PAGEOFF(ev, a1, out, a3);
+        return;
     }
     IOMemoryDescriptor *md = (IOMemoryDescriptor *)_ZNK9IOSurface19getMemoryDescriptorEv(surf);
     if (!md || md->prepare(kIODirectionNone) != kIOReturnSuccess) {
@@ -2398,7 +3472,7 @@ static bool nvAccelIopCacheGet(IOSurface *s, NVResource **res, NVVidMemory **vm,
     IOSimpleLockLock(gIopFlipCacheLock);
     for (unsigned i = 0; i < 8; i++) if (gIopFlipCache[i].s == s) {
         NVVidMemory *v = gIopFlipCache[i].vm;
-        if (v && v->fRmHandle == gIopFlipCache[i].kmem && v->fBytes == gIopFlipCache[i].bytes) {
+        if (v && !v->fNeedsPagein && v->fRmHandle == gIopFlipCache[i].kmem && v->fBytes == gIopFlipCache[i].bytes) {
             *res = gIopFlipCache[i].res; *vm = v; *kmem = gIopFlipCache[i].kmem; *bytes = gIopFlipCache[i].bytes;
             gIopFlipCache[i].use = ++gIopFlipCacheTick; hit = true;
         }
@@ -2490,6 +3564,7 @@ static void nvAccelIopAsyncRun(void *p0, void *)
         gIopAsyncRefuseRun = 0;
         if (gIopFlipPrev[head]) ((OSObject *)gIopFlipPrev[head])->release();
         gIopFlipPrev[head] = gIopFlipFront[head]; gIopFlipFront[head] = s; gIopFlipped[head] = true;
+        nvVmLegacyScanoutClear(nullptr);
         const SInt64 n = OSAddAtomic64(1, &gCntIopFlip); OSAddAtomic64(1, &gCntIopAsync);
         if (n < 4 || n == 600 || (n & 0xffff) == 0)
             ALOG("iop: ASYNC swap #%lld head %u: surface 0x%x %ux%u pitch %u scanned out of its own VRAM (flipResult %d)",
@@ -2584,7 +3659,7 @@ static bool nvAccelIopFlip(IOService *fb, unsigned head, IOSurface *s, void *pip
         OSObject *ctx = cache ? *(OSObject *volatile *)((unsigned char *)cache + 0x20) : nullptr;
         res = OSDynamicCast(NVResource, ctx);
         vm = res ? nvres_vidmem(res) : nullptr;
-        kmem = (vm && vm->fRmHandle && vm->fBytes && !vm->fScanout) ? vm->fRmHandle : nullptr;
+        kmem = (vm && !nvVmIsSysmem(vm) && !vm->fNeedsPagein && vm->fRmHandle && vm->fBytes && !vm->fScanout) ? vm->fRmHandle : nullptr;
         bytes = vm ? vm->fBytes : 0;
         if (cache) ((OSObject *)cache)->release();
         nvFamUnlock(a);
@@ -2593,7 +3668,7 @@ static bool nvAccelIopFlip(IOService *fb, unsigned head, IOSurface *s, void *pip
     }
     volatile unsigned short *valid = res ? *(unsigned short *volatile *)((volatile unsigned char *)res + kNvResValid) : nullptr;
     const bool vramNewest = valid && (valid[6] & 1u);
-    if (!kmem) return nvAccelIopFlipNo(4);
+    if (!kmem || nvVmIsSysmem(vm) || vm->fNeedsPagein) return nvAccelIopFlipNo(4);
     if (!vramNewest) return nvAccelIopFlipNo(5);
     // Checked against the allocation this flip submits (vm, resolved above and cached), not re-resolved from the
     // resource: this runs outside the family lock, and the record must describe the VRAM that is about to be scanned.
@@ -2623,6 +3698,7 @@ static bool nvAccelIopFlip(IOService *fb, unsigned head, IOSurface *s, void *pip
     ((OSObject *)s)->retain();
     if (gIopFlipPrev[head]) ((OSObject *)gIopFlipPrev[head])->release();
     gIopFlipPrev[head] = gIopFlipFront[head]; gIopFlipFront[head] = s; gIopFlipped[head] = true;
+    nvVmLegacyScanoutClear(nullptr);
     const SInt64 n = OSAddAtomic64(1, &gCntIopFlip);
     if (n < 4 || n == 600 || (n & 0xffff) == 0)
         ALOG("iop: zero-copy swap #%lld head %u: surface 0x%x %llux%llu pitch %llu scanned out of its own VRAM (flipResult %d)",
@@ -2664,6 +3740,7 @@ static void nvAccelIopHome(IOService *fb, unsigned head)
     // next copied frame tries again. Clearing the flag here left every later copy offscreen behind that flip.
     if (rr == kIOReturnBusy) return;
     if (rr != kIOReturnSuccess && gIopFlipLogs < 8) { gIopFlipLogs++; ALOG("iop: HOME flip refused (0x%x) head %u", (unsigned)rr, head); }
+    if (rr == kIOReturnSuccess) nvVmLegacyScanoutClear(nullptr);
     gIopFlipped[head] = false;
 }
 static void nvAccelSurfScanoutSync(IOSurface *s)
@@ -2807,7 +3884,7 @@ static int hyDmaLockLookup(void *c)
     struct NVRMVramRequest sq; nvSVZero(&sq, sizeof sq); sq.version = NVRM_VRAM_ABI_VERSION;
     const IOReturn sr = x->accel->askFramebufferForScanout(&sq, x->fb);
     // the copy is of what is still only in the GPU's memory; nvSVPend was true when the frame was chosen
-    const int why = (x->vm && x->vm->fRmHandle && !x->vm->fScanout && sr == kIOReturnSuccess && nvAccelRmHandles(x->pipe->fAccel, &x->h))
+    const int why = (x->vm && !x->vm->fNeedsPagein && x->vm->fRmHandle && !x->vm->fScanout && sr == kIOReturnSuccess && nvAccelRmHandles(x->pipe->fAccel, &x->h))
         ? nmh_dma_eligible(gNmHybrid, 1, x->s->getPixelFormat(), (unsigned)x->s->getWidth(), (unsigned)x->s->getHeight(), (unsigned)x->s->getBytesPerRow(),
                            sq.width, sq.height, sq.pitch, x->vm->fBytes, (unsigned long long)sq.pitch * sq.height)
         : NMH_E_NOTVRAM;
@@ -2958,6 +4035,7 @@ static bool nvAccelP2pAllowed(IOService *fb, unsigned head, unsigned long long f
 static bool nvAccelHybridImport(IOService *fb, unsigned head, IOSurface *s, NVVidMemory *vram)
 {
     if (!fb || !s || head >= kNvMaxFB || fb->metaCast("NVRMNVDAFramebuffer")) return false;
+    if (vram && vram->fNeedsPagein) return false;   // let the caller copy the authoritative surface pages instead
     const OSSymbol *sym = OSSymbol::withCStringNoCopy(NMH_FN_IMPORT);
     if (!sym) return false;
     struct Guard { const OSSymbol *s; ~Guard() { s->release(); } } guard = { sym };
@@ -2976,9 +4054,10 @@ static bool nvAccelHybridImport(IOService *fb, unsigned head, IOSurface *s, NVVi
     // the surface's pixels must be final: the GPU done with them, and in system memory where the other GPU reads them
     nvSurfWaitReady(id);
     const unsigned long long len = (unsigned long long)q.pitch * q.height;
+    if (nvVmNeedsBar1Map(vram)) nvVmEnsureMapped(vram, "hybrid");
     // zero copy: the frame stays in the NVIDIA GPU's memory and the table entries point at its BAR1 window. The GPU's memory is the newest
     // copy, so there is nothing to page out or flush; a frame that does not fit the window or sits off a page boundary takes the paths below.
-    const bool p2p = vram && vram->fPhys && !(vram->fPhys & 4095ull) && len <= vram->fBytes && nvAccelP2pAllowed(fb, head, len);
+    const bool p2p = vram && !nvVmIsSysmem(vram) && vram->fPhys && !(vram->fPhys & 4095ull) && len <= vram->fBytes && nvAccelP2pAllowed(fb, head, len);
     if (!p2p && !nvAccelSurfCopyReady(s, head)) return true;       // keep the previous picture, as the copy path does
     IOMemoryDescriptor *md = p2p ? nullptr : s->getMemoryDescriptor();
     if (!p2p && (!md || md->getLength() < len)) HYFAIL(NMH_E_PAGES);
@@ -3060,8 +4139,19 @@ static void nvAccelGpuVaFree(IOAccelMemoryMap *map)
 
 bool NVMemoryMap::commitIntoGPUPageTable()
 {
+    // Serialize with idle backing release (opLock -> mapLock): MAP_MEMORY_DMA does not bump RM DupCount/RefCount, so
+    // the map lock makes the fGpuVaMaps increment and the fNeedsPagein/handle check atomic with reclaim's checks even
+    // if a caller is not inside the accelerator family lock.
+    IOLock *mapLock = nvVmMapLock();
+    if (mapLock) IOLockLock(mapLock);
+    struct NvGpuMapUnlock { IOLock *l; ~NvGpuMapUnlock() { if (l) IOLockUnlock(l); } } unlock{mapLock};
     if (fMapped) return true;
     NVVidMemory *vm = OSDynamicCast(NVVidMemory, fMem);
+    if (vm && vm->fNeedsPagein) {
+        if (fCommits < 8) { fCommits++;
+            ALOG("MM commit: NOT MAPPED -- VM %p backing released, page-in pending", vm); }
+        return false;
+    }
     void *kapiMem = vm ? vm->fRmHandle : nullptr;
     unsigned long long len = fVaLen ? fVaLen : getLength();
     if (!fHVirt || !kapiMem || !len) {
@@ -3085,6 +4175,7 @@ bool NVMemoryMap::commitIntoGPUPageTable()
         return false;
     }
     fHRmMemory = g.hMemory; fMapped = true;
+    if (vm) OSAddAtomic(1, &vm->fGpuVaMaps);
     OSAddAtomic64(1, &gCntMapCommit);
     if (g.gpuva) fGpuVa = g.gpuva;
     if (fCommits < 8) { fCommits++;
@@ -3095,7 +4186,11 @@ bool NVMemoryMap::commitIntoGPUPageTable()
 
 void NVMemoryMap::releaseFromGPUPageTable()
 {
+    IOLock *mapLock = nvVmMapLock();
+    if (mapLock) IOLockLock(mapLock);
+    struct NvGpuMapUnlock { IOLock *l; ~NvGpuMapUnlock() { if (l) IOLockUnlock(l); } } unlock{mapLock};
     if (!fMapped || !fHVirt) return;
+    NVVidMemory *vm = OSDynamicCast(NVVidMemory, fMem);
     struct NVRMRmHandles h;
     if (!nvAccelRmHandles(fAccel, &h)) return;
     struct NVRMGpuVaRequest g;
@@ -3107,6 +4202,7 @@ void NVMemoryMap::releaseFromGPUPageTable()
     g.flags = NVRM_GPUVA_FLAG_UNMAP_ONLY;
     nvAccelGpuVaCall(fAccel, NVRM_GPUVA_FN_FREE, &g);
     fMapped = false;
+    if (vm) OSAddAtomic(-1, &vm->fGpuVaMaps);
     OSAddAtomic64(1, &gCntMapRelease);
 }
 
@@ -3123,7 +4219,8 @@ static unsigned nvFrontSamples, nvFrontFlips;
 static unsigned nvFrontLastSum;
 static void nvAccelSampleFront(NVVidMemory *vm, unsigned w, unsigned h, unsigned pitch)
 {
-    if (!vm || !vm->fKva || !pitch || !w || !h) return;
+    if (nvVmNeedsBar1Map(vm)) nvVmEnsureMapped(vm, "sampleFront");
+    if (!vm || vm->fNeedsPagein || !vm->fKva || !pitch || !w || !h) return;
 #define NVFRONT_EVERY 10u
     if (++nvFrontFlips % NVFRONT_EVERY) return;
     if (nvFrontSamples >= 40) return;
@@ -3155,13 +4252,14 @@ static void nvAccelResStats(IOAccelResource2 *res, const char *tag)
 {
     if (!res) { ALOG("  swap %s: (null)", tag); return; }
     NVVidMemory *vm = nvres_vidmem(res);
+    if (nvVmNeedsBar1Map(vm)) nvVmEnsureMapped(vm, "swapStats");
     const unsigned char *r = (const unsigned char *)res;
     const unsigned w     = *(const volatile unsigned short *)(r + kNvResWidth);
     const unsigned h     = *(const volatile unsigned short *)(r + kNvResHeight);
     const unsigned pitch = *(const volatile unsigned int   *)(r + 0xb8);
-    if (!vm || !vm->fKva || !pitch || !w || !h) {
-        ALOG("  swap %s: %ux%u pitch %u vm %p kva %p scanout %d -- NOT SAMPLEABLE",
-             tag, w, h, pitch, vm, vm ? vm->fKva : nullptr, vm ? (int)vm->fScanout : -1);
+    if (!vm || vm->fNeedsPagein || !vm->fKva || !pitch || !w || !h) {
+        ALOG("  swap %s: %ux%u pitch %u vm %p kva %p pagein %d scanout %d -- NOT SAMPLEABLE",
+             tag, w, h, pitch, vm, vm ? vm->fKva : nullptr, vm ? (int)vm->fNeedsPagein : -1, vm ? (int)vm->fScanout : -1);
         return;
     }
     const volatile unsigned int *px = (const volatile unsigned int *)vm->fKva;
@@ -3180,7 +4278,9 @@ bool nvAccelResHasContent(IOAccelResource2 *res)
 {
     if (!res) return false;
     NVVidMemory *vm = nvres_vidmem(res);
-    if (!vm || !vm->fKva) return false;
+    if (!vm || vm->fNeedsPagein) return false;
+    if (nvVmNeedsBar1Map(vm)) nvVmEnsureMapped(vm, "resHasContent");
+    if (!vm->fKva) return false;
     const unsigned char *r = (const unsigned char *)res;
     const unsigned w     = *(const volatile unsigned short *)(r + kNvResWidth);
     const unsigned h     = *(const volatile unsigned short *)(r + kNvResHeight);
@@ -3218,7 +4318,13 @@ static bool nvAccelCopyToScanout(IOAccelResource2 *res)
     if (!a || !a->fFB) { NVFLIPWHY("copyToScanout: no accelerator/framebuffer"); return false; }
     if (gNvHeadsPiped & (gNvHeadsPiped - 1)) { NVFLIPWHY("copyToScanout: refused -- heads piped 0x%x, no way to tell whose frame this is", gNvHeadsPiped); return false; }
     NVVidMemory *vm = nvres_vidmem(res);
-    if (!vm || !vm->fKva) { NVFLIPWHY("copyToScanout: source has no kva"); return false; }
+    if (!vm || vm->fNeedsPagein) {
+        NVFLIPWHY("copyToScanout: %s", !vm ? "source has no vidmem" : "backing released, page-in pending");
+        return false;
+    }
+    if (nvVmNeedsBar1Map(vm)) nvVmEnsureMapped(vm, "copyToScanout");
+    if (!vm->fKva) { NVFLIPWHY("copyToScanout: source has no kva"); return false; }
+    nvVmObserve(vm, OSDynamicCast(NVResource, res), kNvUseDisplay, 0);
 
     const unsigned char *rr = (const unsigned char *)res;
     const unsigned w     = *(const volatile unsigned short *)(rr + 0xb0);
@@ -3269,6 +4375,9 @@ static bool nvAccelFlipTo(IOAccelResource2 *res)
                   vm, vm ? vm->fRmHandle : nullptr);
         return false;
     }
+    if (nvVmIsSysmem(vm)) { NVFLIPWHY("nvAccelFlipTo: sysmem backing has no BAR1 scanout -- copy path instead"); return false; }
+    if (vm->fNeedsPagein) { NVFLIPWHY("nvAccelFlipTo: backing released, page-in pending"); return false; }
+    nvVmObserve(vm, OSDynamicCast(NVResource, res), kNvUseDisplay, 0);
     if (vm->fScanout) { NVFLIPWHY("nvAccelFlipTo: already the scanout"); return false; }
 
     const unsigned char *r = (const unsigned char *)res;
@@ -3295,6 +4404,7 @@ static bool nvAccelFlipTo(IOAccelResource2 *res)
     }
     NVFLIPWHY("nvAccelFlipTo: *** FLIPPED *** to %ux%u pitch %u kapiMemory %p (flipResult %d)",
               w, h, pitch, vm->fRmHandle, f.flipResult);
+    nvVmLegacyScanoutSet(vm);
     nvAccelSampleFront(vm, w, h, pitch);
     return true;
 }

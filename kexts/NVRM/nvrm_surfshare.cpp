@@ -50,6 +50,8 @@ SYSCTL_QUAD(_debug, OID_AUTO, nvrm_pageoff_perpage, CTLFLAG_RD | CTLFLAG_LOCKED,
 static volatile SInt32 gSsSysctl = 0;
 extern "C" NV_STATUS nvrm_ce_copy_to_pages(void *nv, NvU32 hClient, NvU32 hMemory, const NvU64 *pages, NvU64 pageCount,
                                            NvU64 length, NvU64 *pUsec);
+extern "C" NV_STATUS nvrm_ce_copy_from_pages(void *nv, NvU32 hClient, NvU32 hMemory, const NvU64 *pages, NvU64 pageCount,
+                                             NvU64 length, NvU64 *pUsec);
 extern "C" int nvrm_surfshare_pageoff(struct NVRMSurfPageoff *p, void *nv)
 {
     if (!p || p->version != NVRM_SS_RM_VERSION) { if (p) p->status = NVRM_SS_BAD_VERSION; return 0; }
@@ -63,6 +65,19 @@ extern "C" int nvrm_surfshare_pageoff(struct NVRMSurfPageoff *p, void *nv)
     }
     NvU64 us = 0;
     p->status = nvrm_ce_copy_to_pages(nv, c, m, (const NvU64 *)p->pages, p->pageCount, p->length, &us);
+    p->usec = us;
+    return 0;
+}
+
+extern "C" int nvrm_surfshare_pagein(struct NVRMSurfPagein *p, void *nv)
+{
+    if (!p || p->version != NVRM_SS_RM_VERSION) { if (p) p->status = NVRM_SS_BAD_VERSION; return 0; }
+    unsigned int c = 0, d = 0, s = 0;
+    if (!p->kapiDevice || !p->kapiMemory || !nvrm_kapi_dev_handles(p->kapiDevice, &c, &d, &s) || !c) { p->status = NVRM_SS_OFF; return 0; }
+    unsigned int m = nvrm_kapi_mem_handle(p->kapiMemory);
+    if (!m) { p->status = NVRM_SS_NO_VRAM; return 0; }
+    NvU64 us = 0;
+    p->status = nvrm_ce_copy_from_pages(nv, c, m, (const NvU64 *)p->pages, p->pageCount, p->length, &us);
     p->usec = us;
     return 0;
 }
