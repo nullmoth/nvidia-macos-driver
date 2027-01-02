@@ -11,6 +11,7 @@
 #include "nvrm_bar_limits.h"
 #include "nvrm_off_bar.h"
 #include "nvrm_startup_policy.h"
+#include "nvrm_turing_rebar.h"
 #include "nvrm_bar_move_policy.h"
 #include "nvrm_bar_recover.h"
 #include "nvrm_shutdown_plan.h"
@@ -224,6 +225,7 @@ private:
     IOFilterInterruptEventSource *fIntSrc = NULL;
     void readBARs();
     void publishGpuProfile();
+    void unlockTuringRebar();
     bool placeLargeBar1();
     bool interruptFilter(IOFilterInterruptEventSource *src);
     void interruptOccurred(IOInterruptEventSource *src, int count);
@@ -862,6 +864,7 @@ bool NVRM::startGPU(IOService *provider)
         const UInt16 cmd0 = fPCI->configRead16(0x04);
         if (cmd0 & 0x4) { fPCI->configWrite16(0x04, (UInt16)(cmd0 & ~0x4u)); LOG("bus mastering was on from firmware (command 0x%04x): off until the RM starts the card", cmd0); }
     }
+    unlockTuringRebar();
     const bool bar1Placed = placeLargeBar1();
     fBar1Placed = bar1Placed;
     readBARs();
@@ -1508,10 +1511,17 @@ static bool nvrmBusRangeHasOtherDevices(UInt8 first, UInt8 last, IOPCIDevice *se
 
 // -nvrmkeepbar1: leave a BAR1 the firmware sized above 8 GB at that size (the behaviour before the 8 GB cap)
 // nvrmbar1grow=1 (opt-in, #489): use the fallback BAR1 range when the card's BAR1 must grow, even below 4 GB.
+// nvrmturingrebar=1 (or 8..13, opt-in): unlock Turing's SIZE_OVERRIDE register (0x610) before reading the Resizable BAR
+// capability mask (credit: Scorpion's ReBAR / Wallsy19/scorpions-rebar).
 static bool nvrmBar1GrowArg()
 {
     uint32_t v = 0;
     return PE_parse_boot_argn("nvrmbar1grow", &v, sizeof v) && v;
+}
+static unsigned nvrmTuringRebarArg()
+{
+    uint32_t v = 0;
+    return PE_parse_boot_argn("nvrmturingrebar", &v, sizeof v) ? nvrmTuringRebarTargetPow(v) : 0u;
 }
 static bool nvrmKeepBar1Size()
 {
@@ -1535,6 +1545,36 @@ static bool nvrmAbove4GRouted(UInt64 ownBar3)
         it->release();
     }
     return above;
+}
+
+// Opt-in Turing Resizable BAR unlock (nvrmturingrebar=1 or 8..13): Turing VBIOS caps 0xbbc at 64-256 MB (0x1c0)
+// unless PCIe Extended Config 0x610 (SIZE_OVERRIDE) is written before placeLargeBar1() reads the capability mask
+// (credit: Scorpion's ReBAR / Wallsy19/scorpions-rebar). Skipped when -nvrmsmallbar is set.
+void NVRM::unlockTuringRebar()
+{
+    char nb[8] = { 0 };
+    if (PE_parse_boot_argn("-nvrmsmallbar", nb, sizeof nb)) return;
+    const unsigned turingPow = nvrmTuringRebarArg();
+    if (!turingPow) return;
+    const uint16_t vendor = fPCI->configRead16(0x00);
+    const uint32_t vblk   = fPCI->extendedConfigRead32(kNvrmTuringVendorBlock);
+    const uint32_t vhdr   = fPCI->extendedConfigRead32(kNvrmTuringVendorHead);
+    const uint32_t vsup   = fPCI->extendedConfigRead32(kNvrmTuringSupported);
+    const uint32_t rcap   = fPCI->extendedConfigRead32(kNvrmTuringRebarCap);
+    if (!nvrmTuringRebarEligible(vendor, vblk, vhdr, vsup, rcap)) return;
+    const uint32_t beforeSizes = fPCI->extendedConfigRead32(kNvrmTuringRebarSizes);
+    if (nvrmTuringRebarAlreadyUnlocked(beforeSizes, turingPow)) return;
+    const UInt16 cmd = fPCI->configRead16(0x04);
+    const bool memWasOn = (cmd & 0x2u) != 0u;
+    if (memWasOn) fPCI->configWrite16(0x04, (UInt16)(cmd & ~0x2u));
+    const uint32_t stock = fPCI->extendedConfigRead32(kNvrmTuringSizeOverride);
+    const uint32_t want  = nvrmTuringRebarOverrideValue(stock, turingPow);
+    fPCI->extendedConfigWrite32(kNvrmTuringSizeOverride, want);
+    const uint32_t afterOverride = fPCI->extendedConfigRead32(kNvrmTuringSizeOverride);
+    const uint32_t afterSizes    = fPCI->extendedConfigRead32(kNvrmTuringRebarSizes);
+    if (memWasOn) fPCI->configWrite16(0x04, cmd);
+    LOG("bar1: Turing SIZE_OVERRIDE unlocked %u MB (0x610: 0x%08x->0x%08x, 0xbbc: 0x%08x->0x%08x; Scorpion's ReBAR)",
+        1u << turingPow, stock, afterOverride, beforeSizes, afterSizes);
 }
 
 bool NVRM::placeLargeBar1()
